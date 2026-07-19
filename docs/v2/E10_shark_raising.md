@@ -20,9 +20,9 @@
 
 - セーブ: `shark_bonds: Dictionary`（shark_id → なつき度 int 0〜100。docs/30 §4-1）。**これ以外は保存しない**（捕獲済みサメは `caught_counts` で判る。メガロドン解放可否は Lv＋shark_bonds から毎回導出）
 - JSONロード時、`shark_bonds` の値は float で返るため読み出し側で必ず `int(...)` を噛ませる（docs/30 §4-1 の型補正の流儀）
-- **現行runtimeの生簀直行**: `record_catch()` で `shark: true` の魚はインベントリに加算せず、`caught_counts` / `best_sizes` のみ記録（図鑑・称号・記録演出は通常どおり機能する）。`shark_bonds` に未登録なら 0 で登録。CatchFanfare のフォールバック行を「生簀に運ばれた」に差し替える
-- 現行runtimeではサメは売却・料理の対象にならない（市場・調理の一覧構築で `shark: true` を除外）
-- **決定#21による計画済み例外（未実装）**: 小型7種の最初の1匹は生簀へ保護し、同種2匹目以降だけを既存inventoryへ入れて専用料理「サメの竜田揚げ」に使う。大型2種・白帝・メガロドン、売却、飼育餌、釣行餌魚の除外は維持する。詳細とDoDは `docs/58_shark_cooking_progression_plan.md` を正とする
+- **生簀保護と料理在庫**: `record_catch()` は小型7種の初回を生簀へ保護し、`caught_counts` / `best_sizes` と `shark_bonds=0` を記録する。同種2匹目以降だけを既存inventoryへ加算し、専用料理「サメの竜田揚げ」に使える。CatchFanfareは行き先を常時最終行へ表示する
+- 大型2種・白帝・メガロドンは従来どおりインベントリへ入れず、全サメは市場・飼育餌・釣行餌魚・依頼から除外する。料理を許すのは `shark_cookable: true` の7種と `shark_tatsuta` の組み合わせだけ
+- **決定#21実装済み（2026-07-19）**。保存・UI・ペーシング・境界の詳細とDoDは `docs/58_shark_cooking_progression_plan.md` を正とする
 
 ## E10-2. 好物（カタログ駆動。魚IDのハードコード列挙をしない）
 
@@ -95,7 +95,7 @@
 - なつき度100までの必要餌数（好物のみ: 13匹 / 非好物のみ: 34匹）
 - 9種コンプまでの概算餌数と、その間に入る総経験値
 
-2026-07-19の決定#21により、Lv30〜38には小型サメ料理のEXPも加わる計画となった。実装後は `shark_cooking_progression_audit` で同一seed比較を行い、Lv30〜38を現行比20〜35%短縮しつつ、Lv30→50全体の50〜70セッション想定を大きく崩さないことを追加Gateとする。調整順は専用recipe倍率 → 餌やり倍率 → 最後にEXP_REQUIREMENTSとする
+2026-07-19の決定#21実装により、Lv30〜38には小型サメ料理のEXPも加わる。`shark_cooking_progression_audit` の同一100seed比較では、normalのLv30→38中央値が33→23セッション（30.3%短縮）、Lv30→50が70セッションとなり追加Gateを通過した。採用recipe倍率は0.25。今後の調整順は専用recipe倍率 → 餌やり倍率 → 最後にEXP_REQUIREMENTSとする
 
 ## E10-8. 触ってよいファイル / DoD
 

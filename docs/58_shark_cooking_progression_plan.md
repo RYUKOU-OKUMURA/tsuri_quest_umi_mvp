@@ -1,7 +1,7 @@
 # 58. 小型サメ料理と大型サメ挑戦までの育成短縮計画
 
 - 作成日: 2026-07-19
-- 状態: 実装中・Slice A完了（2026-07-19の100seed監査で料理倍率を校正）
+- 状態: **実装・QA・独立レビュー完了**（2026-07-19）
 - 起点: 子供プレイテストで「釣ったサメも食べたい」「低レベルのサメを食べて早くレベルを上げ、大型サメを狙いたい」という行動意図を確認
 - 関連正本: `docs/30_v2_expansion_overview.md`、`docs/v2/E0_level_cap.md`、`docs/v2/E4_shark_danger_reef.md`、`docs/v2/E10_shark_raising.md`
 - UI実装時の正本: `docs/19_ui_production_playbook.md`、`skills/tsuri-cooking-showcase-uplift/SKILL.md`、`docs/qa/cooking_qa.md`
@@ -12,7 +12,7 @@
 
 この追加の目的は、サメ飼育を置き換えることではない。Lv30で危険海域へ到達したプレイヤーに「小型サメを釣る → 食べてEXPを得る → Lv33のレア枠 → Lv38の大型2種へ挑む」という短い中間目標を作り、現在のLv30〜38の停滞感を和らげることである。大型サメの `Lv38` と好物餌魚の条件、Lv50と飼育コンプによるメガロドン条件は維持する。
 
-実装までは現行仕様の「サメは生簀へ直行し料理不可」を維持する。本書の全DoDを通過して統合した時点で、小型7種の重複捕獲だけを例外として旧契約を上書きする。
+2026-07-19に本書の全DoDを通過し、小型7種の重複捕獲だけを例外として旧契約を上書きした。初回個体、大型2種、白帝、メガロドンの扱いは従来どおりである。
 
 ## 1. プレイテストから読み取れる課題
 
@@ -316,7 +316,7 @@ git diff --check
 
 ## 9. 実装後に更新する正本
 
-DoD達成と同じ統合commitで次を更新する。
+DoD達成後の統合commitで次を更新した。
 
 - `docs/30_v2_expansion_overview.md`: 計画中→完了、E10備考、決定#21の実装日
 - `docs/v2/E4_shark_danger_reef.md`: 小型7種の重複捕獲例外
@@ -325,3 +325,12 @@ DoD達成と同じ統合commitで次を更新する。
 - `docs/09_パラメータ調整表.md`: `shark_tatsuta` の採用倍率（数値確定後）
 - `docs/31_asset_ledger.md`: 新規料理素材
 - `docs/qa/cooking_qa.md`: 5状態の採否・freeze・証拠
+
+## 10. 実装結果（2026-07-19）
+
+- 100seed固定監査: normalのLv30→38中央値は現行33セッション、料理ルート23セッションで **30.3%短縮**。Lv30→50は70セッションで受入範囲内。
+- 捕獲・保存: 小型7種は初回を生簀へ保護し、同種2匹目以降だけを既存inventoryへ保存。旧save、正常な料理buff、不正な大型・boss・未知サメ在庫の正規化を回帰確認した。
+- 境界: 料理用サメは市場・一括売却・飼育餌・釣行餌魚・依頼から除外。大型サメのLv38＋好物餌魚、メガロドンのLv50＋飼育コンプ条件は不変。
+- UI: 通常魚の既存5料理＋previewを維持し、サメ選択時は専用料理1＋既存料理5 unavailableの3×2固定。長い正式料理名、4桁EXP、Lv38 callout、19/20/21匹表示を1280×720のruntime 5状態で確認した。
+- 素材: `dish_feature_shark_tatsuta.png` とsource/processorを追加し、素材台帳・ライセンス・content audit・決定性監査を通過した。
+- 最終検証: `cooking_visual_qa.sh`、`cooking_verify.sh`、`save_system_verify.sh`、focused shark/harbor/market/status/quest監査、`validate_project.sh`、`git diff --check` がgreen。実装スライスの独立再レビューは **P0/P1/P2 = 0**。
