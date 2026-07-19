@@ -453,6 +453,13 @@ func difficulty_adjusted_exp(amount: int) -> int:
 
 
 func cooking_exp_preview(fish_id: String, recipe_id: String) -> Dictionary:
+	if not _is_allowed_cooking_combination(fish_id, recipe_id):
+		return {
+			"base_exp": 0,
+			"first_time": false,
+			"first_bonus": 0,
+			"total_exp": 0,
+		}
 	var raw_base_exp := GameData.recipe_exp(fish_id, recipe_id)
 	var dish_key := "%s:%s" % [fish_id, recipe_id]
 	var first_time := (
@@ -644,10 +651,17 @@ func record_catch(fish_id: String, size_cm: float, spot_id: String = "") -> Dict
 		"previous_best_cm": previous_best,
 		"new_titles": [],
 		"sent_to_shark_pen": false,
+		"stored_for_cooking": false,
 	}
 	var is_shark := bool(fish.get("shark", false))
 	if is_shark:
-		catch_result["sent_to_shark_pen"] = true
+		var store_for_cooking := previous_count > 0 and GameData.is_cookable_shark_id(fish_id)
+		if store_for_cooking:
+			catch_result["stored_for_cooking"] = _increment_count_with_global_cap(
+				inventory, fish_id
+			)
+		else:
+			catch_result["sent_to_shark_pen"] = true
 		if GameData.is_raiseable_shark_id(fish_id) and not shark_bonds.has(fish_id):
 			shark_bonds[fish_id] = 0
 	else:
@@ -933,7 +947,7 @@ func cook_and_eat(fish_id: String, recipe_id: String) -> Dictionary:
 	var recipe := GameData.get_recipe(recipe_id)
 	if fish.is_empty() or recipe.is_empty():
 		return {"ok": false, "message": "魚または料理データが見つかりません。"}
-	if bool(fish.get("shark", false)):
+	if bool(fish.get("shark", false)) and not _is_allowed_cooking_combination(fish_id, recipe_id):
 		return {"ok": false, "message": "サメは生簀で飼育します。"}
 	if fish_count(fish_id) <= 0:
 		return {"ok": false, "message": "その魚を持っていません。"}
@@ -977,6 +991,19 @@ func cook_and_eat(fish_id: String, recipe_id: String) -> Dictionary:
 		"buff": pending_buff.duplicate(true),
 		"new_titles": new_titles,
 	}
+
+
+func _is_allowed_cooking_combination(fish_id: String, recipe_id: String) -> bool:
+	var fish := GameData.get_fish(fish_id)
+	var recipe := GameData.get_recipe(recipe_id)
+	if fish.is_empty() or recipe.is_empty():
+		return false
+	var allowed_fish: Array = recipe.get("allowed_fish", [])
+	if fish_id not in allowed_fish:
+		return false
+	if bool(fish.get("shark", false)):
+		return GameData.is_cookable_shark_id(fish_id) and recipe_id == "shark_tatsuta"
+	return not bool(recipe.get("shark_only", false))
 
 
 func buy_or_equip_rod(rod_id: String) -> Dictionary:
@@ -1640,7 +1667,7 @@ func _apply_save_data(data: Dictionary) -> void:
 	var loaded_eaten_recipes = data.get("eaten_recipes", {})
 	var loaded_quest_board = data.get("quest_board", [])
 	var loaded_shark_bonds = data.get("shark_bonds", {})
-	inventory = _normalized_count_dictionary(loaded_inventory)
+	inventory = _normalized_inventory(loaded_inventory)
 	caught_counts = _normalized_count_dictionary(loaded_caught_counts)
 	spot_caught_counts = _normalized_spot_caught_counts(loaded_spot_caught_counts)
 	best_sizes = (
@@ -1767,6 +1794,15 @@ func _normalized_count_dictionary(value: Variant) -> Dictionary:
 		return normalized
 	for key in Dictionary(value).keys():
 		normalized[key] = int(Dictionary(value)[key])
+	return normalized
+
+
+func _normalized_inventory(value: Variant) -> Dictionary:
+	var normalized_counts := _normalized_count_dictionary(value)
+	var normalized: Dictionary = {}
+	for fish_id in GameData.get_all_inventory_fish_ids():
+		if normalized_counts.has(fish_id):
+			normalized[fish_id] = int(normalized_counts[fish_id])
 	return normalized
 
 

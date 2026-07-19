@@ -1240,6 +1240,29 @@ func _verify_pending_buff_save_contract() -> void:
 		"valid pending buff unknown fields should round-trip"
 	)
 
+	# 小型サメ専用料理の正常buffも、同じrecipe一致検証を通って保存互換を保つ。
+	_remove_all_save_files()
+	var shark_buff := _pending_buff_fixture("shark_tatsuta", "ネコザメ")
+	_write_text(
+		_slot_save_path(1),
+		JSON.stringify({
+			"version": PlayerProgress.SAVE_VERSION,
+			"level": 30,
+			"inventory": {"aji": 2.0, "nekozame": 3.0, "shumokuzame": 4.0, "unknown_shark": 5.0},
+			"pending_buff": shark_buff,
+		}, "\t")
+	)
+	_expect(PlayerProgress._is_valid_save_candidate(_read_json(_slot_save_path(1))), "shark tatsuta buff should be a valid save candidate")
+	PlayerProgress.load_game()
+	_expect_eq(String(PlayerProgress.pending_buff.get("recipe_id", "")), "shark_tatsuta", "shark tatsuta buff should load")
+	_expect_eq(String(PlayerProgress.pending_buff.get("stat", "")), "reel_power", "shark tatsuta buff stat")
+	_expect_eq(float(PlayerProgress.pending_buff.get("value", 0.0)), 0.12, "shark tatsuta buff value")
+	_expect_eq(PlayerProgress.fish_count("aji"), 2, "normal inventory should survive normalization")
+	_expect_eq(PlayerProgress.fish_count("nekozame"), 3, "cookable shark inventory should survive normalization")
+	_expect(not PlayerProgress.inventory.has("shumokuzame"), "large shark inventory should be normalized away")
+	_expect(not PlayerProgress.inventory.has("unknown_shark"), "unknown shark inventory should be normalized away")
+	_expect(PlayerProgress.save_game(), "normalized shark tatsuta save should round-trip")
+
 	# buffなしの空Dictionaryは従来どおり正常候補としてmainを選ぶ。
 	_remove_all_save_files()
 	_write_text(
@@ -1387,11 +1410,11 @@ func _verify_pending_buff_save_contract() -> void:
 	_remove_all_save_files()
 
 
-func _pending_buff_fixture() -> Dictionary:
-	var recipe := GameData.get_recipe("salt_grill")
+func _pending_buff_fixture(recipe_id: String = "salt_grill", fish_name: String = "アジ") -> Dictionary:
+	var recipe := GameData.get_recipe(recipe_id)
 	return {
-		"recipe_id": "salt_grill",
-		"name": "アジの%s" % String(recipe.get("name", "塩焼き")),
+		"recipe_id": recipe_id,
+		"name": "%sの%s" % [fish_name, String(recipe.get("name", "料理"))],
 		"stat": String(recipe.get("buff_stat", "")),
 		"value": float(recipe.get("buff_value", 0.0)),
 		"text": String(recipe.get("buff_text", "")),

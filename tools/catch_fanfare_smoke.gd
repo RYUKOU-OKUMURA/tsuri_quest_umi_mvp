@@ -70,6 +70,7 @@ func _ready() -> void:
 	_expect(not fanfare.is_playing(), "fanfare should stop after harbor request")
 
 	fanfare.play(GameData.get_fish("hoshizame"), 92.0, {
+		"sent_to_shark_pen": true,
 		"record_broken": true,
 		"previous_best_cm": 88.0,
 		"boss_first_clear_reward": {"money": 3000},
@@ -80,8 +81,33 @@ func _ready() -> void:
 	_expect(fanfare._bonus_label.text.contains("自己記録更新"), "favorite discovery should keep record line")
 	_expect(fanfare._bonus_label.text.contains("撃破報酬"), "favorite discovery should keep reward line")
 	_expect(fanfare._bonus_label.text.contains("ホシザメはマアジが大好物みたいだ！"), "favorite discovery line should be visible")
-	_expect(fanfare._bonus_label.text.contains("駆け出し釣り人"), "favorite discovery should keep one title when the bonus panel is full")
-	_expect(not fanfare._bonus_label.text.contains("図鑑の入り口"), "favorite discovery should cap title lines when the bonus panel is full")
+	_expect(not fanfare._bonus_label.text.contains("駆け出し釣り人"), "shark destination should outrank title after three priority lines")
+	_expect(fanfare._bonus_label.text.contains("サメの生簀に運ばれた"), "protected shark destination should remain final")
+	_expect_eq(fanfare._bonus_label.text.split("\n").size(), 4, "shark fanfare should cap at four lines")
+
+	fanfare.play(GameData.get_fish("nekozame"), 91.0, {
+		"first_catch": true,
+		"sent_to_shark_pen": true,
+		"record_broken": true,
+		"previous_best_cm": 88.0,
+		"favorite_bait_discovery_text": "ネコザメはハゼが大好物みたいだ！",
+		"new_titles": ["total_10"],
+	})
+	await get_tree().process_frame
+	var first_shark_lines := fanfare._bonus_label.text.split("\n")
+	_expect_eq(first_shark_lines.size(), 4, "first shark should reserve registration and destination within four lines")
+	_expect_eq(String(first_shark_lines[0]), "初回記録　図鑑に登録", "first shark registration should be reserved first")
+	_expect_eq(String(first_shark_lines[3]), "生簀に迎えた！ 次から料理に使える", "first shark destination should be reserved last")
+	_expect(not fanfare._bonus_label.text.contains("称号獲得"), "first shark title should yield to higher-priority lines")
+
+	fanfare.play(GameData.get_fish("nekozame"), 90.0, {
+		"stored_for_cooking": true,
+		"new_titles": ["total_10", "species_10"],
+	})
+	await get_tree().process_frame
+	var duplicate_shark_lines := fanfare._bonus_label.text.split("\n")
+	_expect_eq(duplicate_shark_lines.size(), 3, "repeat shark should show available titles plus destination")
+	_expect_eq(String(duplicate_shark_lines[-1]), "調理用に持ち帰った！", "repeat shark destination should be final")
 	fanfare.queue_free()
 	await get_tree().process_frame
 
@@ -134,9 +160,14 @@ func _verify_record_catch_result() -> void:
 	PlayerProgress._remember_current_titles()
 	var shark_result := PlayerProgress.record_catch("nekozame", 88.0, "danger_reef")
 	_expect(bool(shark_result.get("sent_to_shark_pen", false)), "shark catch should be sent to pen")
+	_expect(not bool(shark_result.get("stored_for_cooking", true)), "first shark should not be cooking stock")
 	_expect(PlayerProgress.fish_count("nekozame") == 0, "shark catch should not enter inventory")
 	_expect(int(PlayerProgress.caught_counts.get("nekozame", 0)) == 1, "shark catch should update caught counts")
 	_expect(int(PlayerProgress.shark_bonds.get("nekozame", -1)) == 0, "shark catch should initialize bond")
+	var duplicate_shark_result := PlayerProgress.record_catch("nekozame", 89.0, "danger_reef")
+	_expect(not bool(duplicate_shark_result.get("sent_to_shark_pen", true)), "repeat cookable shark should not enter pen")
+	_expect(bool(duplicate_shark_result.get("stored_for_cooking", false)), "repeat cookable shark should become cooking stock")
+	_expect(PlayerProgress.fish_count("nekozame") == 1, "repeat cookable shark should enter inventory")
 
 
 func _expect(condition: bool, message: String) -> void:
@@ -145,6 +176,10 @@ func _expect(condition: bool, message: String) -> void:
 	_failed = true
 	push_error(message)
 	get_tree().quit(1)
+
+
+func _expect_eq(actual: Variant, expected: Variant, message: String) -> void:
+	_expect(actual == expected, "%s: expected %s, got %s" % [message, str(expected), str(actual)])
 
 
 func _verify_fishing_screen_result_flow() -> void:

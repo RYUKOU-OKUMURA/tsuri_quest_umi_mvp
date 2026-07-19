@@ -317,27 +317,43 @@ func _update_content() -> void:
 
 
 func _bonus_text() -> String:
-	var lines: Array[String] = []
+	var priority_lines: Array[String] = []
 	if bool(_catch_result.get("record_broken", false)):
 		var previous_best := float(_catch_result.get("previous_best_cm", 0.0))
-		lines.append("自己記録更新！ %.1f cm（+%.1f cm）" % [_size_cm, maxf(0.0, _size_cm - previous_best)])
+		priority_lines.append("自己記録更新！ %.1f cm（+%.1f cm）" % [_size_cm, maxf(0.0, _size_cm - previous_best)])
 	var reward: Dictionary = _catch_result.get("boss_first_clear_reward", {})
 	var reward_money := int(reward.get("money", 0))
 	if reward_money > 0:
-		lines.append("撃破報酬 +%s G" % ScreenBase.format_money(reward_money))
+		priority_lines.append("撃破報酬 +%s G" % ScreenBase.format_money(reward_money))
 	var discovery_text := String(_catch_result.get("favorite_bait_discovery_text", "")).strip_edges()
 	if not discovery_text.is_empty():
-		lines.append(discovery_text)
-	var title_limit := 1 if not discovery_text.is_empty() and lines.size() >= 3 else 2
-	for title_id_variant in Array(_catch_result.get("new_titles", [])).slice(0, title_limit):
-		lines.append("称号獲得　「%s」" % _title_name(String(title_id_variant)))
+		priority_lines.append(discovery_text)
+	for title_id_variant in Array(_catch_result.get("new_titles", [])):
+		priority_lines.append("称号獲得　「%s」" % _title_name(String(title_id_variant)))
+
+	var lines: Array[String] = []
+	var is_shark := bool(_fish_data.get("shark", false))
+	if is_shark:
+		var first_catch := bool(_catch_result.get("first_catch", false))
+		if first_catch:
+			lines.append("初回記録　図鑑に登録")
+		var priority_limit := 2 if first_catch else 3
+		for line in priority_lines.slice(0, priority_limit):
+			lines.append(String(line))
+		if bool(_catch_result.get("stored_for_cooking", false)):
+			lines.append("調理用に持ち帰った！")
+		else:
+			if first_catch and GameData.is_cookable_shark_id(String(_fish_data.get("id", ""))):
+				lines.append("生簀に迎えた！ 次から料理に使える")
+			else:
+				lines.append("サメの生簀に運ばれた")
+		return "\n".join(PackedStringArray(lines.slice(0, 4)))
+
+	lines = priority_lines.slice(0, 4)
 	if bool(_catch_result.get("first_catch", false)) and lines.is_empty():
 		lines.append("初回記録　図鑑に登録")
 	if lines.is_empty():
-		if bool(_catch_result.get("sent_to_shark_pen", false)):
-			lines.append("サメの生簀に運ばれた")
-		else:
-			lines.append("港で売却 / 料理に使える")
+		lines.append("港で売却 / 料理に使える")
 	return "\n".join(PackedStringArray(lines))
 
 
