@@ -184,17 +184,19 @@ func _verify_interaction_style_contract() -> void:
 
 func _verify_notifications_and_recommendation() -> void:
 	_seed_base()
-	PlayerProgress.inventory = {"aji": 2, "kihada": 1}
+	var cookable_shark_id := GameData.get_cookable_shark_ids()[0]
+	PlayerProgress.inventory = {"aji": 2, "kihada": 1, cookable_shark_id: 1}
 	PlayerProgress.quest_board = [
 		{"kind": "delivery", "fish_id": "aji", "count": 1, "reward_money": 50, "text": "アジを届ける"}
 	]
 	var screen := _make_screen()
 	await _settle()
 	_expect(screen._notification_badges.keys().has("quest_board"), "deliverable quest should show the quest badge")
+	_expect(screen._notification_badges.keys().has("cooking"), "cookable shark should show the cooking badge")
 	_expect(screen._notification_badges.keys().has("market"), "cooler fish should show the market badge")
 	_expect(screen._facility_detail_title_label.text == "つぎのおすすめ", "recommendation title should remain visible on initial CTA focus")
 	_expect(screen._facility_detail_body_label.text.contains("納品できる依頼"), "deliverable quest should win recommendation priority")
-	for id in ["quest_board", "market"]:
+	for id in ["quest_board", "cooking", "market"]:
 		var badge := screen._notification_badges.get(id, null) as Control
 		var button := screen._route_buttons.get(id, null) as Button
 		_expect(button.get_global_rect().intersects(badge.get_global_rect()), "badge should sit inside its matching tile: %s" % id)
@@ -226,22 +228,45 @@ func _verify_notifications_and_recommendation() -> void:
 	await _free_screen(screen)
 
 	_seed_base()
+	PlayerProgress.inventory = {cookable_shark_id: 2}
+	PlayerProgress.quest_board = []
+	screen = _make_screen()
+	await _settle()
+	_expect(screen._notification_badges.keys() == ["cooking"], "shark-only state should render only the cooking badge")
+	_expect(screen._facility_detail_body_label.text == "サメの竜田揚げを作ろう", "shark-only state should recommend cooking")
+	_expect(not screen._facility_detail_body_label.text.contains("魚市場"), "shark-only state must not recommend the market")
+	_expect(screen._status_label.text.contains("クーラーボックス　2匹"), "footer total should include cookable sharks")
+	await _free_screen(screen)
+
+	_seed_base()
+	PlayerProgress.inventory = {"aji": 2, cookable_shark_id: 1}
+	PlayerProgress.quest_board = []
+	screen = _make_screen()
+	await _settle()
+	_expect(screen._notification_badges.keys().has("cooking"), "mixed inventory should show the cooking badge")
+	_expect(screen._notification_badges.keys().has("market"), "mixed inventory should show the market badge")
+	_expect(screen._facility_detail_body_label.text == "サメの竜田揚げを作ろう", "cookable shark should outrank market recommendation")
+	_expect(screen._status_label.text.contains("クーラーボックス　3匹"), "mixed footer total should include both inventory domains")
+	await _free_screen(screen)
+
+	_seed_base()
 	var nushi_id := GameData.get_all_nushi_fish_ids()[0]
-	var shark_id := GameData.get_normal_shark_ids()[0]
 	PlayerProgress.inventory = {
 		"aji": 2,
 		nushi_id: 1,
-		shark_id: 4,
+		cookable_shark_id: 4,
 		"unknown_inventory_fish": 8,
 		"saba": -3,
 	}
 	PlayerProgress.quest_board = []
 	screen = _make_screen()
 	await _settle()
-	_expect(screen._cooler_fish_total() == 3, "harbor cooler total should use the canonical inventory fish domain")
-	_expect(screen._notification_badges.keys() == ["market"], "canonical cooler fish should show only the market badge")
-	_expect(screen._facility_detail_body_label.text.contains("クーラーボックスに3匹"), "market recommendation should use the canonical cooler total")
-	_expect(screen._status_label.text.contains("クーラーボックス　3匹"), "harbor footer should use the canonical cooler total")
+	_expect(screen._cooler_fish_total() == 7, "harbor footer total should include sellable fish and cookable sharks")
+	_expect(screen._sellable_fish_total() == 3, "harbor market total should exclude sharks")
+	_expect(screen._cookable_shark_total() == 4, "harbor cooking total should count only cookable sharks")
+	_expect(screen._notification_badges.keys().has("cooking") and screen._notification_badges.keys().has("market"), "separated inventory domains should drive both badges")
+	_expect(screen._facility_detail_body_label.text == "サメの竜田揚げを作ろう", "cooking recommendation should use the shark domain")
+	_expect(screen._status_label.text.contains("クーラーボックス　7匹"), "harbor footer should use the complete inventory total")
 	await _free_screen(screen)
 
 

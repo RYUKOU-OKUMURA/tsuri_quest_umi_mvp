@@ -124,6 +124,37 @@ func _ready() -> void:
 	await _tick()
 	_expect(_screen._empty_detail_label.visible, "empty detail message should return after fish are sold again")
 
+	var eporetto_id := "eporetto"
+	PlayerProgress.inventory = {eporetto_id: 2}
+	_screen._refresh()
+	await _tick()
+	_expect(_screen._fish_ids.is_empty(), "shark-only inventory must leave the market list empty")
+	_expect(_screen._inventory_empty_panel.visible, "shark-only inventory must render the sellable empty state")
+	_expect(not _screen._fish_ids.has(eporetto_id), "epaulette shark must never appear in the market")
+
+	var longest_sellable_id := ""
+	var longest_sellable_name := ""
+	for fish_id in GameData.get_all_sellable_fish_ids():
+		var fish_name := String(GameData.get_fish(fish_id).get("name", fish_id))
+		if fish_name.length() > longest_sellable_name.length():
+			longest_sellable_id = fish_id
+			longest_sellable_name = fish_name
+	PlayerProgress.inventory = {longest_sellable_id: 1, eporetto_id: 2}
+	_screen._refresh()
+	await _tick()
+	_expect(_screen._fish_ids == [longest_sellable_id], "mixed inventory market list should contain only the sellable set")
+	var longest_name_label := _screen._row_nodes[0]["name_label"] as Label
+	_expect(longest_name_label.text == longest_sellable_name, "long sellable name must remain complete")
+	_expect(not longest_name_label.text.contains("…"), "long sellable name must not be ellipsized")
+	var longest_font := longest_name_label.get_theme_font("font")
+	var longest_font_size := longest_name_label.get_theme_font_size("font_size")
+	_expect(longest_font.get_string_size(longest_name_label.text, HORIZONTAL_ALIGNMENT_LEFT, -1.0, longest_font_size).x <= 146.0, "long sellable name should fit its frozen row slot")
+	_expect(_screen._detail_title_label.text == longest_sellable_name, "market detail should preserve the complete longest sellable name")
+	_expect(not _screen._detail_title_label.text.contains("…"), "market detail title must not be ellipsized")
+	var detail_font: Font = _screen._detail_title_label.get_theme_font("font")
+	var detail_font_size: int = _screen._detail_title_label.get_theme_font_size("font_size")
+	_expect(detail_font.get_string_size(_screen._detail_title_label.text, HORIZONTAL_ALIGNMENT_LEFT, -1.0, detail_font_size).x <= _screen._detail_title_label.size.x, "long market detail title should fit its frozen slot")
+
 	_screen._return_button.pressed.emit()
 	_expect(_navigated_to == "harbor", "return button should navigate to harbor")
 

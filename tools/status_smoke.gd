@@ -68,6 +68,24 @@ func _ready() -> void:
 		_find_label_containing(_screen, "%s ×1" % nushi_name) != null,
 		"cooler should show inventory nushi"
 	)
+	var shark_name := String(GameData.get_fish(_inventory_shark_id).get("name", _inventory_shark_id))
+	var shark_label := _find_label_containing(_screen, "%s ×4" % shark_name)
+	_expect(shark_label != null, "cooler should show cookable shark inventory with its complete long name")
+	if shark_label != null:
+		_expect(not shark_label.text.contains("…"), "cookable shark name must not be ellipsized")
+		_expect(shark_label.autowrap_mode == TextServer.AUTOWRAP_ARBITRARY, "long cooler names should use the card wrap contract")
+		var shark_card := shark_label.get_parent() as Control
+		_expect(shark_card != null and shark_card.get_global_rect().encloses(shark_label.get_global_rect()), "wrapped shark label must remain inside its frozen cooler card")
+		var shark_font := shark_label.get_theme_font("font")
+		var shark_font_size := shark_label.get_theme_font_size("font_size")
+		var shark_text_size := shark_font.get_multiline_string_size(
+			shark_label.text,
+			HORIZONTAL_ALIGNMENT_CENTER,
+			shark_label.size.x,
+			shark_font_size
+		)
+		_expect(shark_text_size.x <= shark_label.size.x + 0.5, "wrapped shark name should fit the frozen label width")
+		_expect(shark_text_size.y <= shark_label.size.y + 0.5, "wrapped shark name should fit the frozen label height")
 	_expect(_find_label_containing(_screen, "カジキ竿・蒼槍（装備中）") != null, "equipped marlin rod should be visible in owned rods")
 	_expect(_find_named(_screen, "FishBookGrid") == null, "old fish book grid must not remain in status")
 	_expect(_buttons_with_meta(_screen, "fish_book_card").is_empty(), "status must not contain full fish book cards")
@@ -116,7 +134,7 @@ func _seed_progress() -> void:
 		"saba": 38.6,
 	}
 	_inventory_nushi_id = GameData.get_all_nushi_fish_ids()[0]
-	_inventory_shark_id = GameData.get_normal_shark_ids()[0]
+	_inventory_shark_id = "eporetto"
 	PlayerProgress.inventory = {
 		"aji": 2,
 		"saba": -3,
@@ -162,15 +180,16 @@ func _verify_inventory_domain_contract() -> void:
 		unique_ids[fish_id] = true
 	_expect(unique_ids.size() == inventory_ids.size(), "inventory domain should not contain duplicates")
 	_expect(inventory_ids.has(_inventory_nushi_id), "inventory domain should include nushi")
-	_expect(not inventory_ids.has(_inventory_shark_id), "inventory domain should exclude sharks")
+	_expect(inventory_ids.has(_inventory_shark_id), "inventory domain should include explicitly cookable sharks")
+	_expect(cookable_ids.has(_inventory_shark_id), "cooking domain should include explicitly cookable sharks")
 	_expect(not cookable_ids.has(_inventory_nushi_id), "nushi should remain outside the cookable domain")
 	_expect(
-		GameData.inventory_fish_total(PlayerProgress.inventory) == 3,
-		"inventory total should include normal fish and nushi only"
+		GameData.inventory_fish_total(PlayerProgress.inventory) == 7,
+		"inventory total should include normal fish, cookable sharks, and nushi"
 	)
 	_expect(
-		GameData.inventory_fish_kind_count(PlayerProgress.inventory) == 2,
-		"inventory kinds should include normal fish and nushi only"
+		GameData.inventory_fish_kind_count(PlayerProgress.inventory) == 3,
+		"inventory kinds should include normal fish, cookable sharks, and nushi"
 	)
 
 

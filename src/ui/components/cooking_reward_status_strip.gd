@@ -94,7 +94,7 @@ func refresh(result: Dictionary) -> void:
 	if _status_meal_icon != null:
 		_status_meal_icon.texture = CookingAssets.featured_dish_texture_or_icon(String(buff.get("recipe_id", "salt_grill")))
 	_status_meal_label.text = "%s / あと1回" % String(buff.get("name", result.get("dish_name", "料理")))
-	_status_cooler_label.text = "%d / 20" % fish_total
+	_status_cooler_label.text = "%d匹保管中" % fish_total
 	_status_money_label.text = "%s G" % _format_number(money)
 
 

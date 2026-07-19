@@ -560,7 +560,9 @@ func _refresh_inventory() -> void:
 
 		(row["select_button"] as Button).set_meta("fish_id", fish_id)
 		(row["fish_image"] as TextureRect).texture = ShowcaseAssetsScript.load_texture(FightFishAssets.card_portrait_path(fish))
-		(row["name_label"] as Label).text = String(fish.get("name", fish_id))
+		var name_label := row["name_label"] as Label
+		name_label.text = String(fish.get("name", fish_id))
+		_fit_label_font(name_label, name_label.text, 17, 11, 146.0)
 		var rarity := String(fish.get("rarity", ""))
 		var meta_label := row["meta_label"] as Label
 		meta_label.text = rarity
@@ -609,6 +611,7 @@ func _refresh_detail() -> void:
 	var price := int(fish.get("sell_price", 0))
 	var quantity := int(_sell_quantities.get(_selected_fish_id, 0))
 	_detail_title_label.text = String(fish.get("name", _selected_fish_id))
+	_fit_label_font(_detail_title_label, _detail_title_label.text, 25, 15, _detail_title_label.size.x)
 	_detail_fish_image.texture = ShowcaseAssetsScript.load_texture(FightFishAssets.card_portrait_path(fish))
 	var rarity := String(fish.get("rarity", ""))
 	_detail_rarity_label.text = rarity
@@ -945,6 +948,16 @@ func _market_label(text: String, font_size: int, color: Color, outline: int = 0)
 	label.z_index = 30
 	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	return label
+
+
+func _fit_label_font(label: Label, text: String, base_size: int, minimum_size: int, max_width: float) -> void:
+	var font := label.get_theme_font("font")
+	var fitted_size := base_size
+	while fitted_size > minimum_size:
+		if font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1.0, fitted_size).x <= max_width:
+			break
+		fitted_size -= 1
+	label.add_theme_font_size_override("font_size", fitted_size)
 
 
 func _market_button(text: String, callback: Callable, primary: bool = false, font_size: int = 18) -> Button:

@@ -473,10 +473,19 @@ func _cooler_fish_total() -> int:
 	return GameData.inventory_fish_total(PlayerProgress.inventory)
 
 
+func _sellable_fish_total() -> int:
+	return GameData.inventory_sellable_fish_total(PlayerProgress.inventory)
+
+
+func _cookable_shark_total() -> int:
+	return GameData.inventory_cookable_shark_total(PlayerProgress.inventory)
+
+
 ## 右メニュー詳細パネルのデフォルト表示（コンテキストヒント）。優先度:
 ## 1. 納品できる依頼がある → 依頼ボードへ誘導
-## 2. クーラーボックスに魚がいる → 魚市場へ誘導
-## 3. 該当なし → 従来どおり釣り場への案内
+## 2. 調理可能なサメがいる → 調理場へ誘導
+## 3. 売却可能な通常魚がいる → 魚市場へ誘導
+## 4. 該当なし → 従来どおり釣り場への案内
 ## 新しい保存状態は作らず、既存状態の読み取りのみで決める純粋関数。
 func _facility_menu_hint() -> Dictionary:
 	if _has_deliverable_quest():
@@ -485,11 +494,18 @@ func _facility_menu_hint() -> Dictionary:
 			"body": "納品できる依頼がある。依頼ボードへ",
 			"primary": true,
 		}
-	var cooler_total := _cooler_fish_total()
-	if cooler_total > 0:
+	var cookable_shark_total := _cookable_shark_total()
+	if cookable_shark_total > 0:
 		return {
 			"title": "つぎのおすすめ",
-			"body": "クーラーボックスに%d匹。魚市場で売ろう" % cooler_total,
+			"body": "サメの竜田揚げを作ろう",
+			"primary": true,
+		}
+	var sellable_total := _sellable_fish_total()
+	if sellable_total > 0:
+		return {
+			"title": "つぎのおすすめ",
+			"body": "クーラーボックスに%d匹。魚市場で売ろう" % sellable_total,
 			"primary": true,
 		}
 	return {
@@ -875,7 +891,8 @@ func _facility_menu_items() -> Array[Dictionary]:
 	var shark_pen_locked := not _can_open_shark_pen()
 	var shark_pen_detail := "捕獲したサメを育てる" if not shark_pen_locked else "Lv.30／危険海域で解放"
 	var quest_badge := _has_deliverable_quest()
-	var market_badge := _cooler_fish_total() > 0
+	var cooking_badge := _cookable_shark_total() > 0
+	var market_badge := _sellable_fish_total() > 0
 	return [
 		{
 			"id": "fishing_spots",
@@ -907,6 +924,7 @@ func _facility_menu_items() -> Array[Dictionary]:
 			"primary": false,
 			"locked": false,
 			"section": "facility",
+			"badge": cooking_badge,
 		},
 		{
 			"id": "market",

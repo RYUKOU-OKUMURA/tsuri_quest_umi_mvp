@@ -691,10 +691,34 @@ func _add_cooler_grid(parent: Control) -> void:
 		portrait.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
 		portrait.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		_place_control(card, portrait, 0.010, 0.030, 0.990, 0.620)
-		var label := _status_label("%s ×%d" % [String(fish.get("name", fish_id)), PlayerProgress.fish_count(fish_id)], 10, Palette.TEXT_DARK, true)
+		var label_text := "%s ×%d" % [String(fish.get("name", fish_id)), PlayerProgress.fish_count(fish_id)]
+		var label := _status_label(label_text, 10, Palette.TEXT_DARK, true)
+		label.name = "StatusCoolerLabel_%s" % fish_id
+		label.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY
+		label.clip_text = false
 		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		_place_control(card, label, 0.025, 0.650, 0.975, 0.960)
+		label.resized.connect(_fit_cooler_label.bind(label, label_text))
+		_fit_cooler_label(label, label_text)
+
+
+func _fit_cooler_label(label: Label, text: String) -> void:
+	if label == null or label.size.x <= 0.0 or label.size.y <= 0.0:
+		return
+	var font := label.get_theme_font("font")
+	var fitted_size := 10
+	while fitted_size > 6:
+		var measured := font.get_multiline_string_size(
+			text,
+			HORIZONTAL_ALIGNMENT_CENTER,
+			label.size.x,
+			fitted_size
+		)
+		if measured.x <= label.size.x + 0.5 and measured.y <= label.size.y + 0.5:
+			break
+		fitted_size -= 1
+	label.add_theme_font_size_override("font_size", fitted_size)
 
 
 func _add_owned_rods(parent: Control) -> void:

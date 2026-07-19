@@ -744,7 +744,7 @@ func show_summary() -> void:
 		_meal_effect_label.text = _effect_summary(String(PlayerProgress.pending_buff.get("text", "")))
 		_meal_hint_label.text = "次回の釣行で\n%s" % _effect_sentence(String(PlayerProgress.pending_buff.get("text", "")))
 
-	_cooler_count_label.text = "%d / 20" % _total_fish_count()
+	_cooler_count_label.text = "%d匹保管中" % _total_fish_count()
 	_money_label.text = "%s G" % ScreenBase.format_money(maxi(PlayerProgress.money, 0))
 	_play_label.text = format_play_time(PlayerProgress.play_seconds)
 	if PlayerProgress.level >= GameData.BOSS_UNLOCK_LEVEL:
