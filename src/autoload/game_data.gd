@@ -122,7 +122,8 @@ func get_recipe(recipe_id: String) -> Dictionary:
 		return {}
 	var recipe: Dictionary = RECIPES[recipe_id].duplicate(true)
 	if bool(recipe.get("allow_all_fish", false)):
-		recipe["allowed_fish"] = get_all_cookable_fish_ids()
+		# allow_all_fish は通常魚だけの契約。料理可サメは明示allowed_fishの専用料理に限る。
+		recipe["allowed_fish"] = _get_all_non_shark_cookable_fish_ids()
 	return recipe
 
 
@@ -179,13 +180,12 @@ func get_all_nushi_fish_ids() -> Array[String]:
 
 
 func get_all_inventory_fish_ids() -> Array[String]:
-	# 捕獲時にsharkは生簀へ送られるため、クーラー正本には非sharkだけを含める。
-	var ids: Array[String] = []
-	for fish_id in get_all_fish_ids():
-		if not bool(get_fish(fish_id).get("shark", false)):
-			ids.append(fish_id)
+	# 料理一覧の正順（通常魚→料理可サメ）を保ち、その後ろへ非サメのヌシ在庫を足す。
+	var ids := get_all_cookable_fish_ids()
 	for fish_id in get_all_nushi_fish_ids():
-		if not ids.has(fish_id) and not bool(get_fish(fish_id).get("shark", false)):
+		if bool(get_fish(fish_id).get("shark", false)):
+			continue
+		if not ids.has(fish_id):
 			ids.append(fish_id)
 	return ids
 
@@ -206,15 +206,62 @@ func inventory_fish_kind_count(inventory: Dictionary) -> int:
 
 
 func get_all_sellable_fish_ids() -> Array[String]:
-	return get_all_inventory_fish_ids()
+	var ids: Array[String] = []
+	for fish_id in get_all_fish_ids():
+		if not bool(get_fish(fish_id).get("shark", false)):
+			ids.append(fish_id)
+	for fish_id in get_all_nushi_fish_ids():
+		if not ids.has(fish_id) and not bool(get_fish(fish_id).get("shark", false)):
+			ids.append(fish_id)
+	return ids
 
 
 func get_all_cookable_fish_ids() -> Array[String]:
+	var ids := _get_all_non_shark_cookable_fish_ids()
+	for fish_id in get_cookable_shark_ids():
+		if not ids.has(fish_id):
+			ids.append(fish_id)
+	return ids
+
+
+func _get_all_non_shark_cookable_fish_ids() -> Array[String]:
 	var ids: Array[String] = []
 	for fish_id in get_all_fish_ids():
 		if not bool(get_fish(fish_id).get("shark", false)):
 			ids.append(fish_id)
 	return ids
+
+
+func is_cookable_shark_id(fish_id: String) -> bool:
+	var fish := get_fish(fish_id)
+	return (
+		not fish.is_empty()
+		and bool(fish.get("shark", false))
+		and not bool(fish.get("boss", false))
+		and bool(fish.get("shark_cookable", false))
+	)
+
+
+func get_cookable_shark_ids() -> Array[String]:
+	var ids: Array[String] = []
+	for fish_id in get_all_fish_ids():
+		if is_cookable_shark_id(fish_id):
+			ids.append(fish_id)
+	return ids
+
+
+func inventory_sellable_fish_total(inventory: Dictionary) -> int:
+	var total := 0
+	for fish_id in get_all_sellable_fish_ids():
+		total += maxi(0, int(inventory.get(fish_id, 0)))
+	return total
+
+
+func inventory_cookable_shark_total(inventory: Dictionary) -> int:
+	var total := 0
+	for fish_id in get_cookable_shark_ids():
+		total += maxi(0, int(inventory.get(fish_id, 0)))
+	return total
 
 
 func get_raiseable_shark_ids() -> Array[String]:
@@ -1114,6 +1161,25 @@ func recipe_exp(fish_id: String, recipe_id: String) -> int:
 	if fish.is_empty() or recipe.is_empty():
 		return 0
 	return int(round(float(fish["food_exp"]) * float(recipe["exp_multiplier"])))
+
+
+func level_unlock_callouts(level_from: int, level_to: int) -> Array[Dictionary]:
+	var callouts: Array[Dictionary] = []
+	if level_from < BOSS_UNLOCK_LEVEL and level_to >= BOSS_UNLOCK_LEVEL:
+		callouts.append({
+			"level": BOSS_UNLOCK_LEVEL,
+			"id": "harbor_boss",
+			"title": "港のぬしに挑戦可能！",
+			"body": "港の大岩周辺で、港のぬしに挑めます。",
+		})
+	if level_from < 38 and level_to >= 38:
+		callouts.append({
+			"level": 38,
+			"id": "large_sharks",
+			"title": "大型サメに挑戦可能！",
+			"body": "危険海域で好物の餌魚を使うと、シュモクザメ／ホオジロザメが現れる。",
+		})
+	return callouts
 
 
 func _is_title_earned(title: Dictionary, stats: Dictionary) -> bool:

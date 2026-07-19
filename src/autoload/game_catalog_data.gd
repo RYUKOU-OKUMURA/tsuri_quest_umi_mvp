@@ -2004,6 +2004,19 @@ const RECIPES: Dictionary = {
 		"buff_value": 0.10,
 		"buff_text": "次の釣行で巻力 +10%",
 	},
+	"shark_tatsuta":
+	{
+		"id": "shark_tatsuta",
+		"name": "竜田揚げ",
+		"unlock_level": 30,
+		"exp_multiplier": 0.25,
+		"shark_only": true,
+		"allowed_fish": ["nekozame", "inuzame", "dochizame", "hoshizame", "eporetto", "darumazame", "fujikujira"],
+		"description": "しっかり下ごしらえした、力のつく揚げ物。次はもっと大きなサメへ！",
+		"buff_stat": "reel_power",
+		"buff_value": 0.12,
+		"buff_text": "次の釣行で巻力 +12%",
+	},
 }
 
 const QUEST_TEMPLATES: Dictionary = {
