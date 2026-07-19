@@ -125,6 +125,15 @@ STATE_PAIRS = {
     "LEVEL_UP_OVERLAY": (EVIDENCE / "2026-07-18_c3_before_levelup.png", Path("/tmp/tsuri_cooking_levelup.png")),
     "STATUS_SUMMARY": (EVIDENCE / "2026-07-18_c3_before_status.png", Path("/tmp/tsuri_cooking_status.png")),
 }
+# C3採用後に容量未実装の事実へ合わせたクーラー値plateだけを、旧beforeとの
+# 履歴差分として許可する。formal afterは現行画素を完全一致で固定するため、
+# この矩形内の将来変更もread-only checkのformal比較で検出される。
+POST_C3_ALLOWED_REGRESSION_BBOXES = {
+    "COOK_SELECT": (760, 670, 900, 710),
+    "MEAL_RESULT": (770, 550, 910, 590),
+    "LEVEL_UP_OVERLAY": (760, 670, 910, 710),
+    "STATUS_SUMMARY": (575, 375, 705, 420),
+}
 
 
 def _load(path: Path) -> Image.Image:
@@ -164,6 +173,21 @@ def _bbox(a: Image.Image, b: Image.Image) -> tuple[int, int, int, int] | None:
 
 def _json_bbox(bounds: tuple[int, int, int, int] | None) -> list[int] | None:
     return None if bounds is None else list(bounds)
+
+
+def _bbox_is_within(
+    bounds: list[int] | None, allowed: tuple[int, int, int, int]
+) -> bool:
+    if bounds is None:
+        return True
+    if len(bounds) != 4:
+        return False
+    return (
+        bounds[0] >= allowed[0]
+        and bounds[1] >= allowed[1]
+        and bounds[2] <= allowed[2]
+        and bounds[3] <= allowed[3]
+    )
 
 
 def _repo_relative(path: Path, root: Path = ROOT) -> str:
@@ -535,8 +559,14 @@ def main() -> int:
     if args.check:
         _check_formal_bundle(formal_images, report, REPORT_PATH)
         for state, details in report["regression"].items():
-            if state != "EXP_GAIN" and not bool(details["pixel_identical"]):
-                raise SystemExit(f"C3 changed non-EXP_GAIN state: {state} bbox={details['diff_bbox']}")
+            if state == "EXP_GAIN" or bool(details["pixel_identical"]):
+                continue
+            allowed = POST_C3_ALLOWED_REGRESSION_BBOXES.get(state)
+            if allowed is None or not _bbox_is_within(details["diff_bbox"], allowed):
+                raise SystemExit(
+                    f"C3 changed non-EXP_GAIN state outside allowed post-C3 plate: "
+                    f"{state} bbox={details['diff_bbox']} allowed={allowed}"
+                )
         print(f"C3 evidence check passed (read-only): {REPORT_PATH}")
     else:
         for path, image in formal_images.items():

@@ -25,7 +25,49 @@ EXPECTED_MANIFEST_STATES = {
     "EXP_GAIN": "EXP_GAIN",
     "LEVEL_UP_OVERLAY": "LEVEL_UP_OVERLAY",
     "STATUS_SUMMARY": "STATUS_SUMMARY",
+    "SHARK_COOK_SELECT": "current_prep_summary",
+    "SHARK_MEAL_RESULT": "MEAL_RESULT",
+    "SHARK_EXP_GAIN": "EXP_GAIN_LEVELUP",
+    "SHARK_LEVEL_UP_OVERLAY": "LEVEL_UP_OVERLAY",
+    "SHARK_STATUS_SUMMARY": "STATUS_SUMMARY",
 }
+SHARK_CAPTURES = {
+    "SHARK_COOK_SELECT": Path("/tmp/tsuri_cooking_shark_select.png"),
+    "SHARK_MEAL_RESULT": Path("/tmp/tsuri_cooking_shark_result.png"),
+    "SHARK_EXP_GAIN": Path("/tmp/tsuri_cooking_shark_exp.png"),
+    "SHARK_LEVEL_UP_OVERLAY": Path("/tmp/tsuri_cooking_shark_levelup.png"),
+    "SHARK_STATUS_SUMMARY": Path("/tmp/tsuri_cooking_shark_status.png"),
+}
+EXPECTED_SHARK_OBSERVATIONS = {
+    "SHARK_COOK_SELECT": {
+        "selected_fish_id": "eporetto",
+        "selected_recipe_id": "shark_tatsuta",
+        "dish_title": "エポレットシャークの竜田揚げ",
+    },
+    "SHARK_MEAL_RESULT": {
+        "dish_name": "エポレットシャークの竜田揚げ",
+        "total_exp": 1053,
+    },
+    "SHARK_EXP_GAIN": {
+        "exp_value": "+1053 EXP",
+        "effect_name": "竜田揚げ",
+        "effect_name_visible": True,
+    },
+    "SHARK_LEVEL_UP_OVERLAY": {
+        "unlock_title": "大型サメに挑戦可能！",
+        "unlock_body": "危険海域で好物の餌魚を使うと、シュモクザメ／ホオジロザメが現れる。",
+    },
+    "SHARK_STATUS_SUMMARY": {
+        "meal_name": "エポレットシャークの竜田揚げ",
+        "meal_name_visible": True,
+    },
+}
+
+
+def capture_paths_by_state() -> dict[str, Path]:
+    captures = {str(state["id"]): Path(state["capture"]) for state in cooking_reference_report.STATES}
+    captures.update(SHARK_CAPTURES)
+    return captures
 
 
 def png_size(path: Path) -> tuple[int, int]:
@@ -103,9 +145,10 @@ def check_manifest(failures: list[str]) -> None:
     if not isinstance(captures, list):
         failures.append(f"capture manifest missing captures list {MANIFEST}")
         return
-    if len(captures) != len(cooking_reference_report.STATES):
+    expected_captures = capture_paths_by_state()
+    if len(captures) != len(expected_captures):
         failures.append(
-            f"capture manifest expected {len(cooking_reference_report.STATES)} captures, got {len(captures)}"
+            f"capture manifest expected {len(expected_captures)} captures, got {len(captures)}"
         )
         return
     by_state = {}
@@ -118,13 +161,12 @@ def check_manifest(failures: list[str]) -> None:
             failures.append(f"capture manifest has duplicate state {state_id}")
             return
         by_state[state_id] = entry
-    for state in cooking_reference_report.STATES:
-        state_id = str(state["id"])
+    for state_id, capture in expected_captures.items():
         entry = by_state.get(state_id)
         if entry is None:
             failures.append(f"capture manifest missing state {state_id}")
             continue
-        expected_capture = str(Path(state["capture"]))
+        expected_capture = str(capture)
         if entry.get("capture") != expected_capture:
             failures.append(
                 f"capture manifest {state_id} expected capture {expected_capture}, got {entry.get('capture')}"
@@ -140,13 +182,17 @@ def check_manifest(failures: list[str]) -> None:
                 f"capture manifest {state_id} expected size {EXPECTED_SIZE[0]}x{EXPECTED_SIZE[1]}, "
                 f"got {entry.get('width')}x{entry.get('height')}"
             )
+        if state_id in EXPECTED_SHARK_OBSERVATIONS:
+            observed = entry.get("observed")
+            if observed != EXPECTED_SHARK_OBSERVATIONS[state_id]:
+                failures.append(
+                    f"capture manifest {state_id} runtime observation mismatch: {observed!r}"
+                )
 
 
 def check_capture_uniqueness(failures: list[str]) -> None:
     hashes: dict[str, list[str]] = {}
-    for state in cooking_reference_report.STATES:
-        state_id = str(state["id"])
-        capture = Path(state["capture"])
+    for state_id, capture in capture_paths_by_state().items():
         if not capture.exists():
             continue
         digest = hashlib.sha256(capture.read_bytes()).hexdigest()
@@ -154,7 +200,7 @@ def check_capture_uniqueness(failures: list[str]) -> None:
     if not hashes:
         return
     for state_ids in hashes.values():
-        if len(state_ids) >= 3:
+        if len(state_ids) >= 2:
             failures.append(
                 "capture frames are stale or duplicated across states: %s"
                 % ", ".join(state_ids)
@@ -193,6 +239,11 @@ def main() -> int:
     ):
         before = len(failures)
         check_png(path, label, failures, EXPECTED_SIZE)
+        if len(failures) > before and not path.exists():
+            missing_capture_failures.append(failures[-1])
+    for state_id, path in SHARK_CAPTURES.items():
+        before = len(failures)
+        check_png(path, f"{state_id} capture", failures, EXPECTED_SIZE)
         if len(failures) > before and not path.exists():
             missing_capture_failures.append(failures[-1])
     if not missing_capture_failures:

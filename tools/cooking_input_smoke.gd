@@ -34,6 +34,9 @@ func _ready() -> void:
 	await _verify_normal_focus_graph_and_semantic_restore()
 	if _failed:
 		return
+	await _verify_shark_focus_graph()
+	if _failed:
+		return
 	await _verify_locked_and_empty_graphs()
 	if _failed:
 		return
@@ -145,6 +148,24 @@ func _verify_normal_focus_graph_and_semantic_restore() -> void:
 	await _send_key_with_echo(KEY_ENTER)
 	_expect(screen._selected_recipe_id == "salt_grill", "recipe A to B to A should restore the original selection")
 	_expect(_focus_owner() == recipe_a, "recipe A to B to A should keep the restored semantic recipe focus")
+	await _free_screen(screen)
+
+
+func _verify_shark_focus_graph() -> void:
+	_seed_progress(37, {"eporetto": 2})
+	PlayerProgress.eaten_recipes = {"eporetto:shark_tatsuta": 1}
+	var screen: Variant = await _make_screen()
+	var shark_recipe := _recipe_card(screen, "shark_tatsuta")
+	_expect(String(screen.get("_selected_fish_id")) == "eporetto", "long-name cookable shark should be initially selected")
+	_expect(String(screen.get("_selected_recipe_id")) == "shark_tatsuta", "shark_tatsuta should be the safe initial shark recipe")
+	_expect(_focus_owner() == shark_recipe, "shark_tatsuta should receive initial focus")
+	_expect(shark_recipe != null and shark_recipe.focus_mode == Control.FOCUS_ALL, "shark_tatsuta should be focusable")
+	for recipe_id in ["salt_grill", "sashimi", "simmered", "soup", "fry"]:
+		var unavailable := _recipe_card(screen, recipe_id)
+		_expect(unavailable != null and unavailable.focus_mode == Control.FOCUS_NONE, "%s should leave the shark focus graph" % recipe_id)
+	var candidates: Array[Control] = screen.keyboard_focus_candidates()
+	_expect_closed_graph(candidates)
+	_expect(candidates.has(shark_recipe), "shark focus graph should retain the dedicated recipe")
 	await _free_screen(screen)
 
 

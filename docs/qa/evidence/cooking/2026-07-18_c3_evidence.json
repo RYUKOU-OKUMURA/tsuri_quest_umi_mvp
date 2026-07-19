@@ -3,16 +3,16 @@
   "scope": "C3 EXP_GAIN祝祭 Top1 exp_burst_frame 1 slot",
   "representative": {
     "before_file_sha256": "11925c6f2737b329bb74156bf147188f503d365d3df731ea987b57017fbd2ee4",
-    "after_file_sha256": "508a4ca65a0792b4522908c4228a108d161199d828b39ef8493f3bc7c298ac73",
+    "after_file_sha256": "f598c8b157666926bd04d3e2dc55628a0c67e5818be3cda47eed3c978be879a3",
     "reference_file_sha256": "2707c7372490451abd700946bbe7969b2f645fbf15f27a9ff5ccd536f4216686",
     "before_decoded_rgba_sha256": "5ba8652c030673d3083eda396001c76d3019da99baa687878f61a33f2ede632d",
-    "after_decoded_rgba_sha256": "d0ab7cf7606ab8094c6eb4d540b5542976d3145d6444024adf7746308a41e4fa",
+    "after_decoded_rgba_sha256": "471be86797ab31ad26af238cb6d09c9ba3245cc7426f0bd321761f44bf3ceeb1",
     "reference_decoded_rgba_sha256": "e2912a4037c965cd82227ba67037a008a8ac5c086d2ce8f8f7daababcad77da5",
     "before_after_diff_bbox": [
       418,
       165,
       976,
-      513
+      570
     ],
     "after_reference_size": [
       1672,
@@ -26,8 +26,8 @@
   "high_risk": {
     "state": "EXP_GAIN_LEVELUP",
     "file": "docs/qa/evidence/cooking/2026-07-18_c3_highrisk_exp_gain_levelup.png",
-    "file_sha256": "e184bd81f37f77d34abff3bda974d3acf3fc0d426920a0231cc8bdb0d108409b",
-    "decoded_rgba_sha256": "4cfa99d7eabdd25a61005b781eeb2c1e651831b4368c7cf3e5984301e4f9012e",
+    "file_sha256": "2be95b9563f1c132ab7c6126d30d231de67341873e53ab949ddc98dd265bab19",
+    "decoded_rgba_sha256": "325b2c2abbb20091bb91b81e3e429ea38bf6852ca6e216c66681c86297b9c472",
     "note": "全5ケースをEXP_GAINの実runtime previewで再撮影。EXP_GAIN_LEVELUPはoverlay受理前。",
     "manifest": "/tmp/tsuri_cooking_c3_highrisk_manifest.json",
     "runtime_source": "tools/cooking_preview.gd",
@@ -37,8 +37,8 @@
         "case_id": "EXP_GAIN_LEVELUP",
         "source_capture": "/tmp/tsuri_cooking_c3_exp_gain_levelup.png",
         "file": "docs/qa/evidence/cooking/2026-07-18_c3_highrisk_exp_gain_levelup.png",
-        "file_sha256": "e184bd81f37f77d34abff3bda974d3acf3fc0d426920a0231cc8bdb0d108409b",
-        "decoded_rgba_sha256": "4cfa99d7eabdd25a61005b781eeb2c1e651831b4368c7cf3e5984301e4f9012e",
+        "file_sha256": "2be95b9563f1c132ab7c6126d30d231de67341873e53ab949ddc98dd265bab19",
+        "decoded_rgba_sha256": "325b2c2abbb20091bb91b81e3e429ea38bf6852ca6e216c66681c86297b9c472",
         "size": [
           1280,
           720
@@ -65,8 +65,8 @@
         "case_id": "EXP_GAIN_FIRST_BONUS",
         "source_capture": "/tmp/tsuri_cooking_c3_exp_gain_first_bonus.png",
         "file": "docs/qa/evidence/cooking/2026-07-18_c3_highrisk_exp_gain_first_bonus.png",
-        "file_sha256": "b07db4354d6a36d419c4b8e633d65e4073938a19410d13ece42eb6921fca8d66",
-        "decoded_rgba_sha256": "b80ccac5f7530720dea51b46db4bc24ed74870a257fa06677c49dfb6bf336d37",
+        "file_sha256": "aefbd4c51fc017bdcf010a6c86b94d144caf393edc5b681afad4458f536e72b7",
+        "decoded_rgba_sha256": "353383f7646b7a576677bd8f7cca091ecdc8f0fd16dca32572ce74e2d1231d11",
         "size": [
           1280,
           720
@@ -93,8 +93,8 @@
         "case_id": "EXP_GAIN_NO_BONUS",
         "source_capture": "/tmp/tsuri_cooking_c3_exp_gain_no_bonus.png",
         "file": "docs/qa/evidence/cooking/2026-07-18_c3_highrisk_exp_gain_no_bonus.png",
-        "file_sha256": "eecc449b12a02f366249de64f682c2e8c979000f71bd4613830feb34ee25f2c3",
-        "decoded_rgba_sha256": "7200ef1f22e6f3fb8c6b6241b94999822ebbe36513d3e06ba1023d574622403f",
+        "file_sha256": "81340ab6c2ec4c5667313aed2d6b368ea5e31ee9af644ee536cbb35862f1001f",
+        "decoded_rgba_sha256": "1718633b1d28f6672e264c6e60c14e5f58e73f80083d774a2d19b25017ff23b5",
         "size": [
           1280,
           720
@@ -121,8 +121,8 @@
         "case_id": "EXP_GAIN_EXP_CAP",
         "source_capture": "/tmp/tsuri_cooking_c3_exp_gain_exp_cap.png",
         "file": "docs/qa/evidence/cooking/2026-07-18_c3_highrisk_exp_gain_exp_cap.png",
-        "file_sha256": "c39b050cfb1d7a9ea4b14cc2c82834af9bfebce464773fae38cd7c66af8f27f9",
-        "decoded_rgba_sha256": "70762a0ff618cad9d21872bcc067d1e25f35dd927a64f7f26fcd76500cb27fbb",
+        "file_sha256": "8c638140ec15f20415b8fda19681dfb080114bd947566cc9ef5bde2fcd0e86bb",
+        "decoded_rgba_sha256": "2ae0d0472601f64638d6914cccedb0aac32b3c1c70c231c12f47a8ece9aa9068",
         "size": [
           1280,
           720
@@ -149,8 +149,8 @@
         "case_id": "EXP_GAIN_LONG_BUFF",
         "source_capture": "/tmp/tsuri_cooking_c3_exp_gain_long_buff.png",
         "file": "docs/qa/evidence/cooking/2026-07-18_c3_highrisk_exp_gain_long_buff.png",
-        "file_sha256": "cfd0b8fccdab679f8d3e0d686a0ceb45320e017ae4fd663176d4e8475eab1bad",
-        "decoded_rgba_sha256": "fea0ddde96cf079228e13d6ba5319764245b851bcad8e8de0d9b1ce0715cf06d",
+        "file_sha256": "24d0e68b6fc9588c60ffdf4286ba344038eb8d81542f2376298d20c1e5bd1b42",
+        "decoded_rgba_sha256": "b7a64f19bd24148440c9105b02ce9eeefbe4b9d9360376fdf0a2ca3533c62e60",
         "size": [
           1280,
           720
@@ -177,39 +177,59 @@
   "regression": {
     "COOK_SELECT": {
       "before_file_sha256": "bd23bf0c4b15a7a23a0cbcaa84029d5cd0b956522d4c86d5b4e23a06ce2ec372",
-      "after_file_sha256": "bd23bf0c4b15a7a23a0cbcaa84029d5cd0b956522d4c86d5b4e23a06ce2ec372",
+      "after_file_sha256": "05c3f503f5ecd0993a04de632ef2b8e4f5e369c63d8fe898b7dc45a609055991",
       "before_decoded_rgba_sha256": "92fde6eb1bbd711c8d499de53001171c8bb20be1cf392b342db3b4371205d085",
-      "after_decoded_rgba_sha256": "92fde6eb1bbd711c8d499de53001171c8bb20be1cf392b342db3b4371205d085",
+      "after_decoded_rgba_sha256": "094c48d0a6b420d55e31855f971935411bdae1d464f9d810764b1c586e832908",
       "after_evidence": "docs/qa/evidence/cooking/2026-07-18_c3_after_cook_select.png",
-      "diff_bbox": null,
-      "pixel_identical": true
+      "diff_bbox": [
+        772,
+        680,
+        876,
+        704
+      ],
+      "pixel_identical": false
     },
     "MEAL_RESULT": {
       "before_file_sha256": "59fd1e74554362032cddf22ae89ca918d4ed22276cbde6d59562f8959fa1b54f",
-      "after_file_sha256": "59fd1e74554362032cddf22ae89ca918d4ed22276cbde6d59562f8959fa1b54f",
+      "after_file_sha256": "7f86eca339e4598100874136b5bf8fa46f317014639fe51524f59ae208f2589c",
       "before_decoded_rgba_sha256": "464fda75f4f85f49d1fec9c5dc4c52a073e9f1d412dcf79ef68d60fe2fa618e1",
-      "after_decoded_rgba_sha256": "464fda75f4f85f49d1fec9c5dc4c52a073e9f1d412dcf79ef68d60fe2fa618e1",
+      "after_decoded_rgba_sha256": "ae464d4f080f3d3152bfd00eee13460f7074eb875f38cfe31d7d5051fd10d996",
       "after_evidence": "docs/qa/evidence/cooking/2026-07-18_c3_after_meal_result.png",
-      "diff_bbox": null,
-      "pixel_identical": true
+      "diff_bbox": [
+        785,
+        559,
+        900,
+        584
+      ],
+      "pixel_identical": false
     },
     "LEVEL_UP_OVERLAY": {
       "before_file_sha256": "0c377ce91e175faa7130873b09d91e46a12236a4e162b8d3c1ce3a6547ce0d31",
-      "after_file_sha256": "0c377ce91e175faa7130873b09d91e46a12236a4e162b8d3c1ce3a6547ce0d31",
+      "after_file_sha256": "f647a81b0c858e0a55901bb97b6e53576fa2bc5bdfda6fc014d22f485cc5606f",
       "before_decoded_rgba_sha256": "c94fb37b5344aefd107a86c280aaa318945e714a4bb1f3cc4644c768512d006d",
-      "after_decoded_rgba_sha256": "c94fb37b5344aefd107a86c280aaa318945e714a4bb1f3cc4644c768512d006d",
+      "after_decoded_rgba_sha256": "2ff6cd2e9c5736415938575edd7a0a66b91b50b5982afffe36d800df5f4fb80e",
       "after_evidence": "docs/qa/evidence/cooking/2026-07-18_c3_after_level_up_overlay.png",
-      "diff_bbox": null,
-      "pixel_identical": true
+      "diff_bbox": [
+        774,
+        681,
+        875,
+        704
+      ],
+      "pixel_identical": false
     },
     "STATUS_SUMMARY": {
       "before_file_sha256": "61c55c190df98cb3958afdfaadfb0eb98a93801ce6168ef5a1e35653fd1c0d4e",
-      "after_file_sha256": "61c55c190df98cb3958afdfaadfb0eb98a93801ce6168ef5a1e35653fd1c0d4e",
+      "after_file_sha256": "3c4dda885e1f5386ef16150c1f1c41b4bc168443ab667b25645db63bfafb4e61",
       "before_decoded_rgba_sha256": "ddb8519b86054c66a7c1c5bc774cad61468bcc8642939c68a2aa85480ff90676",
-      "after_decoded_rgba_sha256": "ddb8519b86054c66a7c1c5bc774cad61468bcc8642939c68a2aa85480ff90676",
+      "after_decoded_rgba_sha256": "f3c6b95b49f3b2ac3fddba5069edaf2e69265f2bc2929db4f5b0c03fd2b69198",
       "after_evidence": "docs/qa/evidence/cooking/2026-07-18_c3_after_status_summary.png",
-      "diff_bbox": null,
-      "pixel_identical": true
+      "diff_bbox": [
+        588,
+        387,
+        690,
+        409
+      ],
+      "pixel_identical": false
     }
   },
   "project_godot_sha256": "6278ee51b8f876d2c88f65c6f9c7a725d05e300edb780845a820548a781146ae",

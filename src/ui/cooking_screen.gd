@@ -36,6 +36,8 @@ const COOKING_FISH_DISPLAY_ORDER := [
 	"suzuki",
 	"boss_kurodai",
 ]
+const NORMAL_RECIPE_DISPLAY_ORDER := ["salt_grill", "sashimi", "simmered", "soup", "fry"]
+const SHARK_RECIPE_ID := "shark_tatsuta"
 const COOKING_FISH_MIN_VISIBLE_ROWS := 6
 const FISH_SCROLL_DEADZONE := 12
 const FISH_ROW_ICON_MIN_WIDTH := 120.0
@@ -1091,7 +1093,7 @@ func _make_fish_card(fish_id: String, count: int) -> Control:
 	icon.modulate = Palette.COOKING_FISH_ICON_TINT if owned else Palette.COOKING_FISH_ICON_MUTED_TINT
 	row.add_child(icon)
 	var display_name := _fish_row_display_name(fish_id, String(fish.get("name", fish_id)))
-	var name_font_size := 20 if display_name.length() <= 3 else 15
+	var name_font_size := 20 if display_name.length() <= 3 else 12 if display_name.length() >= 8 else 15
 	var name := make_label(
 		display_name,
 		name_font_size,
@@ -1100,11 +1102,17 @@ func _make_fish_card(fish_id: String, count: int) -> Control:
 		Palette.COOKING_FISH_NAME_OUTLINE
 	)
 	name.custom_minimum_size = Vector2(FISH_ROW_NAME_MIN_WIDTH, 0.0)
+	if display_name.length() >= 8:
+		name.custom_minimum_size.y = 30.0
 	name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	name.size_flags_stretch_ratio = 1.0
 	name.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	name.autowrap_mode = TextServer.AUTOWRAP_OFF
-	name.clip_text = true
+	name.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY if display_name.length() >= 8 else TextServer.AUTOWRAP_OFF
+	if display_name.length() >= 8:
+		name.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+		name.clip_text = false
+	else:
+		name.clip_text = true
 	row.add_child(name)
 	var amount_text := "× %d 匹" % count if owned else "未所持"
 	var amount_color := Palette.COOKING_FISH_AMOUNT_TEXT if owned else Palette.COOKING_FISH_AMOUNT_MUTED_TEXT
@@ -1272,27 +1280,33 @@ func _rebuild_recipe_cards() -> void:
 
 func _recipe_entries_for_fish(fish_id: String) -> Array[Dictionary]:
 	var entries: Array[Dictionary] = []
-	for recipe_id_variant in GameData.RECIPES.keys():
-		var recipe_id := String(recipe_id_variant)
+	var cookable_shark := GameData.is_cookable_shark_id(fish_id)
+	var recipe_ids: Array[String] = []
+	if cookable_shark:
+		recipe_ids.append(SHARK_RECIPE_ID)
+	for recipe_id_variant in NORMAL_RECIPE_DISPLAY_ORDER:
+		recipe_ids.append(String(recipe_id_variant))
+	for recipe_id in recipe_ids:
 		var recipe := GameData.get_recipe(recipe_id)
+		if recipe.is_empty():
+			continue
 		var allowed = recipe.get("allowed_fish", [])
 		entries.append(
 			{
 				"recipe": recipe,
 				"locked": PlayerProgress.level < int(recipe.get("unlock_level", 1)),
-				"unavailable": fish_id not in allowed,
+				"unavailable": (not cookable_shark and bool(recipe.get("shark_only", false))) or fish_id not in allowed,
 			}
 		)
-	entries.sort_custom(
-		func(a: Dictionary, b: Dictionary) -> bool:
-			return int(Dictionary(a.get("recipe", {})).get("unlock_level", 1)) < int(Dictionary(b.get("recipe", {})).get("unlock_level", 1))
-	)
 	return entries
 
 
 func _recipe_card_title_text(recipe: Dictionary, locked: bool, unavailable: bool) -> String:
 	var recipe_id := String(recipe.get("id", ""))
 	var recipe_name := String(recipe.get("name", ""))
+	if recipe_id == SHARK_RECIPE_ID:
+		# 小カードは調理法だけを示し、フル料理名は右詳細タイトルで担保する。
+		return recipe_name
 	var fish_id := _recipe_material_fish_id(recipe, locked, unavailable)
 	if fish_id.is_empty():
 		return recipe_name
@@ -1335,7 +1349,7 @@ func _recipe_card_title_slot(title_text: String, node_name: String) -> PanelCont
 	title_margin.add_theme_constant_override("margin_right", 8)
 	title_margin.add_theme_constant_override("margin_bottom", 1)
 	slot.add_child(title_margin)
-	var title_font_size := 12 if title_text.length() <= 7 else 11
+	var title_font_size := 10 if title_text.length() >= 11 else 12 if title_text.length() <= 7 else 11
 	var title := make_screen_label(
 		title_text,
 		title_font_size,
@@ -1351,8 +1365,12 @@ func _recipe_card_title_slot(title_text: String, node_name: String) -> PanelCont
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	title.autowrap_mode = TextServer.AUTOWRAP_OFF
-	title.clip_text = true
+	title.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY if title_text.length() >= 11 else TextServer.AUTOWRAP_OFF
+	if title_text.length() >= 11:
+		title.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+		title.clip_text = false
+	else:
+		title.clip_text = true
 	title_margin.add_child(title)
 	return slot
 
@@ -1677,9 +1695,16 @@ func _refresh_detail() -> void:
 		_selected_recipe_id,
 		String(recipe["name"])
 	)
+	_dish_title.add_theme_font_size_override("font_size", 24 if _dish_title.text.length() >= 11 else 31)
 	_dish_subtitle.text = String(recipe.get("description", ""))
+	_dish_subtitle.add_theme_font_size_override("font_size", 11 if _dish_subtitle.text.length() >= 28 else 13)
 	_dish_image.texture = _featured_dish_texture(_selected_recipe_id)
 	_material_value.text = "%s ×1" % String(fish["name"])
+	_material_value.add_theme_font_size_override("font_size", 15 if _material_value.text.length() >= 10 else 18)
+	_material_value.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY if _material_value.text.length() >= 10 else TextServer.AUTOWRAP_OFF
+	if _material_value.text.length() >= 10:
+		_material_value.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+		_material_value.clip_text = false
 	_stock_value.text = "%d / 1" % count
 	_exp_value.text = "+%d EXP" % total_exp
 	_bonus_value.text = "初回 +%d EXP" % first_bonus if first_time else "初回済"
@@ -1948,6 +1973,81 @@ func _find_named_control(root: Node, node_name: String) -> Control:
 	return null
 
 
+func _fit_long_dish_labels(root: Node, dish_name: String, recipe_id := "") -> void:
+	if dish_name.is_empty() or recipe_id != SHARK_RECIPE_ID:
+		return
+	var root_control := root as Control
+	if root_control == null:
+		return
+	var font := root_control.get_theme_default_font()
+	if font == null or font.get_string_size(dish_name, HORIZONTAL_ALIGNMENT_LEFT, -1.0, 20).x <= 220.0:
+		return
+	_fit_matching_dish_labels(root, dish_name, true)
+	var reward_meal_card := _find_named_control(root, "RewardStatusMealCard")
+	if reward_meal_card != null:
+		_fit_reward_status_dish_label(reward_meal_card, dish_name)
+	var total_exp_card := _find_named_control(root, "RewardCardTotalExp")
+	if total_exp_card != null:
+		_fit_total_exp_label(total_exp_card)
+
+
+func _fit_matching_dish_labels(node: Node, dish_name: String, compact_small_labels: bool) -> void:
+	if node is Label:
+		var label := node as Label
+		if label.text == dish_name and label.name != "StatusMealName":
+			if compact_small_labels and label.size.x <= 270.0:
+				label.text = _compact_dish_name(dish_name)
+			else:
+				_fit_label_to_width(label, 20, 14, maxf(label.size.x, 220.0))
+			label.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY
+			label.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+			label.clip_text = false
+	for child in node.get_children():
+		_fit_matching_dish_labels(child, dish_name, compact_small_labels)
+
+
+func _fit_reward_status_dish_label(node: Node, dish_name: String) -> void:
+	if node is Label:
+		var label := node as Label
+		if label.text.begins_with(dish_name):
+			label.text = _compact_dish_name(dish_name)
+			label.add_theme_font_size_override("font_size", 10)
+			label.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+			label.clip_text = false
+	for child in node.get_children():
+		_fit_reward_status_dish_label(child, dish_name)
+
+
+func _fit_total_exp_label(node: Node) -> void:
+	if node is Label:
+		var label := node as Label
+		if label.text.begins_with("+") and label.text.ends_with(" EXP"):
+			_fit_label_to_width(label, 18, 15, 160.0)
+			label.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+			label.clip_text = false
+	for child in node.get_children():
+		_fit_total_exp_label(child)
+
+
+func _fit_label_to_width(label: Label, maximum_size: int, minimum_size: int, fallback_width: float) -> void:
+	var font := label.get_theme_font("font")
+	if font == null:
+		return
+	var width_budget := label.size.x if label.size.x > 1.0 else fallback_width
+	for font_size in range(maximum_size, minimum_size - 1, -1):
+		if font.get_string_size(label.text, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size).x <= width_budget:
+			label.add_theme_font_size_override("font_size", font_size)
+			return
+	label.add_theme_font_size_override("font_size", minimum_size)
+
+
+func _compact_dish_name(dish_name: String) -> String:
+	var cooking_method_start := dish_name.rfind("の")
+	if cooking_method_start >= 0 and cooking_method_start + 1 < dish_name.length():
+		return dish_name.substr(cooking_method_start + 1)
+	return dish_name
+
+
 func _handle_cooking_cancel() -> void:
 	var overlay := _active_cooking_overlay()
 	if overlay == null:
@@ -2145,6 +2245,11 @@ func preview_show_meal_reward_result(result: Dictionary, leveled: bool) -> void:
 	var panel := CookingRewardPanelScript.new()
 	add_child(panel)
 	panel.show_meal_result(result)
+	_fit_long_dish_labels(
+		panel,
+		String(result.get("dish_name", "")),
+		String(Dictionary(result.get("buff", {})).get("recipe_id", ""))
+	)
 	_activate_overlay_keyboard_focus(panel, "RewardConfirmButton")
 
 
@@ -2263,7 +2368,7 @@ func _show_status_summary() -> void:
 	_result_body.add_child(
 		_prep_summary_card(
 			"クーラーボックス",
-			"%d / 20" % _total_fish_count(),
+			"%d匹保管中" % _total_fish_count(),
 			Palette.GAUGE_CYAN_HI,
 			"fish_mini",
 			"PrepSummaryCardFish"
@@ -2285,6 +2390,11 @@ func _show_status_overlay() -> void:
 	add_child(panel)
 	panel.closed.connect(func() -> void: navigate("harbor"))
 	panel.show_summary()
+	_fit_long_dish_labels(
+		panel,
+		String(PlayerProgress.pending_buff.get("name", "")),
+		String(PlayerProgress.pending_buff.get("recipe_id", ""))
+	)
 	_activate_overlay_keyboard_focus(panel, "StatusReturnButton")
 
 
@@ -2348,6 +2458,11 @@ func _show_reward_overlay(
 	var panel := CookingRewardPanelScript.new()
 	add_child(panel)
 	panel.show_meal_result(_with_meal_status_snapshot(result, meal_status_snapshot))
+	_fit_long_dish_labels(
+		panel,
+		String(result.get("dish_name", "")),
+		String(Dictionary(result.get("buff", {})).get("recipe_id", ""))
+	)
 	panel.closed.connect(
 		func() -> void:
 			_show_exp_reward_overlay(
@@ -2394,6 +2509,11 @@ func _show_exp_reward_overlay(
 	var panel := CookingRewardPanelScript.new()
 	add_child(panel)
 	panel.show_reward(result, exp_before, exp_after, exp_max, leveled, level_before, PlayerProgress.level)
+	_fit_long_dish_labels(
+		panel,
+		String(result.get("dish_name", "")),
+		String(Dictionary(result.get("buff", {})).get("recipe_id", ""))
+	)
 	if leveled and not _preview_suppress_level_overlay:
 		_pending_level_up = {
 			"level_from": level_before,
@@ -2555,7 +2675,7 @@ func _prep_summary_card(
 	value_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	value_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	value_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	value_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	value_label.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY if value.length() >= 18 else TextServer.AUTOWRAP_OFF
 	value_label.clip_text = true
 	text_box.add_child(value_label)
 	return card
@@ -2667,6 +2787,8 @@ func _fish_portrait(fish_id: String) -> Texture2D:
 
 
 func _recipe_icon(recipe_id: String) -> Texture2D:
+	if recipe_id == SHARK_RECIPE_ID:
+		recipe_id = "fry"
 	var idx := 5 if recipe_id == "locked" else int(RECIPE_ICON_INDEX.get(recipe_id, 0))
 	return _atlas(CookingAssets.DISH_ICON_SHEET, idx, 3, 2)
 

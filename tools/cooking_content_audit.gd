@@ -24,11 +24,13 @@ func _ready() -> void:
 
 	_audit_required_assets()
 	await _audit_cook_select()
+	await _audit_shark_cook_select_and_rewards()
 	await _audit_hard_cook_select_exp()
 	await _audit_exp_gain()
 	await _audit_exp_gain_level_up()
 	await _audit_meal_result()
 	await _audit_level_up()
+	await _audit_level_unlock_subcases()
 	await _audit_status_summary()
 
 	if not _failures.is_empty():
@@ -200,7 +202,7 @@ func _audit_cook_select() -> void:
 			"効果中の料理",
 			"サバの味噌煮 / あと1回",
 			"クーラーボックス",
-			"19 / 20",
+			"19匹保管中",
 			"所持金",
 			"1,250 G",
 		]
@@ -343,6 +345,136 @@ func _audit_hard_cook_select_exp() -> void:
 	PlayerProgress.difficulty_id = GameData.DEFAULT_DIFFICULTY_ID
 
 
+func _audit_shark_cook_select_and_rewards() -> void:
+	PlayerProgress.difficulty_id = GameData.DEFAULT_DIFFICULTY_ID
+	PlayerProgress.level = 37
+	PlayerProgress.exp = 0
+	PlayerProgress.inventory.clear()
+	PlayerProgress.inventory["eporetto"] = 2
+	PlayerProgress.eaten_recipes = {"eporetto:shark_tatsuta": 1}
+	PlayerProgress.pending_buff = {
+		"recipe_id": "salt_grill",
+		"name": "アジの塩焼き",
+		"stat": "max_energy",
+		"value": 0.05,
+		"text": "次の釣行で最大体力 +5%",
+	}
+	var screen := await _mount_cooking_screen()
+	var entries: Array = screen.call("_recipe_entries_for_fish", "eporetto")
+	var ids: Array[String] = []
+	for entry_variant in entries:
+		var entry := Dictionary(entry_variant)
+		ids.append(String(Dictionary(entry.get("recipe", {})).get("id", "")))
+		if ids.back() != "shark_tatsuta" and not bool(entry.get("unavailable", false)):
+			_failures.append("SHARK_COOK_SELECT: normal recipes must remain unavailable.")
+	if ids != ["shark_tatsuta", "salt_grill", "sashimi", "simmered", "soup", "fry"]:
+		_failures.append("SHARK_COOK_SELECT: expected fixed 3x2 recipe order, got %s." % [ids])
+	if String(screen.get("_selected_recipe_id")) != "shark_tatsuta":
+		_failures.append("SHARK_COOK_SELECT: shark_tatsuta must be the initial selection.")
+	await _expect_texts(
+		"SHARK_COOK_SELECT",
+		screen,
+		["エポレットシャーク", "エポレットシャークの竜田揚げ", "巻力 +12%", "初回済"]
+	)
+	_expect_texture_rect_path(
+		"SHARK_COOK_SELECT",
+		screen,
+		"SelectedDishFeatureImage",
+		"res://assets/showcase/cooking/dish_feature_shark_tatsuta.png"
+	)
+	var shark_result := {
+		"dish_name": "エポレットシャークの竜田揚げ",
+		"base_exp": 1053,
+		"first_time": false,
+		"first_bonus": 0,
+		"total_exp": 1053,
+		"leveled_to": [38],
+		"buff": {
+			"recipe_id": "shark_tatsuta",
+			"name": "エポレットシャークの竜田揚げ",
+			"stat": "reel_power",
+			"value": 0.12,
+			"text": "次の釣行で巻力 +12%",
+		},
+	}
+	screen.preview_show_meal_reward_result(shark_result, true)
+	await _tick()
+	await _expect_texts("SHARK_MEAL_RESULT", screen, ["エポレットシャークの竜田揚げ", "+1053 EXP", "巻力 +12%"])
+	_expect_texture_rect_path(
+		"SHARK_MEAL_RESULT",
+		screen,
+		"RewardDishFeatureImage",
+		"res://assets/showcase/cooking/dish_feature_shark_tatsuta.png"
+	)
+	screen.queue_free()
+	await _tick()
+
+	PlayerProgress.pending_buff = Dictionary(shark_result["buff"]).duplicate(true)
+	var shark_status := CookingStatusPanelScript.new()
+	shark_status.theme = ThemeFactory.build_theme()
+	shark_status.size = VIEWPORT_SIZE
+	_stage.add_child(shark_status)
+	shark_status.show_summary()
+	await _tick()
+	await _expect_texts(
+		"SHARK_STATUS_SUMMARY",
+		shark_status,
+		["エポレットシャークの竜田揚げ", "効果：攻撃力アップ【中】", "巻力 +12%"]
+	)
+	var status_meal_name := _find_named(shark_status, "StatusMealName") as Label
+	if status_meal_name == null:
+		_failures.append("SHARK_STATUS_SUMMARY: missing StatusMealName.")
+	else:
+		var meal_font := status_meal_name.get_theme_font("font")
+		var meal_font_size := status_meal_name.get_theme_font_size("font_size")
+		var needed_width := meal_font.get_string_size(
+			status_meal_name.text,
+			HORIZONTAL_ALIGNMENT_LEFT,
+			-1.0,
+			meal_font_size
+		).x
+		if needed_width > status_meal_name.size.x + 0.5:
+			_failures.append(
+				"SHARK_STATUS_SUMMARY: full meal name needs %.1fpx but fixed label has %.1fpx."
+				% [needed_width, status_meal_name.size.x]
+			)
+	shark_status.queue_free()
+	await _tick()
+
+	_seed_select_state()
+	screen = await _mount_cooking_screen()
+	entries = screen.call("_recipe_entries_for_fish", "aji")
+	ids.clear()
+	for entry_variant in entries:
+		ids.append(String(Dictionary(Dictionary(entry_variant).get("recipe", {})).get("id", "")))
+	if ids != ["salt_grill", "sashimi", "simmered", "soup", "fry"]:
+		_failures.append("NORMAL_COOK_SELECT: shark_only recipe leaked into normal fixture: %s." % [ids])
+	if _find_named(screen, "RecipeCard_PreviewMeuniere") == null:
+		_failures.append("NORMAL_COOK_SELECT: PreviewMeuniere must preserve the sixth slot.")
+	screen.queue_free()
+	await _tick()
+
+
+func _audit_level_unlock_subcases() -> void:
+	var cases := [
+		{"from": 37, "to": 38, "present": ["大型サメに挑戦可能！", "好物の餌魚", "シュモクザメ／ホオジロザメ"], "absent": ["港のぬしに挑戦可能！"]},
+		{"from": 4, "to": 38, "present": ["Lv.5 港のぬしに挑戦可能！", "Lv.38 大型サメに挑戦可能！", "好物の餌魚"], "absent": []},
+		{"from": 38, "to": 50, "present": ["次の釣行へ向けて力がついた！"], "absent": ["大型サメに挑戦可能！"]},
+	]
+	for case_data in cases:
+		var panel := LevelUpPanelScript.new()
+		panel.theme = ThemeFactory.build_theme()
+		panel.size = VIEWPORT_SIZE
+		_stage.add_child(panel)
+		await _tick()
+		panel.show_level_up(int(case_data["from"]), int(case_data["to"]), _old_stats(), PlayerProgress.get_base_stats())
+		await _tick()
+		await _expect_texts("LEVEL_CALLOUT_%s_%s" % [case_data["from"], case_data["to"]], panel, case_data["present"])
+		await _expect_absent_texts("LEVEL_CALLOUT_%s_%s" % [case_data["from"], case_data["to"]], panel, case_data["absent"])
+		panel.queue_free()
+		await _tick()
+
+
 func _audit_exp_gain() -> void:
 	_seed_exp_gain_state()
 	var screen := await _mount_cooking_screen()
@@ -366,7 +498,7 @@ func _audit_exp_gain() -> void:
 			"効果中の料理",
 			"アジの塩焼き / あと1回",
 			"クーラーボックス",
-			"11 / 20",
+			"11匹保管中",
 			"所持金",
 			"1,250 G",
 			"準備へ戻る",
@@ -459,7 +591,7 @@ func _audit_exp_gain_level_up() -> void:
 			"効果中の料理",
 			"アジの塩焼き / あと1回",
 			"クーラーボックス",
-			"10 / 20",
+			"10匹保管中",
 			"所持金",
 			"1,250 G",
 			"解放を見る",
@@ -545,7 +677,7 @@ func _audit_meal_result() -> void:
 			"効果中の料理",
 			"アジの塩焼き / あと1回",
 			"クーラーボックス",
-			"10 / 20",
+			"10匹保管中",
 			"所持金",
 			"1,250 G",
 			"食経験値へ進む",
@@ -741,7 +873,7 @@ func _audit_status_summary() -> void:
 			"効果：体力アップ",
 			"最大体力 +5%",
 			"クーラーボックス",
-			"10 / 20",
+			"10匹保管中",
 			"所持金",
 			"1,250 G",
 			"プレイ時間",

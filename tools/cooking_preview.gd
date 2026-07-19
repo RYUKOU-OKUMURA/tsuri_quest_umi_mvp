@@ -15,6 +15,11 @@ const OUT_C3_EXP_GAIN_EXP_CAP := "/tmp/tsuri_cooking_c3_exp_gain_exp_cap.png"
 const OUT_C3_EXP_GAIN_LONG_BUFF := "/tmp/tsuri_cooking_c3_exp_gain_long_buff.png"
 const OUT_LEVELUP := "/tmp/tsuri_cooking_levelup.png"
 const OUT_STATUS := "/tmp/tsuri_cooking_status.png"
+const OUT_SHARK_SELECT := "/tmp/tsuri_cooking_shark_select.png"
+const OUT_SHARK_RESULT := "/tmp/tsuri_cooking_shark_result.png"
+const OUT_SHARK_EXP := "/tmp/tsuri_cooking_shark_exp.png"
+const OUT_SHARK_LEVELUP := "/tmp/tsuri_cooking_shark_levelup.png"
+const OUT_SHARK_STATUS := "/tmp/tsuri_cooking_shark_status.png"
 const OUT_C1B_HOVER_FOCUS := "/tmp/tsuri_cooking_c1b_hover_focus.png"
 const OUT_C2_FIRST_LONG := "/tmp/tsuri_cooking_c2_first_long.png"
 const OUT_C2_REPEAT_LONG := "/tmp/tsuri_cooking_c2_repeat_long.png"
@@ -245,6 +250,10 @@ func _ready() -> void:
 		return
 	_record_capture("STATUS_SUMMARY", OUT_STATUS, "STATUS_SUMMARY")
 
+	if not await _capture_shark_fixtures():
+		get_tree().quit(1)
+		return
+
 	get_tree().quit()
 
 
@@ -257,6 +266,125 @@ func _new_capture_viewport() -> SubViewport:
 	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	add_child(vp)
 	return vp
+
+
+func _capture_shark_fixtures() -> bool:
+	_seed_shark_select_state()
+	var vp := _new_capture_viewport()
+	var screen := await _mount_screen(vp, false)
+	if String(screen.get("_selected_fish_id")) != "eporetto" or String(screen.get("_selected_recipe_id")) != "shark_tatsuta":
+		push_error("Shark select fixture did not select eporetto:shark_tatsuta.")
+		return false
+	await _await_capture_ready(vp)
+	if not await _save_viewport(vp, OUT_SHARK_SELECT):
+		return false
+	var selected_title := screen.get("_dish_title") as Label
+	_record_capture(
+		"SHARK_COOK_SELECT",
+		OUT_SHARK_SELECT,
+		"current_prep_summary",
+		{
+			"selected_fish_id": String(screen.get("_selected_fish_id")),
+			"selected_recipe_id": String(screen.get("_selected_recipe_id")),
+			"dish_title": "" if selected_title == null else selected_title.text,
+		}
+	)
+	screen.queue_free()
+	vp.queue_free()
+	await get_tree().process_frame
+
+	var shark_result := _fake_shark_result()
+	_seed_after_shark_meal_state()
+	vp = _new_capture_viewport()
+	screen = await _mount_screen(vp)
+	screen.preview_show_meal_reward_result(shark_result, true)
+	await _await_capture_ready(vp)
+	if not _expect_reward_state(screen, "MEAL_RESULT", "SHARK MEAL_RESULT capture"):
+		return false
+	if not await _save_viewport(vp, OUT_SHARK_RESULT):
+		return false
+	_record_capture(
+		"SHARK_MEAL_RESULT",
+		OUT_SHARK_RESULT,
+		"MEAL_RESULT",
+		{
+			"dish_name": String(shark_result.get("dish_name", "")),
+			"total_exp": int(shark_result.get("total_exp", 0)),
+		}
+	)
+	screen.queue_free()
+	vp.queue_free()
+	await get_tree().process_frame
+
+	_seed_shark_select_state()
+	vp = _new_capture_viewport()
+	screen = await _mount_screen(vp, false)
+	_seed_after_shark_meal_state()
+	screen.preview_show_reward_result(shark_result, 3490, 4550, 4550, true)
+	await _await_capture_ready(vp)
+	if not _expect_reward_state(screen, "EXP_GAIN_LEVELUP", "SHARK EXP_GAIN capture"):
+		return false
+	if not await _save_viewport(vp, OUT_SHARK_EXP):
+		return false
+	var shark_exp_value := _find_named(screen, "ExpGainValue") as Label
+	var shark_effect_name := _find_label_exact(screen, "竜田揚げ")
+	_record_capture(
+		"SHARK_EXP_GAIN",
+		OUT_SHARK_EXP,
+		"EXP_GAIN_LEVELUP",
+		{
+			"exp_value": "" if shark_exp_value == null else shark_exp_value.text,
+			"effect_name": "" if shark_effect_name == null else shark_effect_name.text,
+			"effect_name_visible": shark_effect_name != null and shark_effect_name.is_visible_in_tree(),
+		}
+	)
+	if not screen.preview_accept_reward_overlay():
+		return false
+	await _await_capture_ready(vp)
+	if not _expect_level_up_overlay(screen, "SHARK LEVEL_UP capture"):
+		return false
+	var unlock_title := _find_named(screen, "LevelUnlockTitle") as Label
+	var unlock_body := _find_named(screen, "LevelUnlockBody") as Label
+	if unlock_title == null or unlock_title.text != "大型サメに挑戦可能！":
+		push_error("SHARK LEVEL_UP capture missing large-shark title.")
+		return false
+	if unlock_body == null or not unlock_body.text.contains("好物の餌魚"):
+		push_error("SHARK LEVEL_UP capture missing favorite-bait condition.")
+		return false
+	if not await _save_viewport(vp, OUT_SHARK_LEVELUP):
+		return false
+	_record_capture(
+		"SHARK_LEVEL_UP_OVERLAY",
+		OUT_SHARK_LEVELUP,
+		"LEVEL_UP_OVERLAY",
+		{
+			"unlock_title": unlock_title.text,
+			"unlock_body": unlock_body.text,
+		}
+	)
+	if not screen.preview_accept_level_up_overlay():
+		return false
+	if not await _wait_for_level_up_overlay_to_close(screen, "SHARK STATUS_SUMMARY capture"):
+		return false
+	await _await_capture_ready(vp)
+	if not _expect_status_overlay(screen, "SHARK STATUS_SUMMARY capture"):
+		return false
+	if not await _save_viewport(vp, OUT_SHARK_STATUS):
+		return false
+	var status_meal_name := _find_named(screen, "StatusMealName") as Label
+	_record_capture(
+		"SHARK_STATUS_SUMMARY",
+		OUT_SHARK_STATUS,
+		"STATUS_SUMMARY",
+		{
+			"meal_name": "" if status_meal_name == null else status_meal_name.text,
+			"meal_name_visible": status_meal_name != null and status_meal_name.is_visible_in_tree(),
+		}
+	)
+	screen.queue_free()
+	vp.queue_free()
+	await get_tree().process_frame
+	return true
 
 
 func _mount_screen(vp: SubViewport, suppress_level_overlay := true) -> Control:
@@ -435,6 +563,40 @@ func _seed_after_boss_unlock_meal_state() -> void:
 	}
 
 
+func _seed_shark_select_state() -> void:
+	PlayerProgress.level = 37
+	PlayerProgress.exp = 3490
+	PlayerProgress.money = 10170
+	PlayerProgress.play_seconds = 10028.0
+	PlayerProgress.inventory.clear()
+	PlayerProgress.inventory["eporetto"] = 2
+	PlayerProgress.eaten_recipes = {"eporetto:shark_tatsuta": 1}
+	PlayerProgress.pending_buff = {
+		"recipe_id": "salt_grill",
+		"name": "アジの塩焼き",
+		"stat": "max_energy",
+		"value": 0.05,
+		"text": "次の釣行で最大体力 +5%",
+	}
+
+
+func _seed_after_shark_meal_state() -> void:
+	PlayerProgress.level = 38
+	PlayerProgress.exp = 0
+	PlayerProgress.money = 10170
+	PlayerProgress.play_seconds = 10028.0
+	PlayerProgress.inventory.clear()
+	PlayerProgress.inventory["eporetto"] = 1
+	PlayerProgress.eaten_recipes = {"eporetto:shark_tatsuta": 2}
+	PlayerProgress.pending_buff = {
+		"recipe_id": "shark_tatsuta",
+		"name": "エポレットシャークの竜田揚げ",
+		"stat": "reel_power",
+		"value": 0.12,
+		"text": "次の釣行で巻力 +12%",
+	}
+
+
 func _meal_status_snapshot(level_before: int, exp_before: int, exp_max_before: int) -> Dictionary:
 	return {
 		"level": level_before,
@@ -581,6 +743,25 @@ func _fake_boss_unlock_result() -> Dictionary:
 	}
 
 
+func _fake_shark_result() -> Dictionary:
+	return {
+		"ok": true,
+		"dish_name": "エポレットシャークの竜田揚げ",
+		"base_exp": 1053,
+		"first_time": false,
+		"first_bonus": 0,
+		"total_exp": 1053,
+		"leveled_to": [38],
+		"buff": {
+			"recipe_id": "shark_tatsuta",
+			"name": "エポレットシャークの竜田揚げ",
+			"stat": "reel_power",
+			"value": 0.12,
+			"text": "次の釣行で巻力 +12%",
+		},
+	}
+
+
 func _save_viewport(vp: SubViewport, path: String) -> bool:
 	var img: Image = null
 	for _attempt in range(18):
@@ -682,7 +863,7 @@ func _record_c3_highrisk_capture(case_id: String, path: String, observed: Dictio
 	return true
 
 
-func _record_capture(state_id: String, path: String, verified_state: String) -> void:
+func _record_capture(state_id: String, path: String, verified_state: String, observed := {}) -> void:
 	_capture_manifest.append(
 		{
 			"state": state_id,
@@ -690,6 +871,7 @@ func _record_capture(state_id: String, path: String, verified_state: String) -> 
 			"verified_state": verified_state,
 			"width": VW.x,
 			"height": VW.y,
+			"observed": Dictionary(observed).duplicate(true),
 		}
 	)
 	var payload := {
@@ -702,6 +884,7 @@ func _record_capture(state_id: String, path: String, verified_state: String) -> 
 		push_error("Failed to write cooking capture manifest: %s" % OUT_MANIFEST)
 		return
 	file.store_string(JSON.stringify(payload, "\t"))
+	file.close()
 
 
 func _push_headless_capture_error(path: String) -> void:

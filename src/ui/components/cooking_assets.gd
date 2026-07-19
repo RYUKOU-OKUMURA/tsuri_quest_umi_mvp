@@ -8,6 +8,7 @@ const DISH_FEATURE_SASHIMI := "res://assets/showcase/cooking/dish_feature_sashim
 const DISH_FEATURE_SIMMERED := "res://assets/showcase/cooking/dish_feature_simmered.png"
 const DISH_FEATURE_SOUP := "res://assets/showcase/cooking/dish_feature_soup.png"
 const DISH_FEATURE_FRY := "res://assets/showcase/cooking/dish_feature_fry.png"
+const DISH_FEATURE_SHARK_TATSUTA := "res://assets/showcase/cooking/dish_feature_shark_tatsuta.png"
 const FLOW_ACTION_BUTTON_FRAME := "res://assets/showcase/cooking/flow_action_button_frame.png"
 const REWARD_CARD_FRAME := "res://assets/showcase/cooking/reward_card_frame.png"
 const PLAYER_STATUS_PORTRAIT := "res://assets/showcase/cooking/player_status_portrait_pixel.png"
@@ -131,6 +132,8 @@ static func featured_dish_texture(recipe_id: String) -> Texture2D:
 			return load(DISH_FEATURE_SOUP) as Texture2D
 		"fry":
 			return load(DISH_FEATURE_FRY) as Texture2D
+		"shark_tatsuta":
+			return load(DISH_FEATURE_SHARK_TATSUTA) as Texture2D
 		_:
 			return null
 
@@ -223,6 +226,9 @@ static func recipe_icon(recipe_id: String) -> Texture2D:
 		"soup":
 			icon_index = 3
 		"fry":
+			icon_index = 4
+		"shark_tatsuta":
+			# 小カードは既存の揚げ物アイコンを共有し、atlasの3x2契約を保つ。
 			icon_index = 4
 	var tex := load(DISH_ICON_SHEET) as Texture2D
 	if tex == null:

@@ -23,6 +23,7 @@ func _ready() -> void:
 	add_child(_stage)
 
 	await _audit_cook_select()
+	await _audit_shark_cook_select()
 	await _audit_fish_scroll()
 	await _audit_exp_gain()
 	await _audit_exp_gain_level_up()
@@ -86,12 +87,58 @@ func _audit_cook_select() -> void:
 	await _tick()
 
 
+func _audit_shark_cook_select() -> void:
+	PlayerProgress.level = 37
+	PlayerProgress.exp = 0
+	PlayerProgress.inventory.clear()
+	PlayerProgress.inventory["eporetto"] = 2
+	PlayerProgress.eaten_recipes = {"eporetto:shark_tatsuta": 1}
+	PlayerProgress.pending_buff = {
+		"recipe_id": "shark_tatsuta",
+		"name": "エポレットシャークの竜田揚げ",
+		"stat": "reel_power",
+		"value": 0.12,
+		"text": "次の釣行で巻力 +12%",
+	}
+	var screen := await _mount_cooking_screen()
+	_audit_recipe_grid_shape("SHARK_COOK_SELECT", screen)
+	await _audit_tree("SHARK_COOK_SELECT", screen)
+	_expect_named_control_size("SHARK_COOK_SELECT", screen, "RecipeCard_shark_tatsuta", Vector2(100.0, 100.0))
+	_expect_named_control_size("SHARK_COOK_SELECT", screen, "SelectedDishTitle", Vector2(240.0, 38.0))
+	_expect_named_control_size("SHARK_COOK_SELECT", screen, "FishRow_eporetto", Vector2(230.0, 60.0))
+	screen.preview_show_status_overlay()
+	await get_tree().create_timer(0.4).timeout
+	var status_meal_name := _find_named(screen, "StatusMealName") as Label
+	if status_meal_name == null:
+		_failures.append("SHARK_STATUS_SUMMARY: missing StatusMealName.")
+	else:
+		var meal_font := status_meal_name.get_theme_font("font")
+		var meal_font_size := status_meal_name.get_theme_font_size("font_size")
+		var needed_width := meal_font.get_string_size(
+			status_meal_name.text,
+			HORIZONTAL_ALIGNMENT_LEFT,
+			-1.0,
+			meal_font_size
+		).x
+		if status_meal_name.text != "エポレットシャークの竜田揚げ":
+			_failures.append("SHARK_STATUS_SUMMARY: meal name must remain complete.")
+		if needed_width > status_meal_name.size.x + TOLERANCE:
+			_failures.append(
+				"SHARK_STATUS_SUMMARY: meal name needs %.1fpx but fixed label has %.1fpx."
+				% [needed_width, status_meal_name.size.x]
+			)
+	screen.queue_free()
+	await _tick()
+
+
 func _audit_fish_scroll() -> void:
 	_seed_many_fish_state()
 	var screen := await _mount_cooking_screen()
 	await _tick()
 	var scroll := _find_named(screen, "FishListScroll") as ScrollContainer
-	var target := _find_named(screen, "FishRow_medai") as Control
+	var fish_rows: Array = []
+	_collect_fish_rows(screen, fish_rows)
+	var target := fish_rows.back() as Control if not fish_rows.is_empty() else null
 	if scroll == null:
 		_failures.append("FISH_SCROLL: missing named control 'FishListScroll'.")
 	elif scroll.get_v_scroll_bar().max_value <= scroll.get_v_scroll_bar().page + TOLERANCE:
@@ -499,8 +546,8 @@ func _audit_recipe_grid_shape(state: String, root: Node) -> void:
 	for child in grid.get_children():
 		if child is Control and String((child as Control).name).begins_with("RecipeCard_"):
 			card_count += 1
-	if card_count < 6:
-		_failures.append("%s: RecipeGrid should expose at least 6 recipe cards, got %d." % [state, card_count])
+	if card_count != 6:
+		_failures.append("%s: RecipeGrid should expose exactly 6 recipe cards, got %d." % [state, card_count])
 
 
 func _expect_named_control_size(

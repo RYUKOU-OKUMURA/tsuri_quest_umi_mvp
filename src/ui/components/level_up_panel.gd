@@ -506,17 +506,18 @@ func show_level_up(
 ) -> void:
 	_level_line.text = "Lv.%d   ->   Lv.%d" % [level_from, level_to]
 	_rebuild_stats(old_stats, new_stats)
-	var boss_unlocked := (
-		level_from < GameData.BOSS_UNLOCK_LEVEL and level_to >= GameData.BOSS_UNLOCK_LEVEL
-	)
-	if boss_unlocked:
-		_unlock_ribbon_label.text = "新たな釣り場が解放！"
-		_unlock_ribbon_visual.configure("新たな釣り場が解放！", 22, Palette.COOKING_LEVEL_UNLOCK_TEXT, Palette.COOKING_LEVEL_RIBBON_TEXT_SHADOW)
-		_unlock_tag.text = "挑戦解放"
-		_unlock_title.text = "港のぬしに挑戦できるようになった！"
-		_unlock_body.text = "Lv.%d到達。港の大岩周辺で、港のぬしに挑めます。" % GameData.BOSS_UNLOCK_LEVEL
-		_set_spot_copy("新釣り場", "港の大岩", "外洋への挑戦")
+	var callouts := GameData.level_unlock_callouts(level_from, level_to)
+	_unlock_card.set_meta("level_unlock_callouts", callouts.duplicate(true))
+	if callouts.size() == 1:
+		_apply_unlock_callout(Dictionary(callouts[0]))
+	elif callouts.size() > 1:
+		_apply_combined_unlock_callouts(callouts)
 	else:
+		_unlock_title.add_theme_font_size_override("font_size", 24)
+		_unlock_title.autowrap_mode = TextServer.AUTOWRAP_OFF
+		_set_label_min_height(_unlock_title, 24)
+		_unlock_body.add_theme_font_size_override("font_size", 14)
+		_set_label_min_height(_unlock_body, 14, 2)
 		_unlock_ribbon_label.text = "成長が進行！"
 		_unlock_ribbon_visual.configure("成長が進行！", 22, Palette.COOKING_LEVEL_UNLOCK_TEXT, Palette.COOKING_LEVEL_RIBBON_TEXT_SHADOW)
 		_unlock_tag.text = "能力上昇"
@@ -524,6 +525,61 @@ func show_level_up(
 		_unlock_body.text = "Lv.%d到達。能力が伸び、次の釣行が安定します。" % level_to
 		_set_spot_copy("成長記録", "次の釣行", "準備へ進む")
 	_present()
+
+
+func _apply_unlock_callout(callout: Dictionary) -> void:
+	var callout_id := String(callout.get("id", ""))
+	if callout_id == "harbor_boss":
+		_unlock_ribbon_label.text = "新たな釣り場が解放！"
+		_unlock_ribbon_visual.configure("新たな釣り場が解放！", 22, Palette.COOKING_LEVEL_UNLOCK_TEXT, Palette.COOKING_LEVEL_RIBBON_TEXT_SHADOW)
+		_unlock_tag.text = "挑戦解放"
+		# Lv.5単独は既存の表示契約を保ち、pure calloutは解放判定と本文の正本に使う。
+		_unlock_title.text = "港のぬしに挑戦できるようになった！"
+		_unlock_body.text = "Lv.%d到達。%s" % [int(callout.get("level", GameData.BOSS_UNLOCK_LEVEL)), String(callout.get("body", ""))]
+		_set_spot_copy("新釣り場", "港の大岩", "外洋への挑戦")
+	else:
+		_unlock_title.add_theme_font_size_override("font_size", 24)
+		_unlock_title.autowrap_mode = TextServer.AUTOWRAP_OFF
+		_set_label_min_height(_unlock_title, 24)
+		_unlock_body.add_theme_font_size_override("font_size", 14)
+		_set_label_min_height(_unlock_body, 14, 2)
+		_unlock_ribbon_label.text = "新たな獲物への挑戦！"
+		_unlock_ribbon_visual.configure("新たな獲物への挑戦！", 22, Palette.COOKING_LEVEL_UNLOCK_TEXT, Palette.COOKING_LEVEL_RIBBON_TEXT_SHADOW)
+		_unlock_tag.text = "大型サメ解放"
+		_unlock_title.text = String(callout.get("title", "大型サメに挑戦可能！"))
+		_unlock_body.add_theme_font_size_override("font_size", 12)
+		_unlock_body.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY
+		_unlock_body.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+		_unlock_body.clip_text = false
+		_set_label_min_height(_unlock_body, 12, 2)
+		_unlock_body.text = "危険海域で好物の餌魚を使うと、シュモクザメ／ホオジロザメが現れる。"
+		_set_spot_copy("危険海域", "好物の餌魚", "大型サメを狙う")
+
+
+func _apply_combined_unlock_callouts(callouts: Array[Dictionary]) -> void:
+	var titles: Array[String] = []
+	var bodies: Array[String] = []
+	var ids: Array[String] = []
+	for callout in callouts:
+		var level := int(callout.get("level", 0))
+		var title := String(callout.get("title", ""))
+		titles.append("Lv.%d %s" % [level, title])
+		bodies.append("Lv.%d: %s" % [level, String(callout.get("body", ""))])
+		ids.append(String(callout.get("id", "")))
+	_unlock_ribbon_label.text = "新たな挑戦が解放！"
+	_unlock_ribbon_visual.configure("新たな挑戦が解放！", 22, Palette.COOKING_LEVEL_UNLOCK_TEXT, Palette.COOKING_LEVEL_RIBBON_TEXT_SHADOW)
+	_unlock_tag.text = "複数解放"
+	_unlock_title.add_theme_font_size_override("font_size", 18)
+	_unlock_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_set_label_min_height(_unlock_title, 18, 2)
+	_unlock_title.text = "\n".join(titles)
+	_unlock_body.add_theme_font_size_override("font_size", 12)
+	_set_label_min_height(_unlock_body, 12, 3)
+	_unlock_body.text = "\n".join(bodies)
+	if ids.has("large_sharks"):
+		_set_spot_copy("危険海域", "好物の餌魚", "大型サメを狙う")
+	else:
+		_set_spot_copy("新釣り場", "港の大岩", "外洋への挑戦")
 
 
 func preview_accept() -> void:

@@ -1,6 +1,6 @@
 # 調理場 QA判断ログ
 
-最終更新: 2026-07-19 / 状態: iPad魚一覧scroll局所修正・自動回帰完了（実機再確認待ち） / C3・C1-A・C1-B・C2-WIRE・C0・既存構成freeze維持
+最終更新: 2026-07-19 / 状態: 小型サメ料理・Lv.38育成導線 実装/5状態QA完了 / C3・C1-A・C1-B・C2-WIRE・C0・既存構成freeze維持
 参照画像: reference/cooking_flow/01_cook_select_concept.png, reference/cooking_flow/02_meal_result_concept.png, reference/cooking_flow/03_exp_gain_concept.png, reference/cooking_flow/04_level_up_overlay_concept.png, reference/cooking_flow/05_status_summary_concept.png
 QA更新コマンド: ./tools/cooking_visual_qa.sh
 
@@ -82,6 +82,14 @@ QA更新コマンド: ./tools/cooking_visual_qa.sh
 - 高リスク状態: 小型サメ初回捕獲、同種2匹目以降、長いサメ名、所持19/20/21匹、Lv.37→38、Lv.4→5とLv.37→38を一度に跨ぐ複数callout、セーブ読込時の大型/ボス/未知サメ在庫除去。
 - allowed-diff: COOK_SELECTは選択魚・レシピ6枠・右詳細・クーラー件数の可変内容、MEAL_RESULT/EXP_GAINは選択料理・EXP・効果の可変内容、LEVEL_UP_OVERLAYはLv.38 callout内容、STATUS_SUMMARYはクーラー件数表記だけ。既存の矩形・素材・通常魚fixtureは不動。
 - 採用条件: 通常魚の既存5状態が回帰せず、サメ状態の全日本語が原寸で読め、3x2固定・5状態handoff・セーブ/クエスト/餌/疑似餌/売却除外・Lv.38成長監査がすべてgreenであること。採否証拠は実runtime screenshotで残す。
+
+2026-07-19: `小型サメ料理・Lv.38育成導線` の調理5状態を採用。
+
+- 採用内容: 調理可能な小型サメは `shark_tatsuta` を先頭にした3x2（専用料理1＋既存料理5のunavailable）を表示し、通常魚は既存5料理＋プレビューを維持する。専用大皿、可変EXP/効果、Lv.38大型サメcallout、19/20/21匹を含む容量非依存表示をruntime契約へ追加した。
+- 長名判断: 正式料理名は右詳細タイトル・MEAL_RESULT主見出し・STATUS_SUMMARYで全文を維持する。狭いサメ料理plate/stripだけはrecipe文脈で調理法名へ短縮し、魚名・料理名・4桁EXP・Lv.38解放本文の欠けがないことを1280x720原寸で確認した。特定魚名ではなく実測幅と `shark_tatsuta` 文脈で処理するため、調理可能な7種へ共通適用される。
+- 5状態証拠: `docs/qa/evidence/cooking/2026-07-19_shark_cooking_after_{select,result,exp,levelup,status}.png`。参照01〜05との横並びで構成・主導線・情報階層を確認し、P1なし。新規素材は既存台帳登録済み `dish_feature_shark_tatsuta.png` の配線のみで、素材候補の追加採否はない。
+- 自動監査: `cooking_content_audit` / `cooking_layout_audit` / `cooking_input_smoke` / `cooking_flow_smoke` はgreen。flowは小型サメ7種の実cook→consume→MEAL→EXP→LEVEL→STATUSと、19/20/21匹fixtureを通す。Lv.37→38、Lv.4→38、Lv.38→50もcontent auditで固定した。visual QA manifestは通常＋サメの10状態を列挙し、全PNGの1280x720・画像品質・2状態以上のhash重複拒否と、サメ5状態のruntime state/主要文言観測を厳格検査する。
+- 通常fixture allowed-diff: 既存素材・3列矩形・C3 burstは不動。容量未実装に合わせた下部クーラー文言だけが `N / 20` から `N匹保管中` へ変わり、Lv.38 fixtureだけ解放calloutが変わる。C3 formal afterを現行へ更新し、旧beforeとの差は状態別クーラー値plate矩形内だけを許可、formal画素完全一致＋矩形外差分拒否のread-only checkで固定した。`project.godot` はHEADと一致し、`./tools/cooking_visual_qa.sh` green。
 
 2026-07-18: `Visual Wave V3 C3 EXP_GAIN祝祭` を、Top1の光背/バースト1スロットだけの局所素材スライスとして開始。
 

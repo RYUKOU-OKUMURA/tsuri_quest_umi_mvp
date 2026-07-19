@@ -97,7 +97,12 @@ func _ready() -> void:
 	if not expanded_fish_flow_ok:
 		return
 
+	if not await _run_shark_cooking_level_flows():
+		return
+
 	if not await _run_inventory_domain_display_contract():
+		return
+	if not await _verify_unbounded_cooler_labels():
 		return
 
 	var level_panel := LevelUpPanelScript.new()
@@ -297,14 +302,14 @@ func _run_inventory_domain_display_contract() -> bool:
 
 	if not _expect_eq(
 		GameData.inventory_fish_total(PlayerProgress.inventory),
-		3,
-		"Inventory total should include normal fish and nushi only."
+		7,
+		"Inventory total should include normal fish, cookable sharks, and nushi."
 	):
 		return false
 	if not _expect_eq(
 		GameData.inventory_fish_kind_count(PlayerProgress.inventory),
-		2,
-		"Inventory kinds should include normal fish and nushi only."
+		3,
+		"Inventory kinds should include normal fish, cookable sharks, and nushi."
 	):
 		return false
 	if not _expect_true(
@@ -320,20 +325,25 @@ func _run_inventory_domain_display_contract() -> bool:
 	):
 		return false
 	if not _expect_true(
-		_find_named(screen, "FishRow_%s" % shark_id) == null,
-		"Cooking fish rows should not expose sharks."
+		_find_named(screen, "FishRow_%s" % shark_id) != null,
+		"Cooking fish rows should expose explicitly cookable sharks."
 	):
 		return false
 	var prep_fish_card := _find_named(screen, "PrepSummaryCardFish")
 	if not _expect_true(
-		prep_fish_card != null and _find_label_containing(prep_fish_card, "3 / 20") != null,
+		prep_fish_card != null and _find_label_containing(prep_fish_card, "7匹保管中") != null,
 		"Cooking preparation summary should use the inventory-domain total."
+	):
+		return false
+	if not _expect_true(
+		_find_label_containing(prep_fish_card, "/ 20") == null,
+		"Cooking preparation summary must not show an unimplemented capacity."
 	):
 		return false
 	var snapshot := Dictionary(screen.call("_meal_status_snapshot", 5, 20, 150))
 	if not _expect_eq(
 		int(snapshot.get("fish_total", -1)),
-		3,
+		7,
 		"Meal reward snapshot should use the inventory-domain total."
 	):
 		return false
@@ -342,7 +352,7 @@ func _run_inventory_domain_display_contract() -> bool:
 	await _tick()
 	var status_cooler_value := _find_named(screen, "StatusCoolerValue") as Label
 	if not _expect_true(
-		status_cooler_value != null and status_cooler_value.text == "3 / 20",
+		status_cooler_value != null and status_cooler_value.text == "7匹保管中",
 		"Cooking status summary should use the inventory-domain total."
 	):
 		return false
@@ -359,7 +369,7 @@ func _run_inventory_domain_display_contract() -> bool:
 	await _tick()
 	var reward_cooler_card := _find_named(reward_strip, "RewardStatusCoolerCard")
 	if not _expect_true(
-		reward_cooler_card != null and _find_label_containing(reward_cooler_card, "3 / 20") != null,
+		reward_cooler_card != null and _find_label_containing(reward_cooler_card, "7匹保管中") != null,
 		"Cooking reward strip should use the inventory-domain total."
 	):
 		return false
@@ -367,6 +377,131 @@ func _run_inventory_domain_display_contract() -> bool:
 	screen.queue_free()
 	reward_strip.queue_free()
 	await _tick()
+	return true
+
+
+func _run_shark_cooking_level_flows() -> bool:
+	for fish_id_variant in GameData.get_cookable_shark_ids():
+		var fish_id := String(fish_id_variant)
+		PlayerProgress.level = 37
+		PlayerProgress.exp = 0
+		PlayerProgress.money = 1250
+		PlayerProgress.inventory.clear()
+		PlayerProgress.inventory[fish_id] = 1
+		PlayerProgress.eaten_recipes = {"%s:shark_tatsuta" % fish_id: 1}
+		PlayerProgress.pending_buff = {
+			"recipe_id": "salt_grill",
+			"name": "アジの塩焼き",
+			"stat": "max_energy",
+			"value": 0.05,
+			"text": "次の釣行で最大体力 +5%",
+		}
+		var preview := PlayerProgress.cooking_exp_preview(fish_id, "shark_tatsuta")
+		var total_exp := int(preview.get("total_exp", 0))
+		PlayerProgress.exp = maxi(0, PlayerProgress.exp_to_next_level() - total_exp)
+		var screen := await _mount_cooking_screen(false)
+		if not _expect_eq(String(screen.get("_selected_fish_id")), fish_id, "%s should be selected from shark-only stock." % fish_id):
+			return false
+		if not _expect_eq(String(screen.get("_selected_recipe_id")), "shark_tatsuta", "%s should initially select shark_tatsuta." % fish_id):
+			return false
+		if not _press_named_button(screen, "CookButton", "%s shark cook transition" % fish_id):
+			return false
+		await get_tree().create_timer(0.15).timeout
+		if not _expect_reward_state(screen, "MEAL_RESULT", "%s shark meal result" % fish_id):
+			return false
+		if not _expect_eq(PlayerProgress.fish_count(fish_id), 0, "%s shark cooking should consume one fish." % fish_id):
+			return false
+		if not _expect_eq(PlayerProgress.level, 38, "%s shark cooking should cross Lv.37 -> 38." % fish_id):
+			return false
+		if not _expect_eq(String(PlayerProgress.pending_buff.get("recipe_id", "")), "shark_tatsuta", "%s should overwrite the pending meal effect." % fish_id):
+			return false
+		if not _press_named_button(screen, "RewardConfirmButton", "%s shark meal to EXP" % fish_id):
+			return false
+		await get_tree().create_timer(0.35).timeout
+		if not _expect_reward_state(screen, "EXP_GAIN_LEVELUP", "%s shark EXP result" % fish_id):
+			return false
+		if not _press_named_button(screen, "RewardConfirmButton", "%s shark EXP to level-up" % fish_id):
+			return false
+		await get_tree().create_timer(0.35).timeout
+		if not _expect_true(screen.preview_has_level_up_overlay(), "%s should open the Lv.38 callout." % fish_id):
+			return false
+		var unlock_title := _find_named(screen, "LevelUnlockTitle") as Label
+		var unlock_body := _find_named(screen, "LevelUnlockBody") as Label
+		if not _expect_true(unlock_title != null and unlock_title.text == "大型サメに挑戦可能！", "%s should show the large-shark title." % fish_id):
+			return false
+		if not _expect_true(unlock_body != null and unlock_body.text.contains("好物の餌魚") and unlock_body.text.contains("シュモクザメ／ホオジロザメ"), "%s should preserve the favorite-bait condition." % fish_id):
+			return false
+		if not _press_named_button(screen, "LevelUpConfirmButton", "%s shark level-up to status" % fish_id):
+			return false
+		await get_tree().create_timer(0.25).timeout
+		if not _expect_true(screen.preview_has_status_overlay(), "%s should hand off to STATUS_SUMMARY." % fish_id):
+			return false
+		var status_meal_name := _find_named(screen, "StatusMealName") as Label
+		if not _expect_true(status_meal_name != null, "%s status should expose the active meal name." % fish_id):
+			return false
+		if fish_id == "eporetto":
+			if not _expect_eq(status_meal_name.text, "エポレットシャークの竜田揚げ", "epaulette status meal name should remain complete"):
+				return false
+			var meal_font := status_meal_name.get_theme_font("font")
+			var meal_font_size := status_meal_name.get_theme_font_size("font_size")
+			var needed_width := meal_font.get_string_size(
+				status_meal_name.text,
+				HORIZONTAL_ALIGNMENT_LEFT,
+				-1.0,
+				meal_font_size
+			).x
+			if not _expect_true(needed_width <= status_meal_name.size.x + 0.5, "epaulette status meal name should fit the frozen label width"):
+				return false
+		screen.queue_free()
+		await _tick()
+	return true
+
+
+func _verify_unbounded_cooler_labels() -> bool:
+	for fish_total in [19, 20, 21]:
+		PlayerProgress.inventory = {"aji": fish_total}
+		var screen := await _mount_cooking_screen()
+		var prep_card := _find_named(screen, "PrepSummaryCardFish")
+		if not _expect_true(
+			prep_card != null and _find_label_containing(prep_card, "%d匹保管中" % fish_total) != null,
+			"Cooking preparation summary should show truthful %d-fish storage text." % fish_total
+		):
+			return false
+		if not _expect_true(_find_label_containing(prep_card, "/ 20") == null, "Cooking preparation summary must not show an unimplemented capacity."):
+			return false
+		screen.queue_free()
+		await _tick()
+
+		var status_panel := CookingStatusPanelScript.new()
+		status_panel.theme = ThemeFactory.build_theme()
+		_stage.add_child(status_panel)
+		status_panel.show_summary()
+		await _tick()
+		var status_value := _find_named(status_panel, "StatusCoolerValue") as Label
+		if not _expect_true(
+			status_value != null and status_value.text == "%d匹保管中" % fish_total,
+			"Cooking status summary should show truthful %d-fish storage text." % fish_total
+		):
+			return false
+		if not _expect_true(not status_value.text.contains("/"), "Cooking status summary must not show an unimplemented capacity."):
+			return false
+		status_panel.queue_free()
+
+		var reward_strip := CookingRewardStatusStripScript.new()
+		reward_strip.theme = ThemeFactory.build_theme()
+		_stage.add_child(reward_strip)
+		reward_strip.refresh({"status_snapshot": {"fish_total": fish_total}})
+		await _tick()
+		var cooler_card := _find_named(reward_strip, "RewardStatusCoolerCard")
+		if not _expect_true(
+			cooler_card != null and _find_label_containing(cooler_card, "%d匹保管中" % fish_total) != null,
+			"Cooking reward strip should show truthful %d-fish storage text." % fish_total
+		):
+			return false
+		if not _expect_true(_find_label_containing(cooler_card, "/ 20") == null, "Cooking reward strip must not show an unimplemented capacity."):
+			return false
+		reward_strip.queue_free()
+		await _tick()
 	return true
 
 

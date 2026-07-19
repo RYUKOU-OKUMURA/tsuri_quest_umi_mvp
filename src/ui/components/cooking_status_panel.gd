@@ -634,6 +634,9 @@ func _build_meal_card(parent: HBoxContainer) -> void:
 	card.add_child(_meal_image)
 	_meal_name_label = _value_plate(card, "", 20, Palette.TEXT_BONE, Palette.GOLD_BRIGHT)
 	_meal_name_label.name = "StatusMealName"
+	_meal_name_label.clip_text = false
+	_meal_name_label.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+	_meal_name_label.resized.connect(_fit_meal_name_label)
 	_meal_effect_label = _value_plate(card, "", 15, Palette.GAUGE_GREEN_HI, Palette.GAUGE_GREEN_HI)
 	_meal_effect_label.name = "StatusMealEffect"
 	_meal_effect_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -743,6 +746,7 @@ func show_summary() -> void:
 		_meal_name_label.text = String(PlayerProgress.pending_buff.get("name", "料理"))
 		_meal_effect_label.text = _effect_summary(String(PlayerProgress.pending_buff.get("text", "")))
 		_meal_hint_label.text = "次回の釣行で\n%s" % _effect_sentence(String(PlayerProgress.pending_buff.get("text", "")))
+	_fit_meal_name_label()
 
 	_cooler_count_label.text = "%d匹保管中" % _total_fish_count()
 	_money_label.text = "%s G" % ScreenBase.format_money(maxi(PlayerProgress.money, 0))
@@ -755,6 +759,23 @@ func show_summary() -> void:
 	else:
 		_footer_message_label.text = "うまい料理で力がみなぎってきた！\n次の釣りもがんばろう！"
 	_present()
+
+
+func _fit_meal_name_label() -> void:
+	if _meal_name_label == null or _meal_name_label.size.x <= 0.0:
+		return
+	var font := _meal_name_label.get_theme_font("font")
+	var fitted_size := 20
+	while fitted_size > 11:
+		if font.get_string_size(
+			_meal_name_label.text,
+			HORIZONTAL_ALIGNMENT_LEFT,
+			-1.0,
+			fitted_size
+		).x <= _meal_name_label.size.x:
+			break
+		fitted_size -= 1
+	_meal_name_label.add_theme_font_size_override("font_size", fitted_size)
 
 
 func _status_card(parent: HBoxContainer, title: String) -> VBoxContainer:

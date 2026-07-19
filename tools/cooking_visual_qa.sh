@@ -31,6 +31,11 @@ CAPTURES=(
   /tmp/tsuri_cooking_c3_exp_gain_long_buff.png
   /tmp/tsuri_cooking_levelup.png
   /tmp/tsuri_cooking_status.png
+  /tmp/tsuri_cooking_shark_select.png
+  /tmp/tsuri_cooking_shark_result.png
+  /tmp/tsuri_cooking_shark_exp.png
+  /tmp/tsuri_cooking_shark_levelup.png
+  /tmp/tsuri_cooking_shark_status.png
   /tmp/tsuri_cooking_c1b_hover_focus.png
   /tmp/tsuri_cooking_c2_first_long.png
   /tmp/tsuri_cooking_c2_repeat_long.png
