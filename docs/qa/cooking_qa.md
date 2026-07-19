@@ -73,6 +73,16 @@ QA更新コマンド: ./tools/cooking_visual_qa.sh
 
 ## 6. フェーズスコープ宣言（作業中のみ）
 
+2026-07-19: `小型サメ料理・Lv.38育成導線` を、`docs/58_shark_cooking_progression_plan.md` の承認済み実装スライスとして開始。
+
+- 着手前baseline: `.gd` のUI変更前に `./tools/cooking_visual_qa.sh` を実行し、決定的5状態を `docs/qa/evidence/cooking/2026-07-19_shark_cooking_before_{select,result,exp,levelup,status}.png` へ保存した。5枚とも1280x720で、既存formal evidenceとのvisual QAはgreen。
+- 今回動かすもの: 調理対象となる小型サメ7種、専用レシピ `shark_tatsuta`、サメ選択時の3x2レシピ状態、大皿 `dish_feature_shark_tatsuta.png`、食経験値/次回釣行効果の可変表示、Lv.38到達時の大型サメ挑戦callout、容量を実装していないクーラー表示の分母削除。
+- 今回動かさないもの: §1の3列矩形、通常魚の既存5レシピ＋プレビュー、C1-A/C1-B/C2/C3素材、既存5状態の主導線・文字サイズ・不透明下地・focus handoff、Palette/common、通常魚の料理EXP/効果、Lv.5解放callout。
+- 代表状態: 小型サメを複数所持し、`〇〇の竜田揚げ` が先頭選択・調理可能。残り5枠は既存料理をunavailable表示し、通常魚選択へ戻すと既存5レシピ＋プレビューを維持する。
+- 高リスク状態: 小型サメ初回捕獲、同種2匹目以降、長いサメ名、所持19/20/21匹、Lv.37→38、Lv.4→5とLv.37→38を一度に跨ぐ複数callout、セーブ読込時の大型/ボス/未知サメ在庫除去。
+- allowed-diff: COOK_SELECTは選択魚・レシピ6枠・右詳細・クーラー件数の可変内容、MEAL_RESULT/EXP_GAINは選択料理・EXP・効果の可変内容、LEVEL_UP_OVERLAYはLv.38 callout内容、STATUS_SUMMARYはクーラー件数表記だけ。既存の矩形・素材・通常魚fixtureは不動。
+- 採用条件: 通常魚の既存5状態が回帰せず、サメ状態の全日本語が原寸で読め、3x2固定・5状態handoff・セーブ/クエスト/餌/疑似餌/売却除外・Lv.38成長監査がすべてgreenであること。採否証拠は実runtime screenshotで残す。
+
 2026-07-18: `Visual Wave V3 C3 EXP_GAIN祝祭` を、Top1の光背/バースト1スロットだけの局所素材スライスとして開始。
 
 - 着手前baseline: `./tools/cooking_visual_qa.sh` を編集前に実行。現行5状態を同一決定状態で再撮影し、`/tmp/tsuri_cooking_{select,result,exp,levelup,status}.png` を確認。正式証拠は採否後に `docs/qa/evidence/cooking/2026-07-18_c3_*` へ保存する。
