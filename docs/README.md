@@ -1,6 +1,6 @@
 # docs 索引
 
-最終更新: 2026-07-18
+最終更新: 2026-07-19
 
 ## 1. 分類の定義
 
@@ -89,6 +89,9 @@
 | `53_pre_ui_code_review_and_refactor.md` | UI Wave継続前の全体コードレビュー、behavior-preserving修正、残課題 | 現行 |
 | `54_ui_uplift_master_plan.md` | 今後のUIブラッシュアップ順、画面別残課題、並列owner、DoD、レビュー契約 | 現行 |
 | `55_ipad_test_deployment_and_save_management.md` | iPad実機テスト導入、現行3slotセーブ、更新・端末データ寿命、将来cloud方針の運用仕様 | 現行 |
+| `56_ipad_deployment_execution_report.md` | iPad実機配備の実行結果・再実行runbook・残課題 | 現行 |
+| `57_mobile_display_and_input_adaptation_plan.md` | モバイル表示・入力適応の実装計画 | 現行 |
+| `58_shark_cooking_progression_plan.md` | 小型サメの重複捕獲を専用料理とLv30〜38育成短縮へつなぐ実装計画 | 現行 |
 
 **番号体系外の正本**
 

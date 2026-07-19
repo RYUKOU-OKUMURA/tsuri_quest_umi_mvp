@@ -20,8 +20,9 @@
 
 - セーブ: `shark_bonds: Dictionary`（shark_id → なつき度 int 0〜100。docs/30 §4-1）。**これ以外は保存しない**（捕獲済みサメは `caught_counts` で判る。メガロドン解放可否は Lv＋shark_bonds から毎回導出）
 - JSONロード時、`shark_bonds` の値は float で返るため読み出し側で必ず `int(...)` を噛ませる（docs/30 §4-1 の型補正の流儀）
-- **生簀直行**: `record_catch()` で `shark: true` の魚はインベントリに加算せず、`caught_counts` / `best_sizes` のみ記録（図鑑・称号・記録演出は通常どおり機能する）。`shark_bonds` に未登録なら 0 で登録。CatchFanfare のフォールバック行を「生簀に運ばれた」に差し替える
-- サメは売却・料理の対象にならない（市場・調理の一覧構築で `shark: true` を除外）
+- **現行runtimeの生簀直行**: `record_catch()` で `shark: true` の魚はインベントリに加算せず、`caught_counts` / `best_sizes` のみ記録（図鑑・称号・記録演出は通常どおり機能する）。`shark_bonds` に未登録なら 0 で登録。CatchFanfare のフォールバック行を「生簀に運ばれた」に差し替える
+- 現行runtimeではサメは売却・料理の対象にならない（市場・調理の一覧構築で `shark: true` を除外）
+- **決定#21による計画済み例外（未実装）**: 小型7種の最初の1匹は生簀へ保護し、同種2匹目以降だけを既存inventoryへ入れて専用料理「サメの竜田揚げ」に使う。大型2種・白帝・メガロドン、売却、飼育餌、釣行餌魚の除外は維持する。詳細とDoDは `docs/58_shark_cooking_progression_plan.md` を正とする
 
 ## E10-2. 好物（カタログ駆動。魚IDのハードコード列挙をしない）
 
@@ -94,7 +95,11 @@
 - なつき度100までの必要餌数（好物のみ: 13匹 / 非好物のみ: 34匹）
 - 9種コンプまでの概算餌数と、その間に入る総経験値
 
+2026-07-19の決定#21により、Lv30〜38には小型サメ料理のEXPも加わる計画となった。実装後は `shark_cooking_progression_audit` で同一seed比較を行い、Lv30〜38を現行比20〜35%短縮しつつ、Lv30→50全体の50〜70セッション想定を大きく崩さないことを追加Gateとする。調整順は専用recipe倍率 → 餌やり倍率 → 最後にEXP_REQUIREMENTSとする
+
 ## E10-8. 触ってよいファイル / DoD
+
+以下は2026-07-07にE10を完了した時点の履歴契約である。決定#21の小型サメ料理を実装する際は、このうち「全サメをinventory/料理から除外」の部分だけを `docs/58_shark_cooking_progression_plan.md` の例外契約で上書きする。生簀、売却、飼育餌、釣行餌魚、大型サメ、メガロドンの契約は引き続き有効。
 
 - 触る: `shark_pen_screen.gd`（新設）, `harbor_screen.gd`（導線・餌魚セットUI）, `player_progress.gd`（`shark_bonds`/`feed_shark`/生簀直行）, `game_data.gd` + `game_catalog_data.gd`（SHARK_DIETS・lure/unlock pure関数・メガロドン）, `fish_expansion_data.gd`（megalodon行）, `market_screen.gd`・調理系（`shark: true` 除外の1行フィルタ）, `tools/shark_pen_smoke.tscn` + `tools/shark_lure_audit.tscn`（新設）
 - 触らない: `fishing_simulator.gd`（メガロドンも既存パラメータ範囲で表現する）、E4のfreeze済み要素
@@ -103,6 +108,8 @@
   2. `shark_lure_audit`: 餌魚あり/なしのサメ出現テーブル比較（大型2種が餌なしで出ないこと）、メガロドン条件成立時のみ出現すること
   3. `save_system_verify.sh`（`shark_bonds` の補完）
   4. 生簀画面の visual QA（`docs/qa/shark_pen_qa.md` 新設）+ validate green
+
+決定#21実装後は、上記DoDだけでは完了扱いにしない。小型7種の初回生簀保護／重複inventory、専用recipe以外の拒否、市場・餌・餌魚・依頼除外、Lv30〜38/50ペーシング、save互換、調理5状態とLv38 calloutをdocs/58 §8の追加Gateで確認する。
 
 ## E10-9. brief分割案
 
