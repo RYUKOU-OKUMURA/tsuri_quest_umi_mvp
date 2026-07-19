@@ -3041,6 +3041,8 @@ def main(management_text_overrides: dict[Path, str] | None = None) -> int:
             "process_cooking_c2_product.py",
             # C3 authored EXP celebration art is adopted into one production slot.
             "cooking_c3_product.py",
+            # Shark tatsuta authored food art is adopted into one cooking-owned slot.
+            "process_cooking_shark_tatsuta_asset.py",
             "process_harbor_info_board_assets.py",
             "process_harbor_plan_assets.py",
             # R5-A authored player portrait is a product source-consuming pipeline.

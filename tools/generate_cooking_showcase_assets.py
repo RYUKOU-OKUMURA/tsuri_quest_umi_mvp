@@ -31,6 +31,7 @@ ADOPTED_PRODUCT_GUARDS: dict[str, str] = {
     "cooking_icon_sheet.png": "adopted icon sheet; ImageDraw rasterization varies by Pillow version",
     "cooking_title_banner.png": "adopted screen-specific banner",
     "dish_feature_aji_shioyaki.png": "reference-derived organic dish art",
+    "dish_feature_shark_tatsuta.png": "authored shark dish; run tools/process_cooking_shark_tatsuta_asset.py",
     "dish_icon_sheet.png": "adopted dish art sheet",
     "exp_burst_frame.png": "C3 authored source; run tools/cooking_c3_product.py",
     "exp_stage_bg.png": "organic one-off EXP background",
