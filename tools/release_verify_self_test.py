@@ -122,7 +122,7 @@ with tempfile.TemporaryDirectory() as temporary:
     for error in (resource_error, resource_error_with_suffix):
         assert unexplained_errors(error, "export_evidence", "tools/export_launch_verify.sh") == []
         assert unexplained_errors(error, "validation", "tools/validate_project.sh") == []
-        for fixture in ("tools/fishing_harbor_return_smoke.tscn", "tools/fishing_spot_select_smoke.tscn", "tools/catch_fanfare_smoke.tscn"):
+        for fixture in ("tools/fishing_harbor_return_smoke.tscn", "tools/fishing_spot_select_smoke.tscn", "tools/catch_fanfare_smoke.tscn", "tools/fishing_input_smoke.tscn", "tools/main_navigation_smoke.tscn"):
             assert unexplained_errors(error, "direct_scene", fixture) == []
         assert unexplained_errors(error, "export_evidence") == [error]
         assert unexplained_errors(error, "validation") == [error]
@@ -136,6 +136,8 @@ with tempfile.TemporaryDirectory() as temporary:
         ("direct_scene", "tools/fishing_harbor_return_smoke.tscn"),
         ("direct_scene", "tools/fishing_spot_select_smoke.tscn"),
         ("direct_scene", "tools/catch_fanfare_smoke.tscn"),
+        ("direct_scene", "tools/fishing_input_smoke.tscn"),
+        ("direct_scene", "tools/main_navigation_smoke.tscn"),
     ):
         assert unexplained_errors(unknown_resource_suffix, context, scope) == [unknown_resource_suffix]
     vector_warning = "WARNING: Vector2 cannot be normalized, the elements must be finite. Making (0, 0) as a fallback.\n"
