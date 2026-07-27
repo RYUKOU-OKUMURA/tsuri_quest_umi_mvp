@@ -28,10 +28,20 @@ from app_bundle_manifest import bundle_manifest_snapshot, validate_bundle_root, 
 
 TEST_RE = re.compile(r"^tools/.+_(?:smoke|audit)\.(?:tscn|gd)$")
 ALLOWED_RUNNERS = {"direct_scene", "direct_script", "settings_smoke", "save_system", "export_evidence"}
+RESOURCE_STILL_IN_USE_RULE = (re.compile(r"^ERROR: 1 resources still in use at exit(?:\.| \(run with --verbose for details\)\.)$"), "既知fixture終了時に観測済みのresource解放診断")
 EXPLAINED_ERROR_RULES = {
-    "all": [(re.compile(r"^ERROR: 1 resources still in use at exit(?: \(.*\))?\.$"), "Godot終了時の既知resource解放診断")],
+    "all": [],
     "save_system": [(re.compile(r"^ERROR: Parse JSON failed\. Error at line 0: Expected key$"), "破損JSONからbackup復元する既存負ケース")],
     "validation": [(re.compile(r"^ERROR: Could not create ObjectDB Snapshots directory:"), "headless editorの任意snapshot保存失敗")],
+}
+VALIDATION_ERROR_SCOPE = "tools/validate_project.sh"
+EXPORT_ERROR_SCOPE = "tools/export_launch_verify.sh"
+EXPLAINED_ERROR_SCOPE_RULES = {
+    ("validation", VALIDATION_ERROR_SCOPE): [RESOURCE_STILL_IN_USE_RULE],
+    ("export_evidence", EXPORT_ERROR_SCOPE): [RESOURCE_STILL_IN_USE_RULE],
+    ("direct_scene", "tools/fishing_harbor_return_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
+    ("direct_scene", "tools/fishing_spot_select_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
+    ("direct_scene", "tools/catch_fanfare_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
 }
 EXPLAINED_WARNING_RULES = {
     "all": [],
@@ -169,8 +179,10 @@ def classify(tests: list[str], overrides: dict[str, str]) -> list[tuple[str, str
     return classified
 
 
-def unexplained_errors(output: str, context: str = "all") -> list[str]:
+def unexplained_errors(output: str, context: str = "all", scope: str | None = None) -> list[str]:
     rules = EXPLAINED_ERROR_RULES["all"] + EXPLAINED_ERROR_RULES.get(context, [])
+    if scope is not None:
+        rules += EXPLAINED_ERROR_SCOPE_RULES.get((context, scope), [])
     return [line.strip() for line in output.splitlines() if "ERROR:" in line and not any(pattern.search(line.strip()) for pattern, _ in rules)]
 
 
@@ -186,6 +198,14 @@ def warning_summary(output: str, context: str = "all", scope: str | None = None)
 def warning_scope_for(context: str, test: str | None) -> str | None:
     if context == "save_system" and test is not None:
         return SAVE_SYSTEM_WARNING_SCOPE
+    return test
+
+
+def error_scope_for(context: str, test: str | None) -> str | None:
+    if context == "validation":
+        return VALIDATION_ERROR_SCOPE
+    if context == "export_evidence":
+        return EXPORT_ERROR_SCOPE
     return test
 
 
@@ -229,11 +249,13 @@ def run(command: list[str], cwd: Path, env: dict[str, str], log: Path, context: 
     if timed_out:
         output += f"\nrelease_verify: timeout after {timeout:g}s\n"
     log.write_text(output, encoding="utf-8")
+    error_scope = error_scope_for(context, test)
     warning_scope = warning_scope_for(context, test)
     return {
         "exit_code": 124 if timed_out else process.returncode,
         "timed_out": timed_out,
-        "unexplained_errors": unexplained_errors(output, context),
+        "unexplained_errors": unexplained_errors(output, context, error_scope),
+        "error_scope": error_scope,
         "warnings": warning_summary(output, context, warning_scope),
         "warning_scope": warning_scope,
         "log": str(log),
@@ -393,7 +415,7 @@ def parse_export_evidence(path: Path | None) -> dict[str, object]:
 
 def validate_export_run_log(path: Path, artifact_log: Path, godot_version: str, template_version: str, template: Path) -> dict[str, object]:
     text = path.read_text(encoding="utf-8")
-    errors = unexplained_errors(text)
+    errors = unexplained_errors(text, "export_evidence", EXPORT_ERROR_SCOPE)
     if errors:
         raise ValueError(f"export実行ログに未説明ERRORがあります: {errors[0]}")
     if not template.is_file():
