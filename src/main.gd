@@ -21,6 +21,8 @@ const OPENING_BGM_SCREEN_IDS := ["title", "harbor", "settings"]
 const TRANSITION_FADE_CANVAS_LAYER := 100
 
 var _current_screen
+var _current_screen_id := ""
+var _gameplay_session_active := false
 var _fade_layer: CanvasLayer
 var _fade: ColorRect
 var _app_bgm_player: AudioStreamPlayer
@@ -62,16 +64,19 @@ func _exit_tree() -> void:
 
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_WM_CLOSE_REQUEST:
-		if _should_save_on_close():
-			if not PlayerProgress.save_game():
-				_show_save_exit_dialog()
-				return
+	if what == NOTIFICATION_WM_CLOSE_REQUEST and _handle_close_request():
 		get_tree().quit()
 
 
+func _handle_close_request() -> bool:
+	if _should_save_on_close() and not PlayerProgress.save_game():
+		_show_save_exit_dialog()
+		return false
+	return true
+
+
 func _should_save_on_close() -> bool:
-	return _current_screen == null or _current_screen.get_script() != TitleScreen
+	return _gameplay_session_active
 
 
 func _on_save_failed(message: String) -> void:
@@ -115,6 +120,7 @@ func _show_screen(screen_id: String, payload: Dictionary = {}) -> void:
 
 
 func _swap(screen_id: String, payload: Dictionary) -> void:
+	var previous_screen_id := _current_screen_id
 	var screen_script: Script
 	var resolved_screen_id := screen_id
 	match screen_id:
@@ -157,7 +163,22 @@ func _swap(screen_id: String, payload: Dictionary) -> void:
 	_current_screen.configure(payload)
 	_current_screen.navigate_requested.connect(_on_navigate_requested)
 	add_child(_current_screen)
+	_current_screen_id = resolved_screen_id
+	_update_gameplay_session_state(previous_screen_id, screen_id, resolved_screen_id)
 	_update_bgm_for_screen(resolved_screen_id)
+
+
+func _update_gameplay_session_state(
+	previous_screen_id: String, requested_screen_id: String, resolved_screen_id: String
+) -> void:
+	if (
+		previous_screen_id == "title"
+		and requested_screen_id == "harbor"
+		and resolved_screen_id == "harbor"
+	):
+		_gameplay_session_active = true
+	elif resolved_screen_id == "title":
+		_gameplay_session_active = false
 
 
 func _finish_screen_transition() -> void:

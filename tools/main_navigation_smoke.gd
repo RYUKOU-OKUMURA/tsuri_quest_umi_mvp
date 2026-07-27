@@ -38,6 +38,17 @@ func _ready() -> void:
 	_expect(main._current_screen != null and main._current_screen.get_script() == TitleScreen, "初期遷移はタイトルを表示する")
 	_expect_transition_idle(main, "初期タイトル遷移")
 	_expect_fade_canvas_contract(main, "初期タイトル遷移")
+	_verify_gameplay_session_save_boundary(main)
+
+	# first requestがsettingsなら、後続のharbor要求はsessionを開始してはいけない。
+	main.clear_observations()
+	main._show_screen("settings", {"return_screen_id": "title", "target_slot_id": 2})
+	main._show_screen("harbor")
+	await _wait_for_transition(main, "title-origin settings first-wins")
+	_expect(main._current_screen.get_script() == SettingsScreen, "settings first request should win")
+	_expect(not main._gameplay_session_active, "ignored harbor request should not start gameplay session")
+	main._show_screen("title")
+	await _wait_for_transition(main, "title-origin settingsからtitle")
 
 	main.clear_observations()
 	main._show_screen("harbor")
@@ -82,6 +93,30 @@ func _ready() -> void:
 		return
 	print("main_navigation_smoke: ok")
 	get_tree().quit(0)
+
+
+func _verify_gameplay_session_save_boundary(main: MainProbe) -> void:
+	# タイトル由来の設定は、終了保存対象のゲームプレイセッションを開始しない。
+	main._swap("settings", {"return_screen_id": "title"})
+	_expect(
+		main._current_screen.get_script() == SettingsScreen,
+		"title-origin settings should be displayed"
+	)
+	_expect(not main._gameplay_session_active, "title-origin settings should not start gameplay session")
+	_expect(not main._should_save_on_close(), "title-origin settings should not auto-save on close")
+	main._swap("title", {})
+	_expect(not main._gameplay_session_active, "returning to title without gameplay should stay inactive")
+
+	# タイトルから港へ入った後は、港由来の設定を経由してもセッションを維持する。
+	main._swap("harbor", {})
+	_expect(main._gameplay_session_active, "title-to-harbor should start gameplay session")
+	_expect(main._should_save_on_close(), "gameplay session should auto-save on close")
+	main._swap("settings", {"return_screen_id": "harbor"})
+	_expect(main._gameplay_session_active, "harbor-origin settings should preserve gameplay session")
+	_expect(main._should_save_on_close(), "harbor-origin settings should auto-save on close")
+	main._swap("title", {})
+	_expect(not main._gameplay_session_active, "returning to title should end gameplay session")
+	_expect(not main._should_save_on_close(), "title after gameplay should not auto-save again")
 
 
 func _wait_for_swap(main: MainProbe, context: String) -> void:

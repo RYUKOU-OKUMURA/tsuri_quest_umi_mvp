@@ -1399,8 +1399,8 @@ func _refresh_time_slot_grade_overlay() -> void:
 
 
 func _return_to_title() -> void:
-	PlayerProgress.save_game()
-	navigate("title")
+	if PlayerProgress.save_game():
+		navigate("title")
 
 
 func _add_vertical_rule(parent: Control, x: float) -> void:

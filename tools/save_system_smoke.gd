@@ -7,8 +7,11 @@ extends Node
 const MainScript = preload("res://src/main.gd")
 const ThemeFactory = preload("res://src/ui/ui_theme.gd")
 const TitleScreen = preload("res://src/ui/title_screen.gd")
+const HarborScreen = preload("res://src/ui/harbor_screen.gd")
+const SettingsScreen = preload("res://src/ui/settings_screen.gd")
 const PlayerProgressScript = preload("res://src/autoload/player_progress.gd")
 const IsolationGuard = preload("res://tools/settings_isolation_guard.gd")
+const TRANSITION_TIMEOUT_SECONDS := 1.0
 
 var _failed := false
 
@@ -265,6 +268,7 @@ func _ready() -> void:
 	await _verify_save_failure_propagation()
 	await _verify_title_stays_on_initial_save_failure()
 	await _verify_common_save_failure_ui()
+	await _verify_save_boundary_contracts()
 
 	if _failed:
 		return
@@ -740,9 +744,11 @@ func _verify_common_save_failure_ui() -> void:
 	var title_screen = main._current_screen
 	var gameplay_screen := ScreenBase.new()
 	main._current_screen = gameplay_screen
+	main._gameplay_session_active = true
 	main._notification(NOTIFICATION_WM_CLOSE_REQUEST)
 	PlayerProgress._save_failure_injection_stage = ""
 	main._current_screen = title_screen
+	main._gameplay_session_active = false
 	gameplay_screen.free()
 	_expect(main._save_exit_dialog != null, "close request save failure should show a retry dialog")
 	_expect(main._save_exit_dialog.visible, "close request save failure dialog should remain visible")
@@ -754,6 +760,74 @@ func _verify_common_save_failure_ui() -> void:
 	_expect(has_quit_without_save, "close dialog should offer quit without saving")
 	main.queue_free()
 	await get_tree().process_frame
+
+
+func _verify_save_boundary_contracts() -> void:
+	# タイトル→設定→タイトルの終了では、active slotへphantom saveを作らない。
+	_remove_all_save_files()
+	_expect(PlayerProgress.set_active_save_slot(1, false), "save boundary fixture should select slot 1")
+	var main := MainScript.new()
+	main.size = Vector2(1280.0, 720.0)
+	add_child(main)
+	await _wait_for_main_screen(main, TitleScreen, "save boundary initial title")
+	main._show_screen("settings", {"return_screen_id": "title", "target_slot_id": 2})
+	await _wait_for_main_screen(main, SettingsScreen, "title-origin settings")
+	_expect(main._current_screen.get_script() == SettingsScreen, "title-origin settings should be current at close")
+	_expect(main._handle_close_request(), "title-origin settings close should be accepted without saving")
+	_expect(not FileAccess.file_exists(_slot_save_path(1)), "title-origin settings close should not create phantom slot")
+	_expect(not FileAccess.file_exists(_slot_save_path(2)), "title-origin settings close should not create target slot")
+	main._show_screen("title")
+	await _wait_for_main_screen(main, TitleScreen, "title-origin settings return")
+
+	# 港へ入ったセッションは、港由来設定を経由しても終了保存対象として維持する。
+	main._show_screen("harbor")
+	await _wait_for_main_screen(main, HarborScreen, "title-to-harbor")
+	_expect(main._should_save_on_close(), "harbor session should remain saveable")
+	main._show_screen("settings", {"return_screen_id": "harbor"})
+	await _wait_for_main_screen(main, SettingsScreen, "harbor-origin settings")
+	_expect(main._should_save_on_close(), "harbor-origin settings should remain saveable")
+	main.queue_free()
+	await get_tree().process_frame
+
+	# 港→タイトルは保存失敗時に遷移しない。
+	_remove_all_save_files()
+	_expect(PlayerProgress.set_active_save_slot(1, false), "harbor return fixture should select slot 1")
+	_expect(PlayerProgress.reset_game(), "harbor return fixture should create a baseline save")
+	var harbor := HarborScreen.new()
+	harbor.theme = ThemeFactory.build_theme()
+	harbor.size = Vector2(1280.0, 720.0)
+	add_child(harbor)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var navigations: Array[String] = []
+	harbor.navigate_requested.connect(
+		func(screen_id: String, _payload: Dictionary) -> void: navigations.append(screen_id)
+	)
+	var failure_messages: Array[String] = []
+	var collect_failure := func(message: String) -> void: failure_messages.append(message)
+	PlayerProgress.save_failed.connect(collect_failure)
+	PlayerProgress._save_failure_injection_stage = "tmp_open"
+	harbor._return_to_title()
+	PlayerProgress._save_failure_injection_stage = ""
+	PlayerProgress.save_failed.disconnect(collect_failure)
+	_expect(navigations.is_empty(), "harbor should stay on screen when return save fails")
+	_expect(failure_messages.size() == 1, "harbor return save failure should preserve save_failed notification")
+	harbor.queue_free()
+	await get_tree().process_frame
+	_remove_all_save_files()
+
+
+func _wait_for_main_screen(main, expected_script: Script, context: String) -> void:
+	var started := Time.get_ticks_msec()
+	while (
+		main._transition_in_progress
+		or main._current_screen == null
+		or main._current_screen.get_script() != expected_script
+	):
+		if float(Time.get_ticks_msec() - started) / 1000.0 > TRANSITION_TIMEOUT_SECONDS:
+			_expect(false, "%s: screen transition timed out" % context)
+			return
+		await get_tree().process_frame
 
 
 func _verify_title_stays_on_initial_save_failure() -> void:
