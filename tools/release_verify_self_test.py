@@ -158,6 +158,14 @@ with tempfile.TemporaryDirectory() as temporary:
         assert not warning_summary(f"WARNING: {count} ObjectDB instances were leaked at exit (run with `--verbose` for details).\n", "direct_scene")["unexplained"]
     for count in (4, 999):
         assert warning_summary(f"WARNING: {count} ObjectDB instances were leaked at exit (run with `--verbose` for details).\n", "direct_scene")["unexplained"]
+    fishing_input_test = "tools/fishing_input_smoke.tscn"
+    fishing_input_warning = "WARNING: 4 ObjectDB instances were leaked at exit (run with `--verbose` for details)."
+    assert not warning_summary(f"{fishing_input_warning}\n", "direct_scene", fishing_input_test)["unexplained"]
+    assert warning_summary(f"{fishing_input_warning}\n", "direct_scene", "tools/catch_fanfare_smoke.tscn")["unexplained"] == [fishing_input_warning]
+    fishing_input_five = "WARNING: 5 ObjectDB instances were leaked at exit (run with `--verbose` for details)."
+    assert warning_summary(f"{fishing_input_five}\n", "direct_scene", fishing_input_test)["unexplained"] == [fishing_input_five]
+    fishing_input_unknown_suffix = "WARNING: 4 ObjectDB instances were leaked at exit (unknown suffix)."
+    assert warning_summary(f"{fishing_input_unknown_suffix}\n", "direct_scene", fishing_input_test)["unexplained"] == [fishing_input_unknown_suffix]
 
     marker = root / "orphan_marker"
     timeout_log = root / "timeout.log"
