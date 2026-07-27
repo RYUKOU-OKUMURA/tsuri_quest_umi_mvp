@@ -10,6 +10,11 @@ import tempfile
 import time
 from unittest import mock
 
+# このself-test自身が内側にRC fixtureを持つため、呼び出し元の成果物入力を
+# fixtureへ漏らさない。release verifier本体のpreflight境界も別途検証する。
+for _runtime_input in ("TSURI_EXPORT_ARTIFACT_LOG", "TSURI_EXPORT_VERIFY_LOG"):
+    os.environ.pop(_runtime_input, None)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app_bundle_manifest import bundle_manifest_snapshot, write_bundle_manifest
 from release_verify import REQUIRED_SPECIAL, TEST_TIMEOUT_OVERRIDES, atomic_json, classify, create_run_home, discover, load_manifest, main, normalize_output, parse_export_evidence, prepare_output_root, prepare_run_logs, preserve_python_user_base, run, run_preflight, sha256, timeout_budget, unexplained_errors, validate_export_run_log, warning_summary
@@ -746,6 +751,38 @@ with tempfile.TemporaryDirectory() as temporary:
     assert passed and [item["name"] for item in preflight] == [name for _script, name in scripts]
     assert all(item["status"] == "passed" for item in preflight)
     assert marker.read_text(encoding="utf-8") == "release_verify_self_test\ne11_qa_harness\nsettings_isolation\n"
+
+# outer RC成果物入力はpreflightへ漏らさず、呼び出し元envは保持する。
+with tempfile.TemporaryDirectory() as temporary:
+    fixture = Path(temporary)
+    tools = fixture / "tools"
+    tools.mkdir()
+    marker = fixture / "preflight_export_env.marker"
+    (tools / "release_verify_self_test.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        f"visible = [key for key in ('TSURI_EXPORT_ARTIFACT_LOG', 'TSURI_EXPORT_VERIFY_LOG') if os.environ.get(key)]\n"
+        f"Path({str(marker)!r}).write_text('\\n'.join(visible), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    for script_name in ("e11_qa_harness_verify.sh", "settings_isolation_self_test.sh"):
+        script = tools / script_name
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+    home = fixture / "home"
+    logs = fixture / "logs"
+    home.mkdir()
+    logs.mkdir()
+    outer_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "TSURI_EXPORT_ARTIFACT_LOG": "/private/tmp/fresh/artifacts.sha256",
+        "TSURI_EXPORT_VERIFY_LOG": "/private/tmp/fresh/export.log",
+    }
+    preflight, passed = run_preflight(fixture, outer_env, home, logs)
+    assert passed and all(item["status"] == "passed" for item in preflight)
+    assert marker.read_text(encoding="utf-8") == ""
+    assert outer_env["TSURI_EXPORT_ARTIFACT_LOG"] == "/private/tmp/fresh/artifacts.sha256"
+    assert outer_env["TSURI_EXPORT_VERIFY_LOG"] == "/private/tmp/fresh/export.log"
 
 # preflightの割り込み・SystemExitはfailed recordへ握り潰さず、呼び出し元へ再送出する。
 with tempfile.TemporaryDirectory() as temporary:

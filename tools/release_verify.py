@@ -89,6 +89,7 @@ PREFLIGHTS = (
     ("e11_qa_harness", "e11_qa_harness_verify.sh"),
     ("settings_isolation", "settings_isolation_self_test.sh"),
 )
+PREFLIGHT_ENV_INPUTS = ("TSURI_EXPORT_ARTIFACT_LOG", "TSURI_EXPORT_VERIFY_LOG")
 
 
 class ReleaseVerifyTerminated(BaseException):
@@ -541,6 +542,8 @@ def run_preflight(root: Path, env: dict[str, str], home_root: Path, logs: Path) 
             "TSURI_GODOT_HOME": str(preflight_home),
             "TSURI_RELEASE_TEST_TIMEOUT_SECONDS": preflight_timeout,
         }
+        for key in PREFLIGHT_ENV_INPUTS:
+            preflight_env.pop(key, None)
         command = [sys.executable, str(script)] if script.suffix == ".py" else [str(script)]
         try:
             execution = run(command, root, preflight_env, logs / f"preflight_{index:03d}_{name}.log", "preflight", script_name)
