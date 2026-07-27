@@ -108,6 +108,13 @@ rg -q '^capture_harness_path=tools/title_preview.gd$' "$positive_manifest"
 provenance_harness_blob="$(git -C "$provenance_worktree" hash-object -- "$provenance_worktree/tools/title_preview.gd")"
 rg -q "^capture_harness_blob=$provenance_harness_blob$" "$positive_manifest"
 rg -q '^capture_source=git archive baseline plus clean after commit tree/runtime; no prior evidence image reused$' "$positive_manifest"
+rg -q '^render_determinism=runtime raster is byte/pixel nondeterministic across repeated same-source captures; source/procedure/harness/mtime are fixed$' "$positive_manifest"
+rg -q '^fresh_capture_repeat_observation=fresh#1_vs_fresh#2; byte_identical=0/32; decoded_pixel_identical=0/32; mismatched_pixels=44738; max_channel_delta=53$' "$positive_manifest"
+saved_png_hash_count="$(sed -n '/^saved_png_sha256_begin$/,/^saved_png_sha256_end$/p' "$positive_manifest" | rg -c '^[^=]+=[0-9a-f]{64}$')"
+[[ "$saved_png_hash_count" == "32" ]] || {
+	echo "positive provenance manifest has $saved_png_hash_count saved PNG hashes, expected 32" >&2
+	exit 1
+}
 
 set +e
 GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \

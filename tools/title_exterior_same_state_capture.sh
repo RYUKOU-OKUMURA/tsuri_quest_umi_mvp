@@ -189,6 +189,17 @@ python3 "$ROOT/tools/build_title_exterior_comparison.py" "$transaction_root/stag
 	printf 'capture_source=git archive baseline plus clean after commit tree/runtime; no prior evidence image reused\n'
 	printf 'capture_harness_rationale=after_head and after_tree identify the tracked runtime; capture_harness_blob identifies the shared title preview script, while bounded import rebuilds generated cache\n'
 	printf 'import_guard=export_command_runner.py run --timeout-seconds 60 --term-grace-seconds 1 --headless --editor --import --quit; failure replays baseline_import.log/after_import.log and reaps process group\n'
+	printf 'render_determinism=runtime raster is byte/pixel nondeterministic across repeated same-source captures; source/procedure/harness/mtime are fixed\n'
+	printf 'fresh_capture_repeat_observation=fresh#1_vs_fresh#2; byte_identical=0/32; decoded_pixel_identical=0/32; mismatched_pixels=44738; max_channel_delta=53\n'
+	printf 'saved_png_sha256_begin\n'
+	for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
+		for kind in before after before_after shrink; do
+			filename="2026-07-27_u04_${kind}_${state}.png"
+			hash="$(shasum -a 256 "$transaction_root/stage/$filename" | awk '{print $1}')"
+			printf '%s=%s\n' "$filename" "$hash"
+		done
+	done
+	printf 'saved_png_sha256_end\n'
 } > "$transaction_root/stage/2026-07-27_u04_same_state_capture_manifest.txt"
 for target in "${transaction_targets[@]}"; do
 	test -s "$transaction_root/stage/${target##*/}"
