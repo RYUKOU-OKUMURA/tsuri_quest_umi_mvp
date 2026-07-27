@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -11,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app_bundle_manifest import bundle_manifest_snapshot, write_bundle_manifest
-from release_verify import REQUIRED_SPECIAL, TEST_TIMEOUT_OVERRIDES, atomic_json, classify, create_run_home, discover, load_manifest, main, normalize_output, parse_export_evidence, prepare_output_root, prepare_run_logs, preserve_python_user_base, run, sha256, timeout_budget, unexplained_errors, validate_export_run_log, warning_summary
+from release_verify import REQUIRED_SPECIAL, TEST_TIMEOUT_OVERRIDES, atomic_json, classify, create_run_home, discover, load_manifest, main, normalize_output, parse_export_evidence, prepare_output_root, prepare_run_logs, preserve_python_user_base, run, run_preflight, sha256, timeout_budget, unexplained_errors, validate_export_run_log, warning_summary
 
 
 def must_fail(label, callback):
@@ -187,6 +188,13 @@ with tempfile.TemporaryDirectory() as temporary:
     assert timeout_log.read_text(encoding="utf-8").count("�") == 1
     time.sleep(1.2)
     assert not marker.exists(), "timeout後にorphan子processがmarkerを書きました"
+    term_exit = run(
+        ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 1; done"],
+        root,
+        {**os.environ, "TSURI_RELEASE_TEST_TIMEOUT_SECONDS": "0.1", "TSURI_RELEASE_TERM_GRACE_SECONDS": "1"},
+        root / "term-exit.log",
+    )
+    assert term_exit["exit_code"] == 124 and term_exit["timed_out"] and term_exit["duration_seconds"] < 1
     warning_result = run(["sh", "-c", "echo 'WARNING: sample'; echo 'WARNING: sample'"], root, os.environ.copy(), root / "warning.log")
     assert warning_result["warnings"] == {"count": 2, "distinct_samples": ["WARNING: sample"], "unexplained": ["WARNING: sample", "WARNING: sample"]}
     assert warning_summary("WARNING: unknown\n", "direct_scene")["unexplained"] == ["WARNING: unknown"]
@@ -223,7 +231,9 @@ with tempfile.TemporaryDirectory() as temporary:
     (python_user_site / "release_fixture_dependency.py").write_text("VALUE = 7\n")
     isolated_python_home = root / "isolated_python_home"
     isolated_python_home.mkdir()
-    python_env = preserve_python_user_base(os.environ.copy(), str(python_user_base))
+    python_env_source = os.environ.copy()
+    python_env_source.pop("PYTHONUSERBASE", None)
+    python_env = preserve_python_user_base(python_env_source, str(python_user_base))
     assert python_env["PYTHONUSERBASE"] == str(python_user_base.resolve())
     explicit_user_base = root / "explicit_user_base"
     assert preserve_python_user_base({"PYTHONUSERBASE": str(explicit_user_base)}, str(python_user_base))["PYTHONUSERBASE"] == str(explicit_user_base)
@@ -234,6 +244,164 @@ with tempfile.TemporaryDirectory() as temporary:
         root / "python_user_site.log",
     )
     assert python_probe["exit_code"] == 0, python_probe
+
+    # communicate割り込み時も、start_new_sessionの子とgrandchildをprocess groupごと回収する。
+    parent_pid_file = root / "interrupt_parent.pid"
+    grandchild_pid_file = root / "interrupt_grandchild.pid"
+    interrupt_child = root / "interrupt_child.py"
+    interrupt_child.write_text(
+        "import os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "pid_file = Path(sys.argv[1])\n"
+        "grandchild_file = Path(sys.argv[2])\n"
+        "if len(sys.argv) > 3:\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    grandchild_file.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "else:\n"
+        "    pid_file.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    subprocess.Popen([sys.executable, __file__, str(pid_file), str(grandchild_file), 'grandchild'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "while True:\n"
+        "    time.sleep(1)\n",
+        encoding="utf-8",
+    )
+    real_popen = subprocess.Popen
+
+    class InterruptingProcess:
+        def __init__(self, process: subprocess.Popen[bytes]) -> None:
+            self._process = process
+            self._interrupt = True
+
+        def communicate(self, *args, **kwargs):
+            if self._interrupt:
+                self._interrupt = False
+                raise KeyboardInterrupt()
+            return self._process.communicate(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._process, name)
+
+    def start_interrupt_fixture(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if parent_pid_file.is_file() and grandchild_pid_file.is_file():
+                return InterruptingProcess(process)
+            if process.poll() is not None:
+                raise AssertionError(f"割り込みfixtureが早期終了しました: {process.returncode}")
+            time.sleep(0.01)
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise AssertionError("割り込みfixtureのPID markerが準備されませんでした")
+
+    def process_exists(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    old_term_grace = os.environ.get("TSURI_RELEASE_TERM_GRACE_SECONDS")
+    os.environ["TSURI_RELEASE_TERM_GRACE_SECONDS"] = "0.1"
+    try:
+        try:
+            with mock.patch("release_verify.subprocess.Popen", side_effect=start_interrupt_fixture):
+                run(
+                    [sys.executable, str(interrupt_child), str(parent_pid_file), str(grandchild_pid_file)],
+                    root,
+                    os.environ.copy(),
+                    root / "interrupt_child.log",
+                )
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("割り込み負fixtureが再送出されませんでした")
+    finally:
+        if old_term_grace is None:
+            os.environ.pop("TSURI_RELEASE_TERM_GRACE_SECONDS", None)
+        else:
+            os.environ["TSURI_RELEASE_TERM_GRACE_SECONDS"] = old_term_grace
+    for pid_file in (parent_pid_file, grandchild_pid_file):
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 2
+        while process_exists(pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not process_exists(pid), f"割り込みfixtureのPIDが残りました: {pid}"
+
+    # 通常timeoutでも同じPG回収契約を使い、pipeを閉じたTERM無視grandchildを残さない。
+    timeout_parent_pid_file = root / "timeout_parent.pid"
+    timeout_grandchild_pid_file = root / "timeout_grandchild.pid"
+    timeout_result = run(
+        [sys.executable, str(interrupt_child), str(timeout_parent_pid_file), str(timeout_grandchild_pid_file)],
+        root,
+        os.environ.copy() | {"TSURI_RELEASE_TEST_TIMEOUT_SECONDS": "0.1", "TSURI_RELEASE_TERM_GRACE_SECONDS": "0.1"},
+        root / "timeout_process_group.log",
+    )
+    assert timeout_result["exit_code"] == 124 and timeout_result["timed_out"]
+    for pid_file in (timeout_parent_pid_file, timeout_grandchild_pid_file):
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 2
+        while process_exists(pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not process_exists(pid), f"timeout fixtureのPIDが残りました: {pid}"
+
+    # timeout cleanup中の二度目の割り込みも、PGを回収した後に握り潰さず再送出する。
+    cleanup_interrupt_parent = root / "cleanup_interrupt_parent.pid"
+    cleanup_interrupt_grandchild = root / "cleanup_interrupt_grandchild.pid"
+
+    class TimeoutCleanupInterruptingProcess:
+        def __init__(self, process: subprocess.Popen[bytes]) -> None:
+            self._process = process
+            self._phase = 0
+
+        def communicate(self, *args, **kwargs):
+            if self._phase == 0:
+                self._phase = 1
+                raise subprocess.TimeoutExpired("cleanup-interrupt-fixture", 0.1)
+            if self._phase == 1:
+                self._phase = 2
+                raise KeyboardInterrupt()
+            return self._process.communicate(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._process, name)
+
+    def start_timeout_cleanup_fixture(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if cleanup_interrupt_parent.is_file() and cleanup_interrupt_grandchild.is_file():
+                return TimeoutCleanupInterruptingProcess(process)
+            if process.poll() is not None:
+                raise AssertionError(f"timeout cleanup割り込みfixtureが早期終了しました: {process.returncode}")
+            time.sleep(0.01)
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise AssertionError("timeout cleanup割り込みfixtureのPID markerが準備されませんでした")
+
+    try:
+        try:
+            with mock.patch("release_verify.subprocess.Popen", side_effect=start_timeout_cleanup_fixture):
+                run(
+                    [sys.executable, str(interrupt_child), str(cleanup_interrupt_parent), str(cleanup_interrupt_grandchild)],
+                    root,
+                    os.environ.copy() | {"TSURI_RELEASE_TEST_TIMEOUT_SECONDS": "0.1", "TSURI_RELEASE_TERM_GRACE_SECONDS": "0.1"},
+                    root / "timeout-cleanup-interrupt.log",
+                )
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("timeout cleanup中の割り込みが再送出されませんでした")
+    finally:
+        for pid_file in (cleanup_interrupt_parent, cleanup_interrupt_grandchild):
+            if pid_file.is_file():
+                pid = int(pid_file.read_text(encoding="utf-8"))
+                deadline = time.monotonic() + 2
+                while process_exists(pid) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert not process_exists(pid), f"二度目割り込みfixtureのPIDが残りました: {pid}"
+
     logs_target = root / "outside_logs"
     logs_target.mkdir()
     logs_marker = logs_target / "marker"
@@ -259,7 +427,7 @@ with tempfile.TemporaryDirectory() as temporary:
     old_logs_marker = old_logs_target / "marker"
     old_logs_marker.write_text("keep")
     (old_pass_output / "logs").symlink_to(old_logs_target, target_is_directory=True)
-    assert main(["--root", str(root), "--manifest", str(root / "manifest.txt"), "--output-dir", str(old_pass_output)]) == 1
+    assert main(["--root", str(root), "--manifest", str(root / "manifest.txt"), "--output-dir", str(old_pass_output)], _run_preflight=False) == 1
     assert json.loads((old_pass_output / "release_verify_report.json").read_text())["status"] == "failed"
     assert old_logs_marker.read_text() == "keep"
     shutil.rmtree(old_pass_output)
@@ -420,6 +588,199 @@ with tempfile.TemporaryDirectory() as temporary:
     )
     must_fail("legacy export evidence", lambda: parse_export_evidence(old_artifact_log))
 
+# preflightは固定順で各meta-testをちょうど1回ずつ実行する。
+with tempfile.TemporaryDirectory() as temporary:
+    fixture = Path(temporary)
+    tools = fixture / "tools"
+    tools.mkdir()
+    marker = fixture / "preflight.marker"
+    scripts = (
+        ("release_verify_self_test.py", "release_verify_self_test"),
+        ("e11_qa_harness_verify.sh", "e11_qa_harness"),
+        ("settings_isolation_self_test.sh", "settings_isolation"),
+    )
+    for script_name, name in scripts:
+        script = tools / script_name
+        if script.suffix == ".py":
+            script.write_text(
+                "from pathlib import Path\n"
+                f"with Path({str(marker)!r}).open('a', encoding='utf-8') as stream:\n"
+                f"    stream.write('{name}\\n')\n",
+                encoding="utf-8",
+            )
+        else:
+            script.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' '{name}' >> '{marker}'\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+    home = fixture / "home"
+    logs = fixture / "logs"
+    home.mkdir()
+    logs.mkdir()
+    preflight, passed = run_preflight(fixture, {"PATH": os.environ.get("PATH", "")}, home, logs)
+    assert passed and [item["name"] for item in preflight] == [name for _script, name in scripts]
+    assert all(item["status"] == "passed" for item in preflight)
+    assert marker.read_text(encoding="utf-8") == "release_verify_self_test\ne11_qa_harness\nsettings_isolation\n"
+
+# preflightの割り込み・SystemExitはfailed recordへ握り潰さず、呼び出し元へ再送出する。
+with tempfile.TemporaryDirectory() as temporary:
+    fixture = Path(temporary)
+    tools = fixture / "tools"
+    tools.mkdir()
+    for script_name in ("release_verify_self_test.py", "e11_qa_harness_verify.sh", "settings_isolation_self_test.sh"):
+        script = tools / script_name
+        script.write_text("#!/bin/sh\nexit 0\n" if script.suffix == ".sh" else "", encoding="utf-8")
+        if script.suffix == ".sh":
+            script.chmod(0o755)
+    for expected in (KeyboardInterrupt, SystemExit):
+        home = fixture / f"home_{expected.__name__}"
+        logs = fixture / f"logs_{expected.__name__}"
+        home.mkdir()
+        logs.mkdir()
+        try:
+            with mock.patch("release_verify.run", side_effect=expected):
+                run_preflight(fixture, {"PATH": os.environ.get("PATH", "")}, home, logs)
+        except expected:
+            pass
+        else:
+            raise AssertionError(f"preflightの{expected.__name__}が再送出されませんでした")
+
+# preflight失敗時に本体を開始しない。最初のmeta-testだけを1回実行してfail-fastする。
+with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as output_temporary:
+    fixture = Path(temporary)
+    tools = fixture / "tools"
+    tools.mkdir()
+    preflight_marker = fixture / "preflight.marker"
+    body_marker = fixture / "body.marker"
+    (tools / "release_verify_self_test.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(preflight_marker)!r}).open('a', encoding='utf-8') as stream:\n"
+        "    stream.write('release_verify_self_test\\n')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    for script_name, marker in (
+        ("e11_qa_harness_verify.sh", "e11_qa_harness"),
+        ("settings_isolation_self_test.sh", "settings_isolation"),
+    ):
+        script = tools / script_name
+        script.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' '{marker}' >> '{preflight_marker}'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+    (tools / "validate_project.sh").write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' body >> '{body_marker}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (tools / "validate_project.sh").chmod(0o755)
+    (tools / "release_test_manifest.txt").write_text("", encoding="utf-8")
+    fake_godot = fixture / "fake_godot"
+    fake_godot.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_godot.chmod(0o755)
+    subprocess.run(["git", "init", "-q"], cwd=fixture, check=True)
+    subprocess.run(["git", "add", "."], cwd=fixture, check=True)
+    subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], cwd=fixture, check=True)
+    old_env = os.environ.copy()
+    os.environ.update(GODOT_BIN=str(fake_godot), TSURI_RELEASE_HOME_PARENT=output_temporary)
+    try:
+        rc = main(["--root", str(fixture), "--output-dir", str(Path(output_temporary) / "out"), "--rc"])
+    finally:
+        os.environ.clear()
+        os.environ.update(old_env)
+    report = json.loads((Path(output_temporary) / "out/release_verify_report.json").read_text(encoding="utf-8"))
+    assert rc == 1 and report["status"] == "failed" and report["mode"] == "rc", repr(report)
+    assert len(report["preflight"]) == 1 and report["preflight"][0]["name"] == "release_verify_self_test"
+    assert report["preflight"][0]["status"] == "failed"
+    assert preflight_marker.read_text(encoding="utf-8") == "release_verify_self_test\n"
+    assert not body_marker.exists()
+
+
+def assert_preflight_mutation_fails(kind: str) -> None:
+    with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as output_temporary:
+        fixture = Path(temporary)
+        tools = fixture / "tools"
+        tools.mkdir()
+        source_target = tools / "preflight_mutation_audit.gd"
+        source_target.write_text("base\n", encoding="utf-8")
+        for special in REQUIRED_SPECIAL:
+            (fixture / special).touch()
+        manifest = tools / "release_test_manifest.txt"
+        manifest.write_text(
+            "tools/preflight_mutation_audit.gd|direct_script\n"
+            + "".join(f"{test}|{runner}\n" for test, runner in REQUIRED_SPECIAL.items()),
+            encoding="utf-8",
+        )
+        preflight_marker = Path(output_temporary) / "preflight.marker"
+        body_marker = Path(output_temporary) / "body.marker"
+        (tools / "release_verify_self_test.py").write_text(
+            "from pathlib import Path\n"
+            f"Path({str(preflight_marker)!r}).write_text('release_verify_self_test\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        mutation = (
+            f"printf changed >> '{source_target}'\n"
+            if kind == "source"
+            else f"printf '\\n# changed' >> '{manifest}'\n"
+        )
+        e11 = tools / "e11_qa_harness_verify.sh"
+        e11.write_text(
+            "#!/bin/sh\n"
+            + mutation
+            + f"printf '%s\\n' e11_qa_harness >> '{preflight_marker}'\n",
+            encoding="utf-8",
+        )
+        e11.chmod(0o755)
+        settings = tools / "settings_isolation_self_test.sh"
+        settings.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' settings_isolation >> '{preflight_marker}'\n",
+            encoding="utf-8",
+        )
+        settings.chmod(0o755)
+        (tools / "validate_project.sh").write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' body >> '{body_marker}'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (tools / "validate_project.sh").chmod(0o755)
+        fake_godot = fixture / "fake_godot"
+        fake_godot.write_text(
+            "#!/bin/sh\n"
+            "if [ \"${1:-}\" = --version ]; then echo 4.7.test.official.fixture; fi\n",
+            encoding="utf-8",
+        )
+        fake_godot.chmod(0o755)
+        subprocess.run(["git", "init", "-q"], cwd=fixture, check=True)
+        subprocess.run(["git", "add", "."], cwd=fixture, check=True)
+        subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], cwd=fixture, check=True)
+        old_env = os.environ.copy()
+        os.environ.update(GODOT_BIN=str(fake_godot), TSURI_RELEASE_HOME_PARENT=output_temporary)
+        try:
+            output = Path(output_temporary) / "out"
+            rc = main(["--root", str(fixture), "--output-dir", str(output)])
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        report = json.loads((output / "release_verify_report.json").read_text(encoding="utf-8"))
+        assert rc == 1 and report["status"] == "failed", repr(report)
+        assert report["error"] == f"ValueError: {kind}がpreflight中に変更されました"
+        assert [item["name"] for item in report["preflight"]] == ["release_verify_self_test", "e11_qa_harness", "settings_isolation"]
+        assert report["preflight_source"]["stable"] is False
+        assert report["preflight_manifest"]["stable"] == (kind != "manifest")
+        assert not body_marker.exists()
+
+
+assert_preflight_mutation_fails("source")
+assert_preflight_mutation_fails("manifest")
+
 # end-to-end: validate/save wrapperも同一GODOT_BINを使い、隔離・source変化・timeout失敗を固定する。
 with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as output_temporary:
     fixture = Path(temporary)
@@ -478,7 +839,7 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
         TSURI_QA_REJECT_RAW_HOME_PROBE="caller-fake-probe",
     )
     try:
-        rc = main(["--root", str(fixture), "--output-dir", str(output)])
+        rc = main(["--root", str(fixture), "--output-dir", str(output)], _run_preflight=False)
     finally:
         os.environ.clear()
         os.environ.update(old_env)
@@ -489,6 +850,7 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     nushi_budget_record = next(item for item in report["tests"] if item["test"] == "tools/nushi_encounter_audit.tscn")
     settings_execution = next(item for item in report["tests"] if item["runner"] == "settings_smoke")
     assert rc == 1 and report["status"] == "failed" and direct["timed_out"] and not report["source"]["stable"], repr(report)
+    assert report["source"]["start"]["root"] == str(fixture.resolve())
     assert report["source"]["start"]["porcelain_sha256"] == report["source"]["end"]["porcelain_sha256"]
     assert report["source"]["start"]["worktree_content_sha256"] != report["source"]["end"]["worktree_content_sha256"]
     assert report["godot"] == {"version": "4.7.test.official.fixture", "binary": str(fake_godot.resolve())}
@@ -530,7 +892,7 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     old_env = os.environ.copy()
     os.environ["GODOT_BIN"] = str(fake)
     try:
-        rc = main(["--root", str(fixture), "--output-dir", str(Path(output_temporary) / "out")])
+        rc = main(["--root", str(fixture), "--output-dir", str(Path(output_temporary) / "out")], _run_preflight=False)
     finally:
         os.environ.clear(); os.environ.update(old_env)
     cleanup_report = json.loads((Path(output_temporary) / "out/release_verify_report.json").read_text())
@@ -555,7 +917,7 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     old_env = os.environ.copy()
     os.environ.update(GODOT_BIN=str(hung), TSURI_RELEASE_SETUP_TIMEOUT_SECONDS="0.1", TSURI_RELEASE_TERM_GRACE_SECONDS="0.1")
     try:
-        rc = main(["--root", str(fixture), "--output-dir", str(Path(output_temporary) / "out")])
+        rc = main(["--root", str(fixture), "--output-dir", str(Path(output_temporary) / "out")], _run_preflight=False)
     finally:
         os.environ.clear(); os.environ.update(old_env)
     hung_report = json.loads((Path(output_temporary) / "out/release_verify_report.json").read_text())
@@ -585,7 +947,7 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], cwd=fixture, check=True)
     old_env = os.environ.copy(); os.environ["GODOT_BIN"] = str(fake)
     try:
-        rc = main(["--root", str(fixture), "--manifest", str(external_manifest), "--output-dir", str(external / "out")])
+        rc = main(["--root", str(fixture), "--manifest", str(external_manifest), "--output-dir", str(external / "out")], _run_preflight=False)
     finally:
         os.environ.clear(); os.environ.update(old_env)
     changed_manifest_report = json.loads((external / "out/release_verify_report.json").read_text())
@@ -631,7 +993,7 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     os.environ.update(GODOT_BIN=str(fake), TSURI_EXPORT_ARTIFACT_LOG=str(artifact_log), TSURI_EXPORT_VERIFY_LOG=str(run_log))
     try:
         with mock.patch("release_verify.Path.home", return_value=template_home):
-            positive_rc = main(["--root", str(fixture), "--output-dir", str(evidence / "positive_out"), "--rc"])
+            positive_rc = main(["--root", str(fixture), "--output-dir", str(evidence / "positive_out"), "--rc"], _run_preflight=False)
         positive_report = json.loads((evidence / "positive_out/release_verify_report.json").read_text())
         export_record = next(item for item in positive_report["tests"] if item["runner"] == "export_evidence")
         assert positive_rc == 0 and positive_report["status"] == "rc_passed"
@@ -639,7 +1001,7 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
         assert positive_report["warnings"]["count"] == 1 and export_warning in positive_report["warnings"]["distinct_samples"]
         os.environ["MUTATE_RC_ARTIFACT"] = "1"
         with mock.patch("release_verify.Path.home", return_value=template_home):
-            rc = main(["--root", str(fixture), "--output-dir", str(evidence / "out"), "--rc"])
+            rc = main(["--root", str(fixture), "--output-dir", str(evidence / "out"), "--rc"], _run_preflight=False)
     finally:
         os.environ.clear(); os.environ.update(old_env)
     swapped_report = json.loads((evidence / "out/release_verify_report.json").read_text())

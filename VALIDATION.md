@@ -56,14 +56,15 @@ REL-01の最小macOS Universal exportに対する起動確認用です。指定�
 
 ### release verifier
 
-まず、検出・manifest分類・失敗・未説明ERROR・export証跡契約の負ケースを含むself-testを実行します。
+`release_verify.sh` は本体の検証を開始する前に、次のpreflightをこの順で各1回だけ直列実行します。どれかが失敗した場合は本体へ進まず非0で終了します。preflight直前にsource content digestとmanifest hashを保存し、直後の同一性確認にも成功してから本体へ進みます。`--rc` も同じpreflight契約を通ります。
 
 ```zsh
 python3 tools/release_verify_self_test.py
+./tools/e11_qa_harness_verify.sh
 ./tools/settings_isolation_self_test.sh
 ```
 
-次にskeleton modeで、46件の `*_smoke.tscn` / `*_audit.tscn`（direct_scene 42 / save_system 2 / export_evidence 1 / settings_smoke 1）と、同stemのsceneを持たないscript-only audit 1件（direct_script）を自動列挙し、合計47対象を実行・委譲します。発見集合と `tools/release_test_manifest.txt` は完全一致が必須で、セーブ2件、settings smoke 1件、export 1件の特殊runner 4件は存在・分類とも必須です。settings専用runnerは`tools/settings_smoke.tscn`以外へ割当不可で、run固有の物理HOME・guard sentinel・tokenを付与して実削除UI統合を検証します。manifestはsymlinkでないregular fileを単一readしてparse/hashし、source外manifestを指定した場合も含め、開始・終了hashが一致しなければ失敗します。全体validate、scene/script audit、セーブ検証委譲を実行し、機械可読レポートを生成します。
+上記の各入口は単体実行用にも維持します。次にskeleton modeで、46件の `*_smoke.tscn` / `*_audit.tscn`（direct_scene 42 / save_system 2 / export_evidence 1 / settings_smoke 1）と、同stemのsceneを持たないscript-only audit 1件（direct_script）を自動列挙し、合計47対象を実行・委譲します。発見集合と `tools/release_test_manifest.txt` は完全一致が必須で、セーブ2件、settings smoke 1件、export 1件の特殊runner 4件は存在・分類とも必須です。settings専用runnerは`tools/settings_smoke.tscn`以外へ割当不可で、run固有の物理HOME・guard sentinel・tokenを付与して実削除UI統合を検証します。manifestはsymlinkでないregular fileを単一readしてparse/hashし、source外manifestを指定した場合も含め、開始・終了hashが一致しなければ失敗します。全体validate、scene/script audit、セーブ検証委譲を実行し、機械可読レポートを生成します。
 
 ```zsh
 ./tools/release_verify.sh

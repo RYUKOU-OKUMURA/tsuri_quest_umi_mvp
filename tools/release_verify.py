@@ -84,6 +84,11 @@ REQUIRED_SPECIAL = {
     "tools/settings_smoke.tscn": "settings_smoke",
 }
 TEST_TIMEOUT_OVERRIDES = {"tools/nushi_encounter_audit.tscn": 1800.0}
+PREFLIGHTS = (
+    ("release_verify_self_test", "release_verify_self_test.py"),
+    ("e11_qa_harness", "e11_qa_harness_verify.sh"),
+    ("settings_isolation", "settings_isolation_self_test.sh"),
+)
 
 
 def sha256(path: Path) -> str:
@@ -163,6 +168,13 @@ def read_manifest_snapshot(path: Path) -> tuple[dict[str, str], dict[str, str]]:
     return parse_manifest(data.decode("utf-8")), {"path": str(path.resolve(strict=True)), "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def manifest_file_snapshot(path: Path) -> dict[str, str]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"manifestはsymlinkでないregular file必須です: {path}")
+    data = path.read_bytes()
+    return {"path": str(path.resolve(strict=True)), "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def load_manifest(path: Path) -> dict[str, str]:
     return read_manifest_snapshot(path)[0]
 
@@ -235,6 +247,55 @@ def preserve_python_user_base(env: dict[str, str], user_base: str | None = None)
     return updated
 
 
+def process_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def kill_process_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def terminate_process_group(process: subprocess.Popen[bytes], grace: float) -> tuple[bytes, bytes | None]:
+    """start_new_sessionで分離したprocess groupをTERM→KILLの順に回収する。"""
+    pgid = process.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        deadline = time.monotonic() + max(grace, 0.0)
+        while True:
+            # leaderだけが先に終了する通常ケースでも、zombieをPG生存と
+            # 数え続けないようにreapしてからgrandchildのPGを確認する。
+            process.poll()
+            if not process_group_exists(pgid):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+        if process_group_exists(pgid):
+            kill_process_group(pgid)
+        # PGの消滅確認とは独立してleaderをreapし、stdout/stderrを回収する。
+        return process.communicate()
+    except BaseException:
+        # cleanup中の二度目の割り込み等で回収処理自体が中断されても、PGを
+        # KILLしてから呼び出し元の元のBaseExceptionを再送出させる。
+        kill_process_group(pgid)
+        try:
+            process.communicate()
+        except BaseException:
+            pass
+        raise
+
+
 def run(command: list[str], cwd: Path, env: dict[str, str], log: Path, context: str = "all", test: str | None = None) -> dict[str, object]:
     timeout = float(env.get("TSURI_RELEASE_TEST_TIMEOUT_SECONDS", "900"))
     grace = float(env.get("TSURI_RELEASE_TERM_GRACE_SECONDS", "3"))
@@ -243,20 +304,12 @@ def run(command: list[str], cwd: Path, env: dict[str, str], log: Path, context: 
     timed_out = False
     try:
         raw, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
         timed_out = True
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            raw, _ = process.communicate(timeout=grace)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            raw, _ = process.communicate()
+        raw, _ = terminate_process_group(process, grace)
+    except BaseException:
+        terminate_process_group(process, grace)
+        raise
     output = normalize_output(raw)
     if timed_out:
         output += f"\nrelease_verify: timeout after {timeout:g}s\n"
@@ -458,6 +511,7 @@ def git_snapshot(root: Path) -> dict[str, object]:
         else:
             digest.update(b"other\0")
     return {
+        "root": str(root.resolve()),
         "commit": git_value(root, "rev-parse", "HEAD^{commit}"),
         "tree": git_value(root, "rev-parse", "HEAD^{tree}"),
         "dirty": bool(porcelain),
@@ -466,7 +520,40 @@ def git_snapshot(root: Path) -> dict[str, object]:
     }
 
 
-def main(argv: Iterable[str] | None = None) -> int:
+def run_preflight(root: Path, env: dict[str, str], home_root: Path, logs: Path) -> tuple[list[dict[str, object]], bool]:
+    """release verifier自身の検証を、本体の前に一度ずつfail-fastで実行する。"""
+    results: list[dict[str, object]] = []
+    preflight_timeout = env.get("TSURI_RELEASE_PREFLIGHT_TIMEOUT_SECONDS", "900")
+    for index, (name, script_name) in enumerate(PREFLIGHTS, 1):
+        script = root / "tools" / script_name
+        preflight_home = home_root / f"preflight_{index:03d}"
+        preflight_home.mkdir()
+        preflight_env = env | {
+            "HOME": str(preflight_home),
+            "TSURI_GODOT_HOME": str(preflight_home),
+            "TSURI_RELEASE_TEST_TIMEOUT_SECONDS": preflight_timeout,
+        }
+        command = [sys.executable, str(script)] if script.suffix == ".py" else [str(script)]
+        try:
+            execution = run(command, root, preflight_env, logs / f"preflight_{index:03d}_{name}.log", "preflight", script_name)
+        except Exception as exc:
+            record: dict[str, object] = {
+                "name": name,
+                "script": str(script),
+                "status": "failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            results.append(record)
+            return results, False
+        record = {"name": name, "script": str(script), **execution}
+        record["status"] = "passed" if execution["exit_code"] == 0 else "failed"
+        results.append(record)
+        if record["status"] != "passed":
+            return results, False
+    return results, True
+
+
+def main(argv: Iterable[str] | None = None, *, _run_preflight: bool = True) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--manifest", type=Path)
@@ -479,15 +566,21 @@ def main(argv: Iterable[str] | None = None) -> int:
     reject_source_output(output_input, root)
     output = prepare_output_root(output_input)
     report_path = output / "release_verify_report.json"
-    report: dict[str, object] = {"schema_version": 2, "status": "running", "mode": "rc" if args.rc else "skeleton", "started_at_unix": time.time(), "run_logs": None}
+    report: dict[str, object] = {
+        "schema_version": 2,
+        "status": "running",
+        "mode": "rc" if args.rc else "skeleton",
+        "started_at_unix": time.time(),
+        "run_logs": None,
+        "preflight": None,
+    }
     atomic_json(report_path, report)  # 旧PASSを最初に無効化する
     home_root: Path | None = None
     try:
         logs = prepare_run_logs(output)
         report["run_logs"] = str(logs)
         atomic_json(report_path, report)
-        manifest_entries, manifest_start = read_manifest_snapshot(manifest)
-        classified = classify(discover(root), manifest_entries)
+        manifest_start = manifest_file_snapshot(manifest)
         source_start = git_snapshot(root)
         source_commit = source_start["commit"]
         source_tree = source_start["tree"]
@@ -502,6 +595,32 @@ def main(argv: Iterable[str] | None = None) -> int:
         env.pop("TSURI_QA_RUN_TOKEN", None)
         env.pop("TSURI_QA_REJECT_RAW_HOME_PROBE", None)
         env["PATH"] = f"{engine_bin}{os.pathsep}{env.get('PATH', '')}"
+        if _run_preflight:
+            preflight, preflight_passed = run_preflight(root, env, home_root, logs)
+            report["preflight"] = preflight
+            source_after_preflight = git_snapshot(root)
+            manifest_after_preflight = manifest_file_snapshot(manifest)
+            report["preflight_source"] = {
+                "start": source_start,
+                "end": source_after_preflight,
+                "stable": source_after_preflight == source_start,
+            }
+            report["preflight_manifest"] = {
+                "start": manifest_start,
+                "end": manifest_after_preflight,
+                "stable": manifest_after_preflight == manifest_start,
+            }
+            atomic_json(report_path, report)
+            if manifest_after_preflight != manifest_start:
+                raise ValueError("manifestがpreflight中に変更されました")
+            if source_after_preflight != source_start:
+                raise ValueError("sourceがpreflight中に変更されました")
+            if not preflight_passed:
+                raise ValueError("release preflightが失敗したため本体を開始しません")
+        manifest_entries, manifest_after_preflight = read_manifest_snapshot(manifest)
+        if manifest_after_preflight != manifest_start:
+            raise ValueError("manifestがpreflight中に変更されました")
+        classified = classify(discover(root), manifest_entries)
         setup_env = env | {"TSURI_RELEASE_TEST_TIMEOUT_SECONDS": env.get("TSURI_RELEASE_SETUP_TIMEOUT_SECONDS", "30")}
         setup = run([godot, "--version"], root, setup_env, logs / "setup_godot_version.log")
         report["setup"] = setup
