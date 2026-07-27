@@ -17,6 +17,7 @@ managed_snapshot_pgids=()
 managed_snapshot_starts=()
 managed_snapshot_commands=()
 managed_child_log=""
+managed_direct_root_fixture=0
 PERSIST_RUNNER_TERM_GRACE_SECONDS=4
 PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS=120
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
@@ -215,7 +216,11 @@ snapshot_process_identity_is_owned() {
 	current_parent="$(process_parent_id "$pid")"
 	expected_parent="${managed_snapshot_ppids[$index]}"
 	if [[ "$index" == "0" ]]; then
-		[[ "$current_parent" == "$expected_parent" && "$expected_parent" == "$$" ]]
+		if [[ "$managed_direct_root_fixture" == "1" ]]; then
+			[[ "$current_parent" == "$expected_parent" ]]
+		else
+			[[ "$current_parent" == "$expected_parent" && "$expected_parent" == "$$" ]]
+		fi
 		return
 	fi
 	if [[ "$current_parent" == "1" ]]; then
@@ -340,44 +345,79 @@ run_managed() {
 
 if [[ "${1:-}" == "--pid-reuse-negative" ]]; then
 	reuse_marker="$(mktemp /private/tmp/tsuri_title_persist_pid_reuse_marker.XXXXXX)"
+	reuse_pid_file="$(mktemp /private/tmp/tsuri_title_persist_pid_reuse_pid.XXXXXX)"
+	reuse_script="$(mktemp /private/tmp/tsuri_title_persist_pid_reuse_script.XXXXXX)"
+	reuse_runner_log="$(mktemp /private/tmp/tsuri_title_persist_pid_reuse_runner.XXXXXX)"
 	reuse_child_pid=""
-	cleanup_pid_reuse_fixture() {
-		local exit_status="$?"
-		trap - EXIT INT TERM
-		if [[ -n "$reuse_child_pid" ]] && kill -0 "$reuse_child_pid" 2>/dev/null; then
-			kill -KILL "$reuse_child_pid" 2>/dev/null || true
-			wait "$reuse_child_pid" 2>/dev/null || true
-		fi
-		[[ -e "$reuse_marker" ]] && unlink "$reuse_marker"
-		return "$exit_status"
-	}
-	trap cleanup_pid_reuse_fixture EXIT INT TERM
-	python3 - "$reuse_marker" <<'PY' &
+	reuse_runner_pid=""
+	reuse_child_start=""
+	reuse_child_command=""
+	reuse_child_group=""
+	reuse_runner_start=""
+	reuse_runner_command=""
+	reuse_runner_group=""
+	cat >"$reuse_script" <<'PY'
 import signal
 import sys
 import time
+from pathlib import Path
 
-marker_path = sys.argv[1]
+marker_path = Path(sys.argv[1])
+pid_path = Path(sys.argv[2])
+pid_path.write_text(f"{__import__('os').getpid()}\n", encoding="utf-8")
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 while True:
-	with open(marker_path, "a", encoding="utf-8") as marker:
+	with marker_path.open("a", encoding="utf-8") as marker:
 		marker.write("marker")
-		time.sleep(0.05)
+		marker.flush()
+	time.sleep(0.05)
 PY
-	reuse_child_pid=$!
-	for _attempt in $(seq 1 40); do
-		[[ -s "$reuse_marker" ]] && break
+	cleanup_pid_reuse_fixture() {
+		local exit_status="$?"
+		trap - EXIT INT TERM
+		if [[ -n "$reuse_child_pid" && -n "$reuse_child_start" && "$(process_start_identity "$reuse_child_pid")" == "$reuse_child_start" && "$(process_command_identity "$reuse_child_pid")" == "$reuse_child_command" && "$(process_group_id "$reuse_child_pid")" == "$reuse_child_group" ]]; then
+			kill -KILL "$reuse_child_pid" 2>/dev/null || true
+		fi
+		if [[ -n "$reuse_runner_pid" && -n "$reuse_runner_start" && "$(process_start_identity "$reuse_runner_pid")" == "$reuse_runner_start" && "$(process_command_identity "$reuse_runner_pid")" == "$reuse_runner_command" && "$(process_group_id "$reuse_runner_pid")" == "$reuse_runner_group" ]]; then
+			kill -KILL "$reuse_runner_pid" 2>/dev/null || true
+			wait "$reuse_runner_pid" 2>/dev/null || true
+		fi
+		for reuse_tmp in "$reuse_marker" "$reuse_pid_file" "$reuse_script" "$reuse_runner_log"; do
+			[[ -e "$reuse_tmp" && ! -L "$reuse_tmp" ]] && unlink "$reuse_tmp"
+		done
+		return "$exit_status"
+	}
+	trap cleanup_pid_reuse_fixture EXIT INT TERM
+	python3 "$ROOT/tools/export_command_runner.py" run \
+		--timeout-seconds 30 --term-grace-seconds 1 --log "$reuse_runner_log" -- \
+		python3 "$reuse_script" "$reuse_marker" "$reuse_pid_file" &
+	reuse_runner_pid=$!
+	reuse_runner_start="$(process_start_identity "$reuse_runner_pid")"
+	reuse_runner_command="$(process_command_identity "$reuse_runner_pid")"
+	reuse_runner_group="$(process_group_id "$reuse_runner_pid")"
+	for _attempt in $(seq 1 80); do
+		[[ -s "$reuse_marker" && -s "$reuse_pid_file" ]] && break
 		sleep 0.05
 	done
+	reuse_child_pid="$(<"$reuse_pid_file")"
+	reuse_child_start="$(process_start_identity "$reuse_child_pid")"
+	reuse_child_command="$(process_command_identity "$reuse_child_pid")"
+	reuse_child_group="$(process_group_id "$reuse_child_pid")"
+	[[ -n "$reuse_child_start" && -n "$reuse_child_command" && -n "$reuse_child_group" ]] || {
+		echo "PID reuse fixture child identity was unavailable" >&2
+		exit 1
+	}
 	managed_child_pid="$reuse_child_pid"
+	managed_direct_root_fixture=1
 	collect_managed_descendants
 	[[ "${#managed_snapshot_pids[@]}" -gt 0 ]] || {
 		echo "PID reuse fixture child was not snapshotted" >&2
 		exit 1
 	}
+	reuse_index="$(snapshot_index_for_pid "$reuse_child_pid")"
 	reuse_marker_before="$(wc -c <"$reuse_marker" | tr -d ' ')"
-	managed_snapshot_starts[0]="simulated-reused-pid-start"
+	managed_snapshot_starts[$reuse_index]="simulated-reused-pid-start"
 	kill_verified_managed_processes
 	sleep 0.2
 	reuse_marker_after="$(wc -c <"$reuse_marker" | tr -d ' ')"
@@ -385,20 +425,37 @@ PY
 		echo "PID reuse negative fixture did not prove the reused PID was left alive" >&2
 		exit 1
 	fi
-	managed_snapshot_starts[0]="$(process_start_identity "$reuse_child_pid")"
+	managed_snapshot_starts[$reuse_index]="$(process_start_identity "$reuse_child_pid")"
 	kill_verified_managed_processes
-	wait "$reuse_child_pid" 2>/dev/null || true
+	runner_reaped=0
 	for _attempt in $(seq 1 40); do
-		kill -0 "$reuse_child_pid" 2>/dev/null || break
+		runner_state="$(ps -o stat= -p "$reuse_runner_pid" 2>/dev/null | tr -d ' ' || true)"
+		if ! kill -0 "$reuse_runner_pid" 2>/dev/null || [[ "$runner_state" == Z* ]]; then
+			runner_reaped=1
+			break
+		fi
 		sleep 0.05
 	done
+	if [[ "$runner_reaped" != "1" ]]; then
+		if [[ -n "$reuse_runner_start" && "$(process_start_identity "$reuse_runner_pid")" == "$reuse_runner_start" && "$(process_command_identity "$reuse_runner_pid")" == "$reuse_runner_command" && "$(process_group_id "$reuse_runner_pid")" == "$reuse_runner_group" ]]; then
+			kill -KILL "$reuse_runner_pid" 2>/dev/null || true
+		fi
+		wait "$reuse_runner_pid" 2>/dev/null || true
+		echo "PID reuse fixture runner did not reap the owned child within the bound" >&2
+		exit 1
+	fi
+	wait "$reuse_runner_pid" 2>/dev/null || true
 	if kill -0 "$reuse_child_pid" 2>/dev/null; then
-		echo "PID reuse fixture owned child was not recovered" >&2
+		echo "PID reuse fixture runner left the owned child alive" >&2
 		exit 1
 	fi
 	reuse_child_pid=""
+	reuse_runner_pid=""
+	managed_direct_root_fixture=0
 	trap - EXIT INT TERM
-	[[ -e "$reuse_marker" ]] && unlink "$reuse_marker"
+	for reuse_tmp in "$reuse_marker" "$reuse_pid_file" "$reuse_script" "$reuse_runner_log"; do
+		[[ -e "$reuse_tmp" && ! -L "$reuse_tmp" ]] && unlink "$reuse_tmp"
+	done
 	clear_managed_child_state
 	echo "title_exterior_visual_qa_persist: PID reuse identity negative pass"
 	exit 0
