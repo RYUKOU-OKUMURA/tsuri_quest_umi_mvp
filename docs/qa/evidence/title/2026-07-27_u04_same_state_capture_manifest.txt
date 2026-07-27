@@ -1,6 +1,11 @@
 baseline_ref=7d3f159e70bcfea4f94d54871afe7c140c766007
-after_head=2c7f9f95e3b81dab7639f2273d9613fba653fbaf
+after_head=e8aa43e89464d36285584b9f58dd0c4e1bfe321f
+after_tree=acbaa2e2863f23eb65ff272c6c6151f8820277c8
+after_worktree=clean
+capture_harness_path=tools/title_preview.gd
+capture_harness_blob=654a89f372935205af7d496d5d339f0ad5cf5888
 fixture=TSURI_TITLE_PREVIEW_DETERMINISTIC_MTIME=1; mtime=2026-07-27 09:00:00
 states=normal,empty,occupied,3slot,difficulty,overwrite,storage_blocked,invalid_artifact
-capture_source=git archive baseline plus current working-tree runtime; no prior evidence image reused
+capture_source=git archive baseline plus clean after commit tree/runtime; no prior evidence image reused
+capture_harness_rationale=after_head and after_tree identify the tracked runtime; capture_harness_blob identifies the shared title preview script, while bounded import rebuilds generated cache
 import_guard=export_command_runner.py run --timeout-seconds 60 --term-grace-seconds 1 --headless --editor --import --quit; failure replays baseline_import.log/after_import.log and reaps process group
