@@ -2,7 +2,7 @@
 
 正本: `docs/30_v2_expansion_overview.md`（読む順: docs/30 §4 共通仕様 → 本doc）
 前提フェーズ: 実施時期は分割型（下記 §E11-0）。画面実装はE7完了後
-状態: E11進行中（SETTINGS-AUDIO、SLOT-DELETE UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、3スロット、素材台帳基盤、Release Gate 0、ID-01完了）。入力baselineは0件（13画面すべてfinding 0）。残りはEXTERIOR、最終受入。進行状況はdocs/30 §6、監査追加事項はdocs/45参照
+状態: E11実装側完了（SETTINGS-AUDIO、SLOT-DELETE UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04、3スロット、素材台帳基盤、Release Gate 0、ID-01、REL-01最小export回帰、LR-01 v1.0仕様判断、LR-05 preflight統合）。入力baselineは0件（13画面すべてfinding 0）。残りはPre-RC／RC／Launch Gateの受入・外部証拠。進行状況はdocs/30 §6、監査追加事項はdocs/45参照
 
 目的: ローンチ対象（E0〜E7＋E10）の外周——設定・セーブ保護・表示・入力・権利・export・製品外装——を販売品質にする。2026-07-10の横断監査結果はdocs/45を正とする。
 
@@ -15,7 +15,7 @@
 | E11-7 Release Gate 0の5件 | **2026-07-11確定済み** | 決定値をexport、設定、入力、表示、製品外装へ引き渡す |
 | ID-01: user data namespace / OS application ID / store識別子 / 旧save移行 | **2026-07-11完了** | 正式名称変更前に固定し、旧MVP saveを非破壊コピー |
 | 最小export spike / 権利証跡 | **E7と並走または先行** | 正式名称変更と最終パッケージの手戻りを防ぐ |
-| E11-4・6・EXTERIORの実装 | **E7完了後・ローンチ前** | SETTINGS-AUDIO / SLOT-DELETE UI / DISPLAY / INPUT-COMMONは完了済み。残りのEXTERIORと最終受入を締める |
+| E11-4・6・EXTERIORの実装 | **2026-07-27実装側完了** | SETTINGS-AUDIO / SLOT-DELETE UI / DISPLAY / INPUT-COMMON / 正式title exterior・U-04 / 最小export回帰を統合済み。Pre-RCの外部証拠・最終受入は別Gateで継続 |
 
 ## E11-1. 設定画面（新画面）
 
@@ -44,9 +44,9 @@
 - §E11-7 の確定方針に従い、`stretch/aspect="keep"`＋黒帯へ変更する
 - 1280x720に加え、16:10 / 4:3でゲーム領域が16:9のまま維持され、余剰領域が黒帯となることを実スクショで確認する。全画面スクショ比較は既存 visual QA スクリプトに解像度パラメータを足して流用する
 - ID-01でGodot user data namespaceを`tsuri_quest_umi`へ固定し、旧`Godot/app_userdata/釣りクエスト ～海釣り編～ MVP`配下のsave artifactを、新側saveが空の初回だけ旧原本保持でコピーする。移行marker・tmp・hash照合により再コピーと上書きを防ぐ
-- macOS bundle ID=`net.physical-balance-lab.tsuri-quest-umi`、itch.io予定slug=`tsuri-quest-umi`、store App ID=`未発行`として分離記録済み。bundle IDのpreset配線は最小export spikeで行う
-- `config/name`からのMVP除去とruntime version表記は、ID-01回帰と最小export spikeを通過後、E11-EXTERIORで行う
-- 正式名、runtime version表記、専用icon、ブートスプラッシュを設定（差し替え素材はdocs/31台帳へ記入）
+- macOS bundle ID=`net.physical-balance-lab.tsuri-quest-umi`、itch.io予定slug=`tsuri-quest-umi`、store App ID=`未発行`として分離記録済み。bundle IDのpreset配線は `474b0f3e` の最小export回帰へ統合済み
+- `config/name`からのMVP除去とruntime version表記は、`474b0f3e` のE11-EXTERIORで統合済み。`title_exterior_check.py` は正式名・version・icon・splash・namespace/runtimeを確認済み
+- 正式名、runtime version表記、専用icon、ブートスプラッシュを設定済み。U-04の差し替えiconと権利証拠は同一commitで台帳・監査consumerへ統合済み
 
 ## E11-4. 入力
 
@@ -58,16 +58,16 @@
 - 画面別INPUT第2roundは2026-07-15完了。SETTINGS / FISHING_SPOTS / SHOPを別セッションで実装・独立レビューし、専用smokeと原寸証拠を固定。3画面のfindingを0件にしてbaselineを24件（P1 18 / P2 6）へ更新した
 - 画面別INPUT第3roundは2026-07-16完了。HARBOR / FISH_BOOK / MARKETを別セッションで実装・独立レビューし、動的lock、88操作の図鑑閉路、modal / empty復帰を専用smokeと原寸証拠へ固定。3画面のfindingを0件にしてbaselineを15件（P1 11 / P2 4）へ更新し、release verifier 43対象もgreen
 - 画面別INPUT第4roundは2026-07-16完了。STATUS / COOKING / QUEST_BOARDを別セッションで実装・独立レビューし、称号modal trap、調理5状態handoff、依頼の納品/記録報告後の即時入替を専用smokeと原寸証拠へ固定。3画面のfindingを0件にしてbaselineを4件（P1 3 / P2 1）へ更新し、release verifier 46対象もgreen
-- 画面別INPUT最終roundは2026-07-16完了。SHARK_PENを単独で実装・独立レビューし、通常、last-stock、locked/empty、A→B→A、マウス/Escape一重を専用smokeと原寸証拠へ固定。13画面すべてfinding 0、入力baselineを0件へ更新し、release verifier 47対象もgreen。残りはEXTERIOR、最終受入
+- 画面別INPUT最終roundは2026-07-16完了。SHARK_PENを単独で実装・独立レビューし、通常、last-stock、locked/empty、A→B→A、マウス/Escape一重を専用smokeと原寸証拠へ固定。13画面すべてfinding 0、入力baselineを0件へ更新し、release verifier 47対象もgreen。`e11_qa_harness_verify.sh` の統合後実測もexit 0で、最終受入はPre-RC／RC側に残す
 
 ## E11-5. 権利・台帳（docs/31）
 
 - RIGHTS-01A（出所・入力権利・icon・商標・権利者名）は素材差し替えへ発展し得るためRC固定前に完了する。RIGHTS-01B（notice / Godot由来license / OFL / 質問票の最終成果物確認）は固定したRC exportに対して行う
 - `docs/31_asset_ledger.md` の「要記入」をゼロにする（音源10件・AI生成画像の生成手段と商用条件）
 - タイトル「釣りクエスト」の商標調査
-- `LICENSE.md` の権利者名について、2026-07-18に所有者回答 `奥村 龍晃` または `OKUMURA RYUKOU` を受領した。公開表記は日本語＋ローマ字併記 `奥村 龍晃（OKUMURA RYUKOU）` を推奨するが、exact表記は未確定。予定適用範囲はoriginal source codeとdocumentationで、第三者component・font・service-generated output・project-owned visual/audio assetを除外する。exact表記、非公開原本を確認したU-05 canonical attestation、証拠index同期は未保存のため、placeholderとRIGHTS-01Aのpendingを維持し、証拠なしにcloseしない
+- `LICENSE.md` の権利者名について、2026-07-18に所有者回答 `奥村 龍晃` または `OKUMURA RYUKOU` を受領した。公開表記は日本語＋ローマ字併記 `奥村 龍晃（OKUMURA RYUKOU）` を推奨するが、exact表記は未確定。予定適用範囲はoriginal source codeとdocumentationで、第三者component・font・service-generated output・project-owned visual/audio assetを除外する。exact表記、非公開原本を確認したU-05 canonical attestation、証拠index同期は未保存のため、placeholderとRIGHTS-01Aのpendingを維持し、証拠なしにcloseしない。U-01〜U-03 / U-05 / U-06 / U-08も外部証拠待ちで、U-04のみ差し替えiconの証拠統合済み
 - Godot・font・その他同梱依存を `THIRD_PARTY_NOTICES.md` 相当へ列挙し、必要なlicense本文が最終配布物に含まれることを確認
-- 現行 `assets/icon.svg` は2026-07-18に製品不採用を確定。新規製品iconを制作し、作者・作成手段・権利者・製品bytesを台帳化するまでU-04をcloseしない
+- 現行 `assets/icon.svg` は2026-07-18に製品不採用を確定。`474b0f3e` で `assets/product/tsuri_quest_product_icon.png` へ差し替え、作者・作成手段・権利者・製品bytesの証拠を台帳・監査へ統合したためU-04は完了。U-01〜U-03 / U-05 / U-06 / U-08とRIGHTS-01Bは未完を維持
 - 子供向けレーティング（IARC等。チャネル決定後にそのストアの手順で）
 
 ## E11-6. チャネル固有要件（§E11-7 の決定後に確定）
@@ -75,7 +75,7 @@
 - 対象OSごとの `export_presets.cfg` を追加し、debug / release exportを再現可能にする
 - ID-01の確定値を使って最小export spikeを行い、bundle IDの実配線、clean user dataでの起動・新規save・再起動読込、旧MVP namespaceコピーを確認する
 - launch candidateでは成果物hash、Godot版、対象OS、対象OS / チャネルで必要な署名 / 公証状態を記録する
-- `tools/release_verify.sh`相当で全smoke / audit、未説明ERROR、save移行、export起動を1コマンド化する。対象は固定本数を埋め込まず、manifest / 自動列挙で追加sceneを取りこぼさない
+- `tools/release_verify.sh`相当で全smoke / audit、未説明ERROR、save移行、export起動を1コマンド化する。対象は固定本数を埋め込まず、manifest / 自動列挙で追加sceneを取りこぼさない。`c6eb9130` で本体前のpreflight（release verifier self-test → E11 harness → settings isolation）とprocess-group回収を統合し、self-testはexit 0。固定RCでの全runner実行は未完
 
 | チャネル | 追加要件の例 |
 |---|---|
@@ -93,7 +93,7 @@
 | 4 | 非16:9の表示方針 | `keep`＋黒帯 | 2026-07-11 |
 | 5 | 正式名称 / version表記 | 「釣りクエスト ～海釣り編～」/ v1.0.0 | 2026-07-11 |
 
-セーブスロット数は決定#17の3スロットで解消済み。上表はdocs/30決定#20と同期する。ID-01ではuser data namespace=`tsuri_quest_umi`、macOS bundle ID=`net.physical-balance-lab.tsuri-quest-umi`、itch.io予定slug=`tsuri-quest-umi`、store App ID=`未発行`を正式名称とは別に固定し、旧MVP namespaceの非破壊コピー移行を実装した。`config/name`の正式名称反映は最小export spike後のE11-EXTERIORで行う。macOSの最低対象ハードウェア / 性能計測の基準機も、PERF-RELEASE着手前の別技術判断として記録する。
+セーブスロット数は決定#17の3スロットで解消済み。上表はdocs/30決定#20と同期する。ID-01ではuser data namespace=`tsuri_quest_umi`、macOS bundle ID=`net.physical-balance-lab.tsuri-quest-umi`、itch.io予定slug=`tsuri-quest-umi`、store App ID=`未発行`を正式名称とは別に固定し、旧MVP namespaceの非破壊コピー移行を実装した。`config/name`の正式名称反映、runtime version、bundle preset、専用icon、ブートスプラッシュは `474b0f3e` で統合し、title exterior checkと最小export回帰で確認済み。macOSの最低対象ハードウェア / 性能計測の基準機も、PERF-RELEASE着手前の別技術判断として記録する。
 
 ### E11-7.1. macOS署名・公証（2026-07-18確定）
 
@@ -105,7 +105,7 @@
 
 共有ハブを持つ実装は、次のsettings spineとして単一ownerが直列統合する。
 
-`E11-SETTINGS-AUDIO → E11-SLOT-DELETE UI → E11-DISPLAY → E11-INPUT-COMMON（ここまで完了）→ E11-EXTERIOR`
+`E11-SETTINGS-AUDIO → E11-SLOT-DELETE UI → E11-DISPLAY → E11-INPUT-COMMON → E11-EXTERIOR（実装側完了）`
 
 - `E11-SLOT-DELETE`のbackend（`player_progress.gd`とsave smoke）だけはstateレーンが先行できる。settings側は公開APIを消費し、同じファイルを触らない
 - `E11-INPUT-COMMON`はゲームパッド採用時だけの任意briefではない。確定済みの**マウス＋キーボード**範囲に対し、全画面のinitial focus、隣接遷移、決定、戻る、disabled skip、可視focusを監査する必須sliceとする
@@ -143,8 +143,25 @@ E11実装DoD:
 3. `save_system_verify.sh`: 3slot、旧save→slot 1、ID-01 namespace移行、future版guard、意味破損main→backup、書込失敗、旧依頼repair
 4. 1280×720 / 16:10 / 4:3の全画面runtime visual QAで`keep`＋黒帯を確認
 5. マウス＋キーボードのinitial focus・隣接遷移・決定・戻る・disabled skip・可視focusを全画面で確認
-6. 正式名 / v1.0.0 / icon / splashをruntime titleと最小export回帰で確認。U-04のicon採否をEXTERIOR前にcloseし、新素材は台帳と同じcommit
+6. 正式名 / v1.0.0 / icon / splashをruntime titleと最小export回帰で確認。`474b0f3e` でU-04の差し替えicon採否・証拠・製品配線を同一commitへ統合済み
 7. SAVE-02のセーブ失敗トーストと終了時「再試行 / 保存せず終了」を回帰確認
 8. settings smoke、save回帰、対象visual QA、`./tools/validate_project.sh`がgreen
 
 release verifier最終実行、RIGHTS-01A/B全体、製品文書、性能/soak、9セル受入、署名/公証、配布はE11実装DoDへ含めない。docs/30 §6のPre-RC / RC / Launch Gateで管理する。
+
+## E11-10. 2026-07-27統合後の実測
+
+`HEAD=474b0f3e201d8385a92a330430913482b72de3c1`、Godot `4.7.stable.official.5b4e0cb0f` で、コード・素材を変更せず次を実行した。全てexit 0で、負fixture由来のFAIL／ERRORログは各self-testの期待経路である。
+
+| 実測 | 結果 | 確認内容 |
+|---|---|---|
+| `python3 tools/process_title_exterior_assets.py --check` | pass | icon/splash source→product hashとscaleを確認 |
+| `python3 tools/process_title_exterior_assets.py --self-test` | pass | `title_exterior_assets: self-test ok` |
+| `python3 tools/title_exterior_check.py` | pass | name/version/icon/splash/namespace/runtime all pass |
+| `python3 tools/release_verify_self_test.py` | pass | preflight固定順・process-group回収・atomic report・HOME/engine/warning契約を自己検証 |
+| `./tools/e11_qa_harness_verify.sh` | pass | 13画面、baseline再現性、strict pass/finding/harness-error契約、release tests=47 |
+| `./tools/settings_isolation_self_test.sh` | pass | settings isolation self-test: ok |
+| `./tools/export_launch_verify.sh` | pass | debug/release `.app`、create/reload/migration、各bundle manifest 11件、PCK hash一致を確認。source commit=`474b0f3e201d...` |
+| `git diff --check` | pass | 空出力・exit 0 |
+
+この実測はE11実装側と最小export回帰の完了根拠であり、固定RCの全verify、RIGHTS-01B、TARGET-01、Apple加入・証明書・署名・公証・staple、性能/soak、9セル、DOCS-RELEASE最終close、配布の完了根拠ではない。

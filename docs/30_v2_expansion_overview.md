@@ -1,12 +1,12 @@
 # 30. V2拡張 総覧（バージョン2 台帳）
 
 作成日: 2026-07-06
-状態: 仕様確定・V2実装進行中（E0〜E7・E10、docs/35〜44の完了分、Release Gate 0/1、ID-01、REL-01最小export、SAVE-01〜04・LR-01 v1.0仕様判断・UI-QUEST-01・UI-READY-01・docs/33 M0/C0、QA-RELEASE骨格、DOCS-RELEASE草案を前提化。E11、RIGHTS-01A、TARGET-01 / SIGN-01、固定RC検証は未完）
+状態: 仕様確定・V2実装進行中（E0〜E7・E10、docs/35〜44の完了分、Release Gate 0/1、ID-01、REL-01最小export、SAVE-01〜04、LR-01 v1.0仕様判断、LR-05 release preflight、E11実装側（設定・セーブ・表示・入力・外装/U-04・最小export回帰）、UI-QUEST-01・UI-READY-01・docs/33 M0/C0、QA-RELEASE骨格、DOCS-RELEASE草案を前提化。Pre-RC、RIGHTS-01A/B、TARGET-01、SIGN-01外部実行、固定RC検証、性能/soak、9セル、配布、DOCS-RELEASE最終closeは未完）
 位置づけ: **MVP完了を前提とした「バージョン2」拡張の正本**。docs/archive/27_retention_expansion_plan.md（計画）・docs/archive/28_retention_expansion_implementation_specs.md（一枚岩の実装仕様書）を本体系へ再編した。27/28は経緯資料として保存する
 
 ## 現在地（2026-07-27）
 
-E0〜E7・E10 は実装・検証・台帳更新まで完了済み。以後の作業者は、これらを前提実装として扱う。
+E0〜E7・E10 は実装・検証・台帳更新まで完了済み。E11は実装側（設定・セーブ・表示・入力・正式外装/U-04・最小export回帰）を `474b0f3e201d8385a92a330430913482b72de3c1` まで統合し、指定された統合後実測を完了した。以後の作業者は、これらを前提実装として扱う。ただしE11実装側の完了はPre-RC、RC固定、Launch Gate、v1.0 releaseの完了を意味しない。
 
 | 完了フェーズ | 完了内容 | 主な完了確認 |
 |---|---|---|
@@ -25,7 +25,7 @@ E0〜E7・E10 は実装・検証・台帳更新まで完了済み。以後の作
 1. **Release Gate 0・ID-01・REL-01最小export（2026-07-11完了）** — user data namespace、macOS bundle ID、itch.io page slug / store App ID、旧MVP saveのコピー移行境界を確定。macOS Universal presetへbundle IDを配線し、debug / release export、clean起動・save再読込、旧namespace移行を実成果物で確認済み
 2. **Release Gate 1（2026-07-11完了）** — SAVE-01の将来版セーブ保護、SAVE-02の保存失敗伝播、SAVE-03の意味検証付きbackup選択、SAVE-04の旧依頼repairを完了。後続E7も2026-07-12に完了
 3. **E7（2026-07-12完了）** — 「難易度=新規セーブ時のみ」（決定#3）を実装。core→fight→UIの順で統合し、3難易度の倍率・実ファイト・保存・タイトル導線・ステータス表示・3スロット上書き安全性を同一commit系列で確認済み
-4. **E11（進行中）** — SETTINGS-AUDIO、SLOT-DELETE UI、DISPLAY、INPUT-COMMON、画面別INPUT全roundは完了。入力baselineは42件から0件へ減少し、13画面すべてfinding 0。残りはEXTERIORと最終受入。docs/33 M0/C0と依頼/READYの局所P1は完了済み
+4. **E11実装側（2026-07-27完了、Pre-RC待ち）** — SETTINGS-AUDIO、SLOT-DELETE UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04、最小export回帰を統合。入力baselineは13画面すべてfinding 0。`settings_isolation_self_test.sh`、`e11_qa_harness_verify.sh`、title exterior検査、export launch回帰を実測済み。Pre-RCの最終文書同期、RIGHTS/TARGET/SIGN、固定RC検証、性能/soak、9セル受入は未完
 5. **Pre-RC製品文書最終同期 → 固定RC検証 ＋ 性能/soak ＋ 3難易度通し確認** — release verifier骨格と製品文書草案は完了済み。E11 / 外部判断を反映してREADME等をPre-RCでcloseしてからRCを固定し、全smoke/audit、未説明ERROR / WARNING、clean export、1280x720・60fps目標と30分soak、序盤・中盤・終盤の人手受入を行う
 6. **=== ローンチ ===**（スコープは決定#18）
 7. **docs/33 素材供給ライン確立（M1〜M3 → C1〜C5）→ E8 → E9** — ローンチ後。E9 はローンチ反応を見て着手判断
@@ -140,7 +140,7 @@ E11実装と正式名称変更に先立ち、docs/45のRelease Gate 0を次の�
 
 セーブスロット数は決定#17の3スロットで解消済み。
 
-ID-01でGodotのuser data namespace、macOSのOS application / bundle ID、itch.ioのpage slug / store App IDを別々の値として確定した。詳細と移行契約は§3-5を正とする。正式名称のruntime反映は、namespace移行回帰と後続の最小export spikeを通過後、E11-EXTERIORで行う。
+ID-01でGodotのuser data namespace、macOSのOS application / bundle ID、itch.ioのpage slug / store App IDを別々の値として確定した。詳細と移行契約は§3-5を正とする。正式名称のruntime反映は `474b0f3e` のE11-EXTERIORで統合済みで、title exterior checkと最小export回帰を同HEADで確認済み。
 
 上表5件とは別に、PERF-RELEASE着手前の技術判断として「macOSの最低対象ハードウェア / 性能計測の基準機」を記録する。これはユーザー向け機能選択ではないため決定番号を分ける。
 
@@ -162,7 +162,7 @@ namespace間移行は次を不変契約とする。
 - 移行marker、tmp copy、hash照合により再起動時も冪等にし、途中再開では同一hashだけを既コピー扱いする。不一致時は採用せず通知する
 - 移行完了または安全なskipが確定できない間はload / save / reset / slot切替を遮断し、タイトルの3slotを「利用不可（再起動）」として表示する。部分コピーを空slotとして扱わない
 - future / 不明versionはbyte copy後にSAVE-01 guardへ渡す。移行完了後も旧原本と新側main / backup / tmpを破壊しない
-- `config/name`のMVP除去、runtime version、bundle IDのpreset配線は本タスクに含めず、最小export spike通過後のE11-EXTERIORへ渡す
+- `config/name`のMVP除去、runtime version、bundle IDのpreset配線は `474b0f3e` までにE11-EXTERIOR／最小export回帰へ統合済み。正式名・version・namespace/runtimeはtitle exterior check、bundle ID・Universal exportはexport launch regressionで確認済み
 
 ## 4. 共通仕様（全フェーズ。着手前にここだけ読む）
 
@@ -301,6 +301,7 @@ flowchart LR
   TARGET["最低対象Mac・Intel確認"] --> PRE
   SIGN["署名・公証方針（確定）"] --> PRE
   DOCS["製品文書"] --> PRE
+  LR05["LR-05 preflight / process-group回収"] --> PRE
   VERIFY["release verifier骨格"] --> PRE
 ~~~
 
@@ -316,7 +317,7 @@ flowchart LR
 | B: release engineering | `最小export → verifier骨格 → 最終export / hash` | `export_presets.cfg`、export smoke、release manifest / runner | E11外装、RC検証 |
 | C: rights / packaging | `RIGHTS-01A: U-01〜U-08の出所・入力権利・icon・商標・権利者判断 → RIGHTS-01B: notice/OFL同梱確認` | `docs/31`、`LICENSE.md`、`THIRD_PARTY_NOTICES.md`、licensing evidence | RC固定、RC検証 |
 | D: external decision / acceptance | TARGET-01の最低macOS・最低対象Mac・Intel確認、SIGN-01のApple加入・証明書・署名/公証証拠、itch.io設定 | ユーザー/外部サービスでしか確定できない証拠と判断。SIGN-01の発売方針自体は確定済み | PERF、最終配布 |
-| E: E11 settings spine | `SETTINGS-AUDIO → SLOT-DELETE UI → DISPLAY → INPUT-COMMON（ここまで完了）→ EXTERIOR` | `settings_screen.gd`、`settings_smoke.gd`、共有設定の統合 | E11 Gate |
+| E: E11 settings spine | `SETTINGS-AUDIO → SLOT-DELETE UI → DISPLAY → INPUT-COMMON → EXTERIOR（実装側完了）` | `settings_screen.gd`、`settings_smoke.gd`、共有設定の統合 | E11実装側は完了。Pre-RC受入待ち |
 
 レーンBの最小export完了後、`project.godot` のownerをレーンEへ一時移譲する。E11外装まで統合後にレーンBへ戻し、最終exportを作る。レーンCは `export_presets.cfg` を直接編集せず、同梱要件をレーンBへ引き渡す。EXTERIORでicon / splashを追加・差し替えるcommitだけはレーンCを止め、`docs/31`のownerもレーンEへ一時移譲して素材と台帳を同じcommitへ入れる。
 
@@ -328,8 +329,8 @@ flowchart LR
 | Wave 1: 即時3並列 | A=`SAVE-03`、B=`最小export spike`、C=`RIGHTS-01A`の既存台帳とU-01〜U-08対応表。DはTARGET-01の最低対象Mac・Intel確認を継続。SIGN-01の署名/公証方針は2026-07-18確定済みで、加入・証明書・実行証拠を継続 | 各レーンを独立commit。共有ファイル競合0 |
 | Wave 2: save完了待ち | A=`SAVE-04`、B=release manifest / runner骨格、C=証拠回収継続 | **SAVE Gate**: `save_system_verify.sh`、quest / shark回帰、validate green |
 | Wave 3: E7 | 先にE7-coreのAPIを統合。そのcommitを基点にE7-fightとE7-UIを並列化し、core→fight→UIの順でrebase / 統合。B/C/Dは継続 | **E7 Gate**: difficulty audit、save回帰、title/status runtime visual QA、validate green |
-| Wave 4A: E11 spine | `SETTINGS-AUDIO → SLOT-DELETE UI → DISPLAY → INPUT-COMMON` は完了。EXTERIORはU-04のicon採否と `title` / `settings` のowner境界解消後に開始し、残る画面別入力と並走できる | spine各sliceでsettings smoke、関連smoke / visual QA、validate green |
-| Wave 4B: 画面別入力 | **完了**。INPUT-COMMON統合済みtipから、監査で失敗した画面を1画面1brief・最大3並列で修正し、最終SHARK_PENを含む13画面すべてfinding 0へ収束 | **E11 Gate**: 設定・削除・表示・全画面入力・外装・最小export回帰がgreen |
+| Wave 4A: E11 spine | `SETTINGS-AUDIO → SLOT-DELETE UI → DISPLAY → INPUT-COMMON → EXTERIOR` の実装側は完了。U-04は差し替えiconと権利証拠を統合済み | spine各sliceのsettings smoke、関連smoke / visual QA、validate green。Pre-RCの外部判断・最終受入は別Gate |
+| Wave 4B: 画面別入力 | **完了**。INPUT-COMMON統合済みtipから、監査で失敗した画面を1画面1brief・最大3並列で修正し、最終SHARK_PENを含む13画面すべてfinding 0へ収束 | **E11実装側確認**: 設定・削除・表示・全画面入力・外装・最小export回帰がgreen。Pre-RC／Launch Gateは別管理 |
 | Wave 4C: Pre-RC close | E11、LR-01 v1.0仕様判断、REL-01、RIGHTS-01A、TARGET-01 / SIGN-01、release verifier骨格、README等4文書をclose | 全パッケージ入力がcommit済み。RCを作り直す未確定値0 |
 | Wave 5A: RC固定・機械Gate | Pre-RC commitからdebug/release成果物を作り、必要な署名・公証を実施。source commit / template / unsigned hash / final artifact・ZIP hashを固定し、最終配布物でrelease verifierとclean起動を実行 | 未説明ERROR 0、全smoke / audit green、save移行・export再読込green |
 | Wave 5B: 同一RCの並列受入 | 性能/30分soak、RIGHTS-01Bのnotice/OFL同梱、3難易度9セル受入を同じRCで並列実施 | Launch Gate全項目close。修正時はRCを再固定 |
@@ -360,20 +361,35 @@ E11は共有ハブを持つため、全体を複数workerへ同時に渡さな�
 |---|---|---|
 | SAVE-03 | **完了** | version 1契約に基づくmain / backup共通意味検証、load / title要約の候補選択共用、両候補不正時の通知・原本hash維持をsave smokeで確認 |
 | SAVE-04 | **完了** | 未知魚・サメ・ヌシ依頼をload時に除去し、正常依頼の内容・順序を維持して現行生成規則で3件へ補充。quest / shark / save回帰green |
-| LR-01 | **仕様判断済み（v1.0 close）** | 現行の共通`save_failed`通知、操作成功と保存失敗の別経路、終了時再試行、港の保存失敗時遷移抑止を採用。`dirty` / `persisted` は実装せず、ローンチ後にLR-02前後の独立sliceとして再評価 |
+| LR-01 | **仕様判断済み（v1.0 close）** | `0fcba1d5`で、共通`save_failed`通知、操作成功と保存失敗の別経路、終了時再試行、港の保存失敗時遷移抑止を採用。`dirty` / `persisted` は実装せず、ローンチ後にLR-02前後の独立sliceとして再評価 |
 | E7 | **完了** | core→fight→UIの順で同一commit系列へ統合。倍率・save・実ファイト・タイトル/ステータスUI・runtime visual QAをE7 Gateで確認 |
 | ID-01 | **完了** | namespace、bundle ID、itch.io slug、store App ID、旧名称save移行境界を固定済み |
 | REL-01 最小export | **完了** | Godot 4.7 stable / 同版templateでmacOS Universalのdebug/releaseを生成。bundle ID、arm64+x86_64、clean save/reload、旧namespace非破壊移行、開発素材の除外を確認。署名/公証とnotice/OFL同梱はSIGN-01 / RIGHTS-01B / RC Gateで継続 |
-| RIGHTS-01A | **外部証拠待ち** | リポジトリ側の全件監査・証拠入力手順・虚偽状態検査を整備し、`[RIGHTS-01A]=pending`を維持。U-01〜U-06 / U-08の出所・入力権利・icon・商標・権利者名をRC固定前に外部証拠でcloseする（U-07の成果物同梱確認はRIGHTS-01B） |
+| RIGHTS-01A | **外部証拠待ち** | `[RIGHTS-01A]=pending`。U-04は `474b0f3e` で旧icon不採用・差し替えicon・decision/replacement rights evidenceを統合済み。U-01〜U-03 / U-05 / U-06 / U-08の出所・入力権利・商標・権利者名は外部証拠待ち。U-07の成果物同梱確認はRIGHTS-01B |
 | RIGHTS-01B | RC待ち | 最終成果物でnotice・Godot由来license・OFL 2件の同梱と質問票回答控えを確認する |
 | TARGET-01 | ユーザー判断待ち | 最低macOS、最低対象Mac、Intel確認方法を確定 |
 | SIGN-01 | **方針確定・外部実行待ち** | 初回itch.io版RCは`Developer ID Application`署名＋Hardened Runtime＋`notarytool`公証＋署名済み`.app`へのstapleを必須とする。Apple Developer Program未加入、証明書未発行、署名・公証・staple実行証拠は外部pending |
-| E11実装 | **進行中** | SETTINGS-AUDIO、セーブ枠削除backend/UI、DISPLAY、INPUT-COMMON、画面別INPUT全roundを完了。13画面をfinding 0へ収束し、最新baselineは0件。次はowner境界とU-04解消後のEXTERIOR、最終受入へ進む |
-| QA-RELEASE | **骨格完了** | 画面別input smoke 13本を含む47対象をmanifest完全一致で列挙。run固有HOME / logs、source・manifest開始終了hash、未知ERROR / WARNING拒否、fixture単位の既知警告scope、RC成果物再hashを実装し、skeleton 47対象はgreen。固定RCの`--rc`実行は未完 |
+| E11実装 | **実装側完了（Pre-RC待ち）** | `474b0f3e` までにSETTINGS-AUDIO、セーブ枠削除backend/UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04を統合。13画面finding 0、外装検査、settings isolation、export回帰を実測済み。Pre-RC/RC受入は未完 |
+| LR-05 | **実装・self-test完了（固定RC前）** | `c6eb9130` で `release_verify` 本体のpreflightを `release_verify_self_test.py → e11_qa_harness_verify.sh → settings_isolation_self_test.sh` の固定順に接続し、process-groupのTERM→KILL回収を実装。self-test exit 0。固定RCの全runner実行は未完 |
+| QA-RELEASE | **骨格・preflight完了（固定RC待ち）** | 画面別input smoke 13本を含む47対象をmanifest完全一致で列挙。run固有HOME / logs、source・manifest開始終了hash、未知ERROR / WARNING拒否、fixture単位の既知警告scope、RC成果物再hash、preflightを実装し、47対象のskeletonとpreflight self-testはgreen。固定RCの`--rc`実行は未完 |
 | PERF-RELEASE | TARGET-01とRC待ち | 基準機・計測法の固定後、重い代表状態と30分soak |
-| DOCS-RELEASE | **草案完了** | README / VALIDATION / CHANGELOG / MANIFESTを現行Pre-RCとQA-RELEASE最終APIへ同期。E11 / RIGHTS / TARGET / SIGN確定後に再同期し、RC固定後は内容を変えない |
+| DOCS-RELEASE | **草案完了（最終close待ち）** | README / VALIDATION / CHANGELOG / MANIFESTは草案として現行Pre-RCとQA-RELEASE APIへ同期済み。E11 / RIGHTS / TARGET / SIGNの確定後に最終同期し、RC固定後は内容を変えない |
 | ACCEPT-9CELL | RC機械Gate待ち | easy / normal / hard × 序盤 / 中盤 / 終盤を同一RCで受入 |
 | DIST-ITCH | 全Launch Gate待ち | RCで固定済みの最終ZIPをupload/downloadし、hash一致、clean起動、公開判定 |
+
+### 6-5-1. 2026-07-27時点の未完境界
+
+次の項目は、E11実装側・LR-01・LR-05・REL-01最小exportの実測がgreenでも、Pre-RC／Launch Gate／v1.0 releaseの完了を意味しないため、未完のまま維持する。
+
+- **RIGHTS-01A**: U-01 / U-02 / U-03 / U-05 / U-06 / U-08は外部証拠待ち。U-04だけは `474b0f3e` で差し替えiconと証拠を統合済み
+- **RIGHTS-01B**: 固定RC成果物でのnotice・Godot由来license・OFL・質問票回答控えの同梱確認待ち
+- **TARGET-01**: 最低macOS、最低対象Mac、Intel確認方法のユーザー判断待ち
+- **SIGN-01**: Apple Developer Program加入、`Developer ID Application`証明書発行、署名、`notarytool`公証、stapleおよびstaple済み成果物の検証証拠待ち。方針だけは確定済み
+- **QA-RELEASE／RC**: 固定RCでの最終full verify（全smoke/audit、未説明ERROR/WARNING 0、clean final artifact起動、save/export再読込）未実施
+- **PERF-RELEASE**: 基準機確定後の1280×720・60fps計測、性能証拠、30分soak未実施
+- **ACCEPT-9CELL**: easy / normal / hard × 序盤 / 中盤 / 終盤の同一RC人手受入未実施
+- **DOCS-RELEASE**: README / VALIDATION / CHANGELOG / MANIFESTの最終close未実施
+- **DIST-ITCH**: 署名・公証・staple済み最終ZIPのupload、download、hash照合、clean起動、公開判定未実施
 
 ### 6-6. フェーズ進捗
 
@@ -393,10 +409,10 @@ E11は共有ハブを持つため、全体を複数workerへ同時に渡さな�
 | SAVE-04（Release Gate 1） | 完了 | 2026-07-11 | load時に未知魚・サメ・ヌシ・boss依頼を除去。正常依頼の順序・条件・報酬・未知fieldを維持し、load済みのlevel / boat / 海図状態を使う現行生成規則で3件へ補充。main / backup / 3slotを回帰確認 |
 | ID-01（製品識別子） | 完了 | 2026-07-11 | user data namespace=`tsuri_quest_umi`、macOS bundle ID、itch.io slug / store App IDを分離。旧MVP namespaceは新側saveが空の初回だけ非破壊コピーし、marker・tmp・hashで再開 / no-overwriteを保証。REL-01でexport成果物の回帰も完了 |
 | REL-01（最小export spike） | 完了 | 2026-07-11 | `export_presets.cfg`へmacOS Universal / bundle IDを配線。Godot 4.7 stableのdebug/release成果物でclean save→再起動読込、旧MVP namespace移行、原本hash不変、不要開発素材の除外を確認。証拠は`docs/qa/evidence/release/rel_01_export_spike_2026-07-11.md` |
-| QA-RELEASE（release verifier骨格） | 完了 | 2026-07-11 | 画面別input smoke 13本を含む47対象を自動列挙＋manifest完全一致で管理。セーブ2件・settings smoke 1件・export 1件の特殊runner 4件presence、process-group timeout、run固有HOME / logs、source・manifest安定性、未知WARNING拒否、fixture単位の既知警告scope、RC証跡開始終了再hashを実装。skeleton 47対象はgreen、固定RC evidenceは未入力 |
+| QA-RELEASE（release verifier骨格／preflight） | 骨格・preflight完了 | 2026-07-27 | 画面別input smoke 13本を含む47対象を自動列挙＋manifest完全一致で管理。セーブ2件・settings smoke 1件・export 1件の特殊runner 4件presence、process-group timeout、run固有HOME / logs、source・manifest安定性、未知WARNING拒否、fixture単位の既知警告scope、preflight、RC証跡開始終了再hashを実装。skeleton 47対象とpreflight self-testはgreen、固定RC evidenceは未入力 |
 | DOCS-RELEASE（製品文書草案） | 草案完了 | 2026-07-11 | README / VALIDATION / CHANGELOG / MANIFESTを現行機能・Pre-RC境界・QA-RELEASE APIへ同期。E11 / 外部判断を反映する固定RC前の最終再同期（close）は継続 |
 | E7 | 完了 | 2026-07-12 | coreを先行し、fight / UIを同commitから並列実装。core→fight→UIで統合し、difficulty audit、save回帰、title/status runtime visual QA、release verify、validateを通過 |
-| E11 | 進行中 | — | SETTINGS-AUDIO、セーブ枠削除backend/UI、DISPLAY（fullscreen保存・起動時適用・keep＋黒帯の実runtime matrix QA）、INPUT-COMMON、画面別INPUT全roundを完了。入力は13画面finding 0。残りはEXTERIORと最終受入 |
+| E11 | 実装側完了（Pre-RC待ち） | 2026-07-27 | `474b0f3e` でSETTINGS-AUDIO、セーブ枠削除backend/UI、DISPLAY（fullscreen保存・起動時適用・keep＋黒帯の実runtime matrix QA）、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04を統合。最小export回帰も同HEADで再確認。Pre-RC/RC/Launch Gateは未完 |
 | E8 | 未着手 | — | **ローンチ後**（決定#18）。docs/35 完了済み |
 | E9 | 未着手 | — | **ローンチ後**（決定#18）。反応を見てから着手判断。docs/35 完了が前提 |
 
@@ -416,19 +432,21 @@ V2フェーズ外。ローンチ品質のための欠陥修正・素材工事。
 | docs/35 P2（B群17種）・P3 | 完了 | P1 の後。**E8/E9 前ゲート完了** | P2バッチ1+2で17種差し替え済み。P3 4種も新規source化し、監査はpending 0 / unexpected 0 / strict通過 |
 | docs/33 M0（市場P1掃除） | 完了 | ローンチ品質 | 空状態の氷トレー・行残骸・未ロード風バーをruntime空状態表示へ置換。2026-07-11に被覆残像を再修正し、4状態QA・包含smoke・validateを実施 |
 | docs/33 C0（調理P1掃除） | 完了 | ローンチ品質 | 残像wash・タイトル帯衝突・導線グリフ・金額formatを修正。構造契約はheadless `cooking_verify.sh`、実画像は独立 `cooking_visual_qa.sh` で検証 |
-| docs/45 リリース前監査フォローアップ | 是正中 | **現在の最優先** | Release Gate 0/1・ID-01・REL-01最小export・SAVE-01〜04・LR-01 v1.0仕様判断・UI-QUEST-01・UI-READY-01・M0・C0・QA-RELEASE骨格・DOCS-RELEASE草案・E7は完了。E11、RIGHTS、TARGET、SIGN外部実行、固定RC検証が残る。詳細briefはdocs/45 |
+| docs/45 リリース前監査フォローアップ | 是正中 | **現在の最優先** | Release Gate 0/1・ID-01・REL-01最小export・SAVE-01〜04・LR-01・LR-05・UI-QUEST-01・UI-READY-01・M0・C0・E11実装側・QA-RELEASE骨格/preflight・DOCS-RELEASE草案・E7は完了。Pre-RC、U-01〜U-03/U-05/U-06/U-08、RIGHTS-01B、TARGET-01、SIGN-01外部実行、固定RC全verify、性能/soak、9セル、DOCS-RELEASE最終close、DIST-ITCHが残る。詳細briefはdocs/45 |
 | docs/33 M1〜M3（魚市場素材工事） | 完了 | 品質トラック | backplate分解、市場背景、氷台、common CTA、4状態と実入力CTA 5状態の受入を完了 |
 | `docs/46_quest_board_material_uplift_spec.md` / `docs/48_shark_pen_tank_uplift_spec.md` | 完了 | 品質トラック | authored木面/紙札と専用水槽背景・環境光を採用し、各screen QAをfreeze |
 | docs/33 C1-A / docs/52 R5-A（調理背景・Status hero） | 完了 | 品質トラック | 厨房背景と中央釣り人portraitを採用。既存構成・ロジックは維持 |
 | docs/51 C2素材準備・runtime採用 | 完了 / freeze | 調理品質トラック | MEAL_RESULT背景を正式採用。source→製品のpixel-stable processor、read-only check/self-test、旧generator guard、台帳・監査consumer、safe-area証拠を統合 |
 | docs/33 C1-B / C2 runtime / C3〜C5 | C3完了 | visual後続 | C1-B/C2/C3を採用済み。C4/C5は発売外装close後の別slice |
-| docs/54 UIブラッシュアップ総合計画 | 現行 | M-V3完了、次はE11-EXTERIOR | C3 EXP光背とT1 marlin詳細大絵を採用。SHIPYARD-D0は製品不変で4状態QA・未採用モックを固定。V4以降は外装close後に再開判断 |
+| docs/54 UIブラッシュアップ総合計画 | 現行 | M-V3完了、次はPre-RC close | C3 EXP光背とT1 marlin詳細大絵を採用。SHIPYARD-D0は製品不変で4状態QA・未採用モックを固定。E11-EXTERIOR統合後、V4以降はPre-RC／外装close後に再開判断 |
 | docs/55〜57 iPad実機テスト・モバイル対応 | 初回導入spike完了 / 対応計画は草案 | 初回ローンチ非ブロッカー | Xcode直入れと起動を実機確認。セーブ運用、再導入runbook、iPad背景拡張、touch契約、iPhone landscape pilotの順序を整理。表示・入力・save QAとユーザー承認後に正式対応を判断 |
 
 フェーズ完了・仕様変更・横展開障害リストは本docに追記する。オーケストレーション様式は docs/26 と同じ（Fable が計画・レビュー、Composer に scoped brief で fan-out）。
 
 ## 7. 更新履歴
 
+- 2026-07-27: 統合後E11／Pre-RC台帳を同期。`474b0f3e`（E11外装・U-04）までに設定・セーブ・表示・入力・正式外装・最小export回帰を実装側完了として記録し、外装check/self-test/title check、`e11_qa_harness_verify.sh`（13画面finding 0・47対象）、`settings_isolation_self_test.sh`、export launch回帰を実測した。`0fcba1d5`のLR-01 v1.0保存結果契約と`c6eb9130`のLR-05 preflight／process-group回収を記録。Pre-RC、RIGHTS-01A/Bの未完項目、TARGET-01、Apple加入・証明書・署名・公証・staple、固定RC full verify、性能/soak、9セル、DOCS-RELEASE最終close、DIST-ITCHは未完を維持
+- 2026-07-27: 独立staged diffレビュー（P0/P1/P3なし）で指摘された正式外装・bundle presetの旧未来形記述とdocs/47の旧33件baseline表現を、統合済み／歴史的baselineとして修正。レビューのP2所見と修正内容を記録
 - 2026-07-27: LR-01のv1.0仕様判断を完了。現行の共通`save_failed`通知、操作成功と保存失敗の別経路、終了時再試行、港の保存失敗時遷移抑止でcloseし、`dirty` / `persisted`契約は実装せずローンチ後のLR-02前後の独立sliceへ送った。`docs/47` §4・§5と実施順を同期
 - 2026-07-18: `docs/57_mobile_display_and_input_adaptation_plan.md` を追加。iPad実測の`keep`黒帯を基に、中央1280×720 safe canvasを維持した背景拡張、共通adaptive frame、touch action契約、iPad全画面QA、iPhone landscape pilot、Android判断の段階計画を草案化。着手ゲートはユーザー未承認で、モバイル対応は初回macOSローンチの非ブロッカーを維持
 - 2026-07-18: `docs/55_ipad_test_deployment_and_save_management.md` を追加。現行version 1セーブ全項目、iPad上のデータ寿命、Xcode実機導入・無線更新・TestFlight移行、A→B更新回帰、local-firstからplatform cloud / 横断backendへ進む境界を固定。iPad正式対応は決定せず、初回itch.io macOSローンチの非ブロッカーとして管理

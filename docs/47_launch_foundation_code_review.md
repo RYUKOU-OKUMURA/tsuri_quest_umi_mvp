@@ -4,12 +4,13 @@
 
 対象基準: `cdf14c79`（E11-DISPLAY統合直後）
 LR-01仕様判断基準: `7d3f159e`（`dd70c322`のセーブ境界修正を含む）
+統合後同期基準: `474b0f3e`（E11外装・U-04）／`c6eb9130`（LR-05 preflight・process-group回収）
 
 位置づけ: ローンチ直前のbehavior-preserving整理と、ローンチ後も拡張を続けるための構造課題を分離した監査記録。発売進捗の正本は `docs/30_v2_expansion_overview.md` §6、UI判断の正本は `docs/19_ui_production_playbook.md` と `docs/qa/` のまま変更しない。
 
 ## 1. 結論
 
-現行コードは、33件のrelease test discovery、セーブ破損・移行fixture、素材所有監査、画面別visual QAを持ち、ローンチ後の拡張を始められる水準にある。一方、長期運用上の最大リスクは `PlayerProgress` への責務集中である。状態、取引、save schema、候補選択、原子的I/O、namespace移行の接続が1ファイルに集まり、新しい保存フィールドの追加時に複数箇所を同期する必要がある。
+2026-07-13のリファクタレビュー時点の当時記録では33件のrelease test discovery、セーブ破損・移行fixture、素材所有監査、画面別visual QAを持ち、ローンチ後の拡張を始められる水準にあった。統合後の現行release verifierは47対象へ拡張されている。一方、長期運用上の最大リスクは `PlayerProgress` への責務集中である。状態、取引、save schema、候補選択、原子的I/O、namespace移行の接続が1ファイルに集まり、新しい保存フィールドの追加時に複数箇所を同期する必要がある。
 
 今回の判断は次のとおり。
 
@@ -18,6 +19,7 @@ LR-01仕様判断基準: `7d3f159e`（`dd70c322`のセーブ境界修正を含�
 - セーブcodec/repository分割と乱数domain分離は、公開APIを維持した小スライスへ分ける。一括書き換えはしない。
 - E11のINPUT-COMMON / EXTERIORと固定RCを優先し、構造変更をRCへ無制限に持ち込まない。
 - LR-01はv1.0では、現行の共通`save_failed`通知、操作成功と保存失敗の別経路、終了時再試行、港の保存失敗時遷移抑止でcloseする。`dirty` / `persisted`契約は実装せず、ローンチ後の独立sliceへ送る。
+- `474b0f3e` でE11実装側（設定・セーブ・表示・入力・正式外装/U-04・最小export回帰）は統合済み、`c6eb9130` でLR-05のpreflight／process-group回収はself-test確認済み。ただしこれはPre-RC、固定RC、Launch Gate、v1.0 releaseの完了ではない。
 
 ## 2. リファクタ前ベースライン
 
@@ -43,7 +45,7 @@ LR-01仕様判断基準: `7d3f159e`（`dd70c322`のセーブ境界修正を含�
 | LF-06 | visual QAレビュー追補 | `aaa674c6` | runtime生成referenceと釣具店expanded状態も共通検査へ接続。平均alpha / opaque比で半透明全面画像を拒否 |
 | LF-07 | 魚catalog完全性 | `988d9ab9` | 固定件数を持たず全catalog魚からsheet / cardとファイト必須metadataを検証するrelease testを追加 |
 
-実装後の `src/**/*.gd` は33,476行で、基準から1,048行減った。新しいJuicer smokeと魚catalog素材監査を加え、release manifest / discoveryは33 / 33で一致している。
+2026-07-13時点の当時記録では、実装後の `src/**/*.gd` は33,476行で、基準から1,048行減り、release manifest / discoveryは33 / 33で一致していた。現行の統合後release verifierは47対象で管理し、固定RCの全runner verifyは未完である。
 
 ## 4. 残る構造課題
 
@@ -117,9 +119,9 @@ namespace migratorはlockを持つが、通常のslot save / deleteはプロセ�
 
 ### LR-05: release meta-testの一括入口
 
-優先度: **固定RC前**
+優先度: **固定RC前／実装・self-test確認済み**
 
-`release_verify` 本体のself-test、E11 probe harness、settings isolation self-testは個別に存在するが、通常のrelease verify 1コマンドへ全ては接続されていない。固定RC前にpreflightとして直列実行し、runner自身のfalse greenを防ぐ。
+`c6eb9130` で、`release_verify` 本体のself-test、E11 probe harness、settings isolation self-testを通常のrelease verify本体の前段へ固定順で各1回直列接続した。どれかが失敗した場合は本体へ進まず、preflight前後のsource／manifest安定性を確認する。timeoutや割り込み時はprocess-groupをTERM→KILLで回収し、runner自身のfalse greenと孤児processを防ぐ。`python3 tools/release_verify_self_test.py` は統合後HEADでexit 0、ただし固定RCの全runner実行と最終配布物verifyは未完である。
 
 ### LR-06: QA shell runtimeの共通化
 
@@ -145,9 +147,9 @@ pause menu、modal pause、cutscene pauseのいずれかを追加する前に、
 
 ### 固定RC前
 
-1. E11 INPUT-COMMON → EXTERIOR → 最終受入を完了する。
+1. E11の実装側（INPUT-COMMON → EXTERIOR → U-04 → 最小export回帰）は完了済み。Pre-RCの最終文書・外部証拠・最終受入を完了する。
 2. LR-01のv1.0仕様判断は完了済みで、Gate充足済みとする。現行の共通通知＋操作成功と保存失敗の別経路＋終了時再試行＋港の保存失敗時遷移抑止をRC入力として扱い、`dirty` / `persisted` 契約は追加しない。
-3. LR-05のrelease preflightを1コマンドへ接続する。
+3. LR-05のrelease preflight／process-group回収は`c6eb9130`で1コマンドへ接続済み。統合後self-test exit 0を確認する。
 4. clean worktreeから固定RCを作り、release verifier、性能 / soak、3難易度通し確認を行う。
 
 ### ローンチ直後
@@ -174,3 +176,18 @@ pause menu、modal pause、cutscene pauseのいずれかを追加する前に、
 - `docs/qa/*_qa.md` のfreeze値は、docs/19の再オープン条件なしに動かさない。
 - visual QAは実captureを共通validatorへ通し、ファイル存在だけでgreenにしない。
 - 大規模分割は「行数を減らすため」ではなく、テスト可能なpure境界が先に定義できた場合だけ行う。
+
+## 7. 2026-07-27統合後の同期境界
+
+指定された統合後実測は次のとおり全てexit 0だった。
+
+| 対象 | 結果 | 事実 |
+|---|---|---|
+| title exterior asset check / self-test | pass | source→product処理、self-test、title name/version/icon/splash/namespace/runtimeを確認 |
+| release verifier self-test | pass | `c6eb9130` のpreflight固定順、source／manifest安定性、process-group回収、atomic reportを自己検証 |
+| E11 QA harness | pass | 13画面finding 0、baseline再現性、strict負fixture、release tests=47 |
+| settings isolation | pass | settings isolation self-test: ok |
+| export launch regression | pass | macOS Universal debug/release `.app`、create/reload/migration、bundle manifest 11件、PCK hash一致、source commit `474b0f3e201d...` |
+| `git diff --check` | pass | exit 0 |
+
+この同期は、`0fcba1d5` のLR-01 v1.0保存結果契約、`c6eb9130` のLR-05、`474b0f3e` のE11外装/U-04を実測可能な範囲で台帳へ反映するためのもの。Pre-RC、RIGHTS-01AのU-01/U-02/U-03/U-05/U-06/U-08、RIGHTS-01B、TARGET-01、Apple Developer Program加入・証明書・署名・公証・staple、固定RC全verify、性能/soak、9セル、DOCS-RELEASE最終close、itch.io配布は未完のまま管理する。
