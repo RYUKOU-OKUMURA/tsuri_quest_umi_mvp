@@ -117,6 +117,27 @@ with tempfile.TemporaryDirectory() as temporary:
     assert unexplained_errors("ERROR: forced\n") == ["ERROR: forced"]
     assert unexplained_errors("ERROR: Parse JSON failed. Error at line 0: Expected key\n", "save_system") == []
     assert unexplained_errors("ERROR: Parse JSON failed. Error at line 0: Expected key\n", "direct_script") != []
+    resource_error = "ERROR: 1 resources still in use at exit."
+    resource_error_with_suffix = "ERROR: 1 resources still in use at exit (run with --verbose for details)."
+    for error in (resource_error, resource_error_with_suffix):
+        assert unexplained_errors(error, "export_evidence", "tools/export_launch_verify.sh") == []
+        assert unexplained_errors(error, "validation", "tools/validate_project.sh") == []
+        for fixture in ("tools/fishing_harbor_return_smoke.tscn", "tools/fishing_spot_select_smoke.tscn", "tools/catch_fanfare_smoke.tscn"):
+            assert unexplained_errors(error, "direct_scene", fixture) == []
+        assert unexplained_errors(error, "export_evidence") == [error]
+        assert unexplained_errors(error, "validation") == [error]
+        for context in ("all", "direct_script", "settings_smoke", "save_system", "export"):
+            assert unexplained_errors(error, context) == [error], context
+    assert unexplained_errors("ERROR: 2 resources still in use at exit.", "direct_scene", "tools/fishing_harbor_return_smoke.tscn") == ["ERROR: 2 resources still in use at exit."]
+    unknown_resource_suffix = "ERROR: 1 resources still in use at exit (unknown suffix)."
+    for context, scope in (
+        ("export_evidence", "tools/export_launch_verify.sh"),
+        ("validation", "tools/validate_project.sh"),
+        ("direct_scene", "tools/fishing_harbor_return_smoke.tscn"),
+        ("direct_scene", "tools/fishing_spot_select_smoke.tscn"),
+        ("direct_scene", "tools/catch_fanfare_smoke.tscn"),
+    ):
+        assert unexplained_errors(unknown_resource_suffix, context, scope) == [unknown_resource_suffix]
     vector_warning = "WARNING: Vector2 cannot be normalized, the elements must be finite. Making (0, 0) as a fallback.\n"
     assert warning_summary(vector_warning, "save_system")["unexplained"]
     delete_failure_warning = "WARNING: セーブデータを削除できませんでした（コード: 20）。"
@@ -136,6 +157,14 @@ with tempfile.TemporaryDirectory() as temporary:
 
     marker = root / "orphan_marker"
     timeout_log = root / "timeout.log"
+    direct_resource_result = run([sys.executable, "-c", f"print({resource_error!r})"], root, os.environ.copy(), root / "resource-direct.log", "direct_scene", "tools/harbor_screen_smoke.tscn")
+    assert direct_resource_result["error_scope"] == "tools/harbor_screen_smoke.tscn"
+    assert direct_resource_result["unexplained_errors"] == [resource_error]
+    scoped_direct_resource_result = run([sys.executable, "-c", f"print({resource_error!r})"], root, os.environ.copy(), root / "resource-scoped-direct.log", "direct_scene", "tools/fishing_harbor_return_smoke.tscn")
+    assert scoped_direct_resource_result["unexplained_errors"] == []
+    validation_resource_result = run([sys.executable, "-c", f"print({resource_error!r})"], root, os.environ.copy(), root / "resource-validation.log", "validation")
+    assert validation_resource_result["error_scope"] == "tools/validate_project.sh"
+    assert validation_resource_result["unexplained_errors"] == []
     command = ["sh", "-c", f"(sleep 1; touch '{marker}') & printf '\\377'; wait"]
     result = run(command, root, {**os.environ, "TSURI_RELEASE_TEST_TIMEOUT_SECONDS": "0.1", "TSURI_RELEASE_TERM_GRACE_SECONDS": "0.1"}, timeout_log)
     assert result["exit_code"] == 124 and result["timed_out"] and timeout_log.is_file()
@@ -238,6 +267,8 @@ with tempfile.TemporaryDirectory() as temporary:
     export_log = root / "export.log"
     export_log.write_text(f"ERROR: forced\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
     must_fail("export未説明ERROR", lambda: validate_export_run_log(export_log, artifact_log, "4.7", "4.7", template))
+    export_log.write_text(f"{resource_error}\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
+    assert validate_export_run_log(export_log, artifact_log, "4.7", "4.7", template)["warnings"]["unexplained"] == []
     export_log.write_text(f"WARNING: 2 ObjectDB instances were leaked at exit (run with `--verbose` for details).\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
     assert validate_export_run_log(export_log, artifact_log, "4.7", "4.7", template)["warnings"]["unexplained"] == []
     export_log.write_text(f"WARNING: unknown\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
