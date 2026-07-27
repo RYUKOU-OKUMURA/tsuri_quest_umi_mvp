@@ -135,7 +135,8 @@ invalid_gate_status=$?
 set -e
 [[ "$invalid_gate_status" != "0" ]] || { echo "symlink pause gate unexpectedly succeeded" >&2; exit 1; }
 rg -q 'pause gate must be a regular non-symlink file' "$fixture_root/invalid_gate.log"
-unlink "$invalid_pause_gate_link" "$invalid_pause_gate"
+unlink "$invalid_pause_gate_link"
+unlink "$invalid_pause_gate"
 
 # Positive provenance fixture: run the real helper in a clean temporary
 # worktree, then inspect the manifest it actually emitted.
