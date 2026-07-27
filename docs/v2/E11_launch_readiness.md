@@ -2,7 +2,7 @@
 
 正本: `docs/30_v2_expansion_overview.md`（読む順: docs/30 §4 共通仕様 → 本doc）
 前提フェーズ: 実施時期は分割型（下記 §E11-0）。画面実装はE7完了後
-状態: E11実装側完了（SETTINGS-AUDIO、SLOT-DELETE UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04、3スロット、素材台帳基盤、Release Gate 0、ID-01、REL-01最小export回帰、LR-01 v1.0仕様判断、LR-05 preflight統合・remediation）。入力baselineは0件（13画面すべてfinding 0）。残りはPre-RC／RC／Launch Gateの受入・外部証拠。進行状況はdocs/30 §6、監査追加事項はdocs/45参照
+状態: E11実装側完了（SETTINGS-AUDIO、SLOT-DELETE UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04、3スロット、素材台帳基盤、Release Gate 0、ID-01、REL-01最小export回帰、LR-01 v1.0仕様判断、LR-05 preflight統合・初回remediation・成果物env隔離）。入力baselineは0件（13画面すべてfinding 0）。残りはPre-RC／RC／Launch Gateの受入・外部証拠。進行状況はdocs/30 §6、監査追加事項はdocs/45参照
 
 目的: ローンチ対象（E0〜E7＋E10）の外周——設定・セーブ保護・表示・入力・権利・export・製品外装——を販売品質にする。2026-07-10の横断監査結果はdocs/45を正とする。
 
@@ -75,7 +75,7 @@
 - 対象OSごとの `export_presets.cfg` を追加し、debug / release exportを再現可能にする
 - ID-01の確定値を使って最小export spikeを行い、bundle IDの実配線、clean user dataでの起動・新規save・再起動読込、旧MVP namespaceコピーを確認する
 - launch candidateでは成果物hash、Godot版、対象OS、対象OS / チャネルで必要な署名 / 公証状態を記録する
-- `tools/release_verify.sh`相当で全smoke / audit、未説明ERROR、save移行、export起動を1コマンド化する。対象は固定本数を埋め込まず、manifest / 自動列挙で追加sceneを取りこぼさない。`c6eb9130` で本体前のpreflight（release verifier self-test → E11 harness → settings isolation）とprocess-group回収を統合し、`ec1157b6`で未説明ERROR/WARNING拒否、runner自身SIGTERMの子process group回収、初回TERM送信のBaseException保護を追加した。negative/interrupt fixtureとself-testはexit 0。固定RCでの全runner実行は未完
+- `tools/release_verify.sh`相当で全smoke / audit、未説明ERROR、save移行、export起動を1コマンド化する。対象は固定本数を埋め込まず、manifest / 自動列挙で追加sceneを取りこぼさない。`c6eb9130` で本体前のpreflight（release verifier self-test → E11 harness → settings isolation）とprocess-group回収を統合し、`ec1157b6`で未説明ERROR/WARNING拒否、runner自身SIGTERMの子process group回収、初回TERM送信のBaseException保護を追加した。`ba6050b9`で成果物envをpreflight子processとself-test内部fixtureから隔離した。通常／bogus／既存形式poisoned env self-test、E11 harness 47、settings isolation、validateはgreen。固定RCでの全runner実行は未完
 
 | チャネル | 追加要件の例 |
 |---|---|
@@ -166,8 +166,15 @@ release verifier最終実行、RIGHTS-01A/B全体、製品文書、性能/soak�
 
 この実測はE11実装側と最小export回帰の完了根拠であり、固定RCの全verify、RIGHTS-01B、TARGET-01、Apple加入・証明書・署名・公証・staple、性能/soak、9セル、DOCS-RELEASE最終close、配布の完了根拠ではない。
 
-## E11-11. 2026-07-28最終remediation実測
+## E11-11. 2026-07-28初回remediation実測
 
 - **LR-05**: 元統合 `c6eb9130` に対する `ec1157b6` を確認。preflightはexit 0だけでなく未説明ERROR/WARNINGを拒否し、runner自身のSIGTERMでも子process groupを回収する。初回TERM送信を含むcleanupはBaseException保護内で、negative/interrupt fixtureとself-testはgreen。固定RC `--rc` と最終配布物verifyは未完
 - **E11-EXTERIOR / U-04**: 元統合 `474b0f3e` に対する `38d02325`（worker source=`a740a25b`、同一remediation内容）を確認。macOS/iOS exportから旧`assets/icon.svg(.import)`を除外し、fresh macOS release manifest/PCKで旧source/import/CTEX 0、新icon markerあり、ICNS維持、debug/release Info.plistの`CFBundleShortVersionString`/`CFBundleVersion`=1.0.0を確認した。`7d3f159e`基準の8状態before/afterを決定的mtimeで再captureし、3slot/occupiedを含む現行UI・slot内容・表示時刻の一致、boot通常runはrun固有、明示publisherのみatomic persist、並列fixtureをgreen確認した。U-04配布境界は完了として扱うがRIGHTS-01A全体／RIGHTS-01B/U-07は未完
 - **レビュー／QA**: 独立review P0〜P3 0。targeted QA、validate、save、title input、main navigation、exportはgreen。初回Godot signal11 runは証拠不採用とし、別fresh rootの成功runだけを採用した
+
+## E11-12. 2026-07-28 LR-05成果物env remediation実測
+
+- **不採用attempt**: 初回統合後attempt `a078bb14` はfresh export自体はPASSしたが、成果物env付きskeleton verifierがpreflight 1本目で停止した。外側`TSURI_EXPORT_ARTIFACT_LOG`／`TSURI_EXPORT_VERIFY_LOG`が`release_verify_self_test.py`内部fixtureへ漏れ、実成果物sourceとfixture sourceが衝突して`KeyError: tests`へ連鎖した。`/private/tmp/tsuri_release_verify_final_a078bb14_20260728_0100/release_verify_report.json` はstatus=failed、source/manifest stableの失敗証拠であり、PASS根拠には採用しない
+- **remediation**: worker source=`d6d2b771`、main=`ba6050b988de2fec629f9172c1be411b1c614289`。outer本体は成果物envを消費したまま、preflight各子processから2変数を除去し、self-test直接起動時も外側envを内部fixtureへ漏らさない。通常／bogus／既存形式poisoned env self-test、E11 harness 47、settings isolation、validate、独立review P0〜P3 0を確認
+- **fresh export**: `/private/tmp/tsuri_quest_umi_export_envfix_ba6050b9_20260728_0130` がPASS。source tree=`c6581fcaca9a1017a4f4bf3a30f94e34aaeef0ef`、release pack 1003、debug/release PCK hash一致=`777a4b8f0c3084dd265c7041dddb140ce75798675435186952445ee283b7b15f`、artifact contract pass
+- **成果物env付きskeleton verifier**: `/private/tmp/tsuri_release_verify_envfix_ba6050b9_20260728_0130/release_verify_report.json` は`skeleton_passed`。preflight 3本全pass、validation pass、discovery 47、passed 45／covered_by_save_system_verify 1／pending_rc_evidence 1、export_evidence=consumed、source/manifest stable、未説明ERROR/WARNING 0、残留process 0。`--rc`ではないため、固定RC full verify、同一RCの署名／公証／最終hash、RIGHTS-01B、性能/soak、9セル、最終ZIP、Pre-RC／RC／Launch Gate／releaseは未完

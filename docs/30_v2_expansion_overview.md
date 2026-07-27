@@ -6,7 +6,7 @@
 
 ## 現在地（2026-07-28）
 
-E0〜E7・E10 は実装・検証・台帳更新まで完了済み。E11は実装側（設定・セーブ・表示・入力・正式外装/U-04・最小export回帰）を元統合 `474b0f3e201d8385a92a330430913482b72de3c1` と外装remediation `38d02325c9e8bf210cdfe9c44cfe825153a64df1` まで確認し、LR-05は元統合 `c6eb9130` と判定・SIGTERM回収remediation `ec1157b610816515ea43e50ac5fdd9fedef1be54` まで実測した。以後の作業者は、これらを前提実装として扱う。ただしE11実装側の完了はPre-RC、RC固定、Launch Gate、v1.0 releaseの完了を意味しない。
+E0〜E7・E10 は実装・検証・台帳更新まで完了済み。E11は実装側（設定・セーブ・表示・入力・正式外装/U-04・最小export回帰）を元統合 `474b0f3e201d8385a92a330430913482b72de3c1` と外装remediation `38d02325c9e8bf210cdfe9c44cfe825153a64df1` まで確認し、LR-05は元統合 `c6eb9130`、判定・SIGTERM回収remediation `ec1157b610816515ea43e50ac5fdd9fedef1be54`、成果物env隔離remediation `ba6050b988de2fec629f9172c1be411b1c614289` まで実測した。以後の作業者は、これらを前提実装として扱う。ただしE11実装側の完了はPre-RC、RC固定、Launch Gate、v1.0 releaseの完了を意味しない。
 
 | 完了フェーズ | 完了内容 | 主な完了確認 |
 |---|---|---|
@@ -370,8 +370,8 @@ E11は共有ハブを持つため、全体を複数workerへ同時に渡さな�
 | TARGET-01 | ユーザー判断待ち | 最低macOS、最低対象Mac、Intel確認方法を確定 |
 | SIGN-01 | **方針確定・外部実行待ち** | 初回itch.io版RCは`Developer ID Application`署名＋Hardened Runtime＋`notarytool`公証＋署名済み`.app`へのstapleを必須とする。Apple Developer Program未加入、証明書未発行、署名・公証・staple実行証拠は外部pending |
 | E11実装 | **実装側完了（Pre-RC待ち）** | `474b0f3e` までにSETTINGS-AUDIO、セーブ枠削除backend/UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04を統合し、`38d02325`で旧icon配布除外・version/ICNS・8状態同一条件証拠をremediation。13画面finding 0、外装検査、settings isolation、export回帰を実測済み。Pre-RC/RC受入は未完 |
-| LR-05 | **実装・self-test完了（固定RC前）** | `c6eb9130` で `release_verify` 本体のpreflightを `release_verify_self_test.py → e11_qa_harness_verify.sh → settings_isolation_self_test.sh` の固定順に接続し、process-groupのTERM→KILL回収を実装。`ec1157b6`で未説明ERROR/WARNING拒否、runner自身SIGTERM時の子process group回収、初回TERM送信のBaseException保護を追加し、negative/interrupt fixtureとself-testをgreen。固定RCの全runner実行は未完 |
-| QA-RELEASE | **骨格・preflight完了（固定RC待ち）** | 画面別input smoke 13本を含む47対象をmanifest完全一致で列挙。run固有HOME / logs、source・manifest開始終了hash、未知ERROR / WARNING拒否、fixture単位の既知警告scope、RC成果物再hash、preflightを実装し、`ec1157b6`の判定強化を含む47対象のskeletonとpreflight self-testはgreen。固定RCの`--rc`実行は未完 |
+| LR-05 | **実装・self-test完了（固定RC前）** | `c6eb9130` で `release_verify` 本体のpreflightを `release_verify_self_test.py → e11_qa_harness_verify.sh → settings_isolation_self_test.sh` の固定順に接続し、process-groupのTERM→KILL回収を実装。`ec1157b6`で未説明ERROR/WARNING拒否、runner自身SIGTERM時の子process group回収、初回TERM送信のBaseException保護を追加し、`ba6050b9`で成果物envをpreflight子processとself-test内部fixtureから隔離した。通常／bogus／既存形式poisoned env self-test、E11 harness 47、settings isolationをgreen。固定RCの全runner実行は未完 |
+| QA-RELEASE | **骨格・preflight完了（固定RC待ち）** | 画面別input smoke 13本を含む47対象をmanifest完全一致で列挙。run固有HOME / logs、source・manifest開始終了hash、未知ERROR / WARNING拒否、fixture単位の既知警告scope、RC成果物再hash、preflightを実装し、`ec1157b6`の判定強化と`ba6050b9`の成果物env隔離を含むskeleton verifierは`skeleton_passed`、discovery 47、passed 45／save verify対象 1／pending_rc_evidence 1、source/manifest stable、未説明ERROR/WARNING 0、残留process 0。固定RCの`--rc`実行は未完 |
 | PERF-RELEASE | TARGET-01とRC待ち | 基準機・計測法の固定後、重い代表状態と30分soak |
 | DOCS-RELEASE | **草案完了（最終close待ち）** | README / VALIDATION / CHANGELOG / MANIFESTは草案として現行Pre-RCとQA-RELEASE APIへ同期済み。E11 / RIGHTS / TARGET / SIGNの確定後に最終同期し、RC固定後は内容を変えない |
 | ACCEPT-9CELL | RC機械Gate待ち | easy / normal / hard × 序盤 / 中盤 / 終盤を同一RCで受入 |
@@ -391,11 +391,18 @@ E11は共有ハブを持つため、全体を複数workerへ同時に渡さな�
 - **DOCS-RELEASE**: README / VALIDATION / CHANGELOG / MANIFESTの最終close未実施
 - **DIST-ITCH**: 署名・公証・staple済み最終ZIPのupload、download、hash照合、clean起動、公開判定未実施
 
-### 6-5-2. 2026-07-28最終remediation実測
+### 6-5-2. 2026-07-28初回remediation実測
 
 - **LR-05**: 元統合 `c6eb9130` のpreflight／process-group回収に対し、`ec1157b6`でpreflightをexit codeだけでなく未説明ERROR/WARNINGでも失敗扱いに強化。runner自身のSIGTERMでも子process groupを回収し、初回TERM送信を含むcleanupをBaseException保護内で実行する。negative/interrupt fixtureとself-testはgreen。固定RC `--rc` と最終配布物verifyは未完
 - **E11-EXTERIOR / U-04**: 元統合 `474b0f3e` に対する `38d02325`（worker source=`a740a25b`、同一remediation内容）で、macOS/iOS exportから旧`assets/icon.svg(.import)`を除外。fresh macOS release manifest/PCKで旧source/import/CTEX 0、新icon markerあり、ICNS維持、debug/releaseのInfo.plist `CFBundleShortVersionString`/`CFBundleVersion`=1.0.0を確認した。`7d3f159e`基準の8状態before/afterを決定的mtimeで再captureし、3slot/occupiedを含む現行UI・slot内容・表示時刻の一致、boot通常runはrun固有、明示publisherのみatomic persist、並列fixtureをgreen確認した。U-04配布境界は完了だが、RIGHTS-01A全体とRIGHTS-01B/U-07は未完
 - **レビュー／QA**: 独立reviewはP0〜P3 0。targeted QA、validate、save、title input、main navigation、exportはgreen。初回Godot signal11 runは証拠不採用とし、別fresh rootの成功runだけを採用した
+
+### 6-5-3. 2026-07-28 LR-05成果物env remediation実測
+
+- **不採用attempt**: 初回統合後attempt `a078bb14` はfresh export自体はPASSしたが、成果物env付きskeleton verifierがpreflight 1本目で停止した。外側`TSURI_EXPORT_ARTIFACT_LOG`／`TSURI_EXPORT_VERIFY_LOG`が`release_verify_self_test.py`内部fixtureへ漏れ、実成果物sourceとfixture sourceが衝突して`KeyError: tests`へ連鎖した。`/private/tmp/tsuri_release_verify_final_a078bb14_20260728_0100/release_verify_report.json` はstatus=failed、source/manifest stableのため失敗証拠として保持し、PASS根拠には採用しない
+- **remediation**: worker source=`d6d2b771`、main=`ba6050b988de2fec629f9172c1be411b1c614289`。outer本体は成果物envを消費したまま、preflight各子processから2変数を除去し、self-test直接起動時も外側envを内部fixtureへ漏らさない。通常／bogus／既存形式poisoned env self-test、E11 harness 47、settings isolation、validate、独立review P0〜P3 0を確認
+- **fresh export**: `/private/tmp/tsuri_quest_umi_export_envfix_ba6050b9_20260728_0130` がPASS。source tree=`c6581fcaca9a1017a4f4bf3a30f94e34aaeef0ef`、release pack 1003、debug/release PCK hash一致=`777a4b8f0c3084dd265c7041dddb140ce75798675435186952445ee283b7b15f`、artifact contract pass
+- **成果物env付きskeleton verifier**: `/private/tmp/tsuri_release_verify_envfix_ba6050b9_20260728_0130/release_verify_report.json` は`skeleton_passed`。preflight 3本全pass、validation pass、discovery 47、passed 45／covered_by_save_system_verify 1／pending_rc_evidence 1、export_evidence=consumed、source/manifest stable、未説明ERROR/WARNING 0、残留process 0。`--rc`ではないため、固定RC full verify、同一RCの署名／公証／最終hash、RIGHTS-01B、性能/soak、9セル、最終ZIP等は未完
 
 ### 6-6. フェーズ進捗
 
@@ -415,7 +422,7 @@ E11は共有ハブを持つため、全体を複数workerへ同時に渡さな�
 | SAVE-04（Release Gate 1） | 完了 | 2026-07-11 | load時に未知魚・サメ・ヌシ・boss依頼を除去。正常依頼の順序・条件・報酬・未知fieldを維持し、load済みのlevel / boat / 海図状態を使う現行生成規則で3件へ補充。main / backup / 3slotを回帰確認 |
 | ID-01（製品識別子） | 完了 | 2026-07-11 | user data namespace=`tsuri_quest_umi`、macOS bundle ID、itch.io slug / store App IDを分離。旧MVP namespaceは新側saveが空の初回だけ非破壊コピーし、marker・tmp・hashで再開 / no-overwriteを保証。REL-01でexport成果物の回帰も完了 |
 | REL-01（最小export spike） | 完了 | 2026-07-11 | `export_presets.cfg`へmacOS Universal / bundle IDを配線。Godot 4.7 stableのdebug/release成果物でclean save→再起動読込、旧MVP namespace移行、原本hash不変、不要開発素材の除外を確認。証拠は`docs/qa/evidence/release/rel_01_export_spike_2026-07-11.md` |
-| QA-RELEASE（release verifier骨格／preflight） | 骨格・preflight完了 | 2026-07-28 | 画面別input smoke 13本を含む47対象を自動列挙＋manifest完全一致で管理。セーブ2件・settings smoke 1件・export 1件の特殊runner 4件presence、process-group timeout、run固有HOME / logs、source・manifest安定性、未説明ERROR/WARNING拒否、fixture単位の既知警告scope、preflight、RC証跡開始終了再hashを実装。`ec1157b6`の判定強化を含むskeleton 47対象とpreflight self-testはgreen、固定RC evidenceは未入力 |
+| QA-RELEASE（release verifier骨格／preflight） | 骨格・preflight完了 | 2026-07-28 | 画面別input smoke 13本を含む47対象を自動列挙＋manifest完全一致で管理。セーブ2件・settings smoke 1件・export 1件の特殊runner 4件presence、process-group timeout、run固有HOME / logs、source・manifest安定性、未説明ERROR/WARNING拒否、fixture単位の既知警告scope、preflight、RC証跡開始終了再hashを実装。`ec1157b6`の判定強化と`ba6050b9`の成果物env隔離を含むskeleton verifierは`skeleton_passed`、discovery 47、passed 45／save verify対象 1／`pending_rc_evidence` 1、固定RC evidenceは未入力 |
 | DOCS-RELEASE（製品文書草案） | 草案完了 | 2026-07-11 | README / VALIDATION / CHANGELOG / MANIFESTを現行機能・Pre-RC境界・QA-RELEASE APIへ同期。E11 / 外部判断を反映する固定RC前の最終再同期（close）は継続 |
 | E7 | 完了 | 2026-07-12 | coreを先行し、fight / UIを同commitから並列実装。core→fight→UIで統合し、difficulty audit、save回帰、title/status runtime visual QA、release verify、validateを通過 |
 | E11 | 実装側完了（Pre-RC待ち） | 2026-07-27 | `474b0f3e` でSETTINGS-AUDIO、セーブ枠削除backend/UI、DISPLAY（fullscreen保存・起動時適用・keep＋黒帯の実runtime matrix QA）、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04を統合。最小export回帰も同HEADで再確認。Pre-RC/RC/Launch Gateは未完 |
@@ -452,7 +459,8 @@ V2フェーズ外。ローンチ品質のための欠陥修正・素材工事。
 ## 7. 更新履歴
 
 - 2026-07-27: 統合後E11／Pre-RC台帳を同期。`474b0f3e`（E11外装・U-04）までに設定・セーブ・表示・入力・正式外装・最小export回帰を実装側完了として記録し、外装check/self-test/title check、`e11_qa_harness_verify.sh`（13画面finding 0・47対象）、`settings_isolation_self_test.sh`、export launch回帰を実測した。`0fcba1d5`のLR-01 v1.0保存結果契約と`c6eb9130`のLR-05 preflight／process-group回収を記録。Pre-RC、RIGHTS-01A/Bの未完項目、TARGET-01、Apple加入・証明書・署名・公証・staple、固定RC full verify、性能/soak、9セル、DOCS-RELEASE最終close、DIST-ITCHは未完を維持
-- 2026-07-28: 最終remediationを同期。`ec1157b6`（`c6eb9130`のLR-05に未説明ERROR/WARNING拒否、runner自身SIGTERMの子process group回収、初回TERM送信のBaseException保護、negative/interrupt fixture green）と、`38d02325`（worker source=`a740a25b`。`474b0f3e`のE11外装/U-04に旧icon配布除外、fresh manifest/PCK、version/ICNS、8状態同一条件証拠、save persist並列fixture green）を元統合と併記。独立review P0〜P3 0、targeted QA/validate/save/title input/main navigation/export greenを記録。Pre-RC、RC、Launch Gate、v1.0 release、RIGHTS/TARGET/SIGN、性能/soak、9セル、DOCS-RELEASE最終close、DIST-ITCHは未完を維持
+- 2026-07-28: E11外装／LR-05初回remediationを同期。`ec1157b6`（`c6eb9130`のLR-05に未説明ERROR/WARNING拒否、runner自身SIGTERMの子process group回収、初回TERM送信のBaseException保護、negative/interrupt fixture green）と、`38d02325`（worker source=`a740a25b`。`474b0f3e`のE11外装/U-04に旧icon配布除外、fresh manifest/PCK、version/ICNS、8状態同一条件証拠、save persist並列fixture green）を元統合と併記。独立review P0〜P3 0、targeted QA/validate/save/title input/main navigation/export greenを記録。Pre-RC、RC、Launch Gate、v1.0 release、RIGHTS/TARGET/SIGN、性能/soak、9セル、DOCS-RELEASE最終close、DIST-ITCHは未完を維持
+- 2026-07-28: LR-05成果物env remediationを追補。初回attempt `a078bb14`の失敗証拠と不採用理由、worker source=`d6d2b771`／main=`ba6050b9`のenv隔離、fresh export、成果物env付き`skeleton_passed`（discovery 47、pending_rc_evidence 1、未説明ERROR/WARNING 0、残留process 0）を記録。`--rc`ではなく、固定RC full verify、署名／公証／最終hash、RIGHTS-01B、性能/soak、9セル、最終ZIP、Pre-RC／RC／Launch Gate／releaseは未完を維持
 - 2026-07-27: 独立staged diffレビュー（P0/P1/P3なし）で指摘された正式外装・bundle presetの旧未来形記述とdocs/47の旧33件baseline表現を、統合済み／歴史的baselineとして修正。レビューのP2所見と修正内容を記録
 - 2026-07-27: LR-01のv1.0仕様判断を完了。現行の共通`save_failed`通知、操作成功と保存失敗の別経路、終了時再試行、港の保存失敗時遷移抑止でcloseし、`dirty` / `persisted`契約は実装せずローンチ後のLR-02前後の独立sliceへ送った。`docs/47` §4・§5と実施順を同期
 - 2026-07-18: `docs/57_mobile_display_and_input_adaptation_plan.md` を追加。iPad実測の`keep`黒帯を基に、中央1280×720 safe canvasを維持した背景拡張、共通adaptive frame、touch action契約、iPad全画面QA、iPhone landscape pilot、Android判断の段階計画を草案化。着手ゲートはユーザー未承認で、モバイル対応は初回macOSローンチの非ブロッカーを維持

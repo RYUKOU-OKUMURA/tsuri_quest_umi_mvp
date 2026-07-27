@@ -4,7 +4,7 @@
 
 対象基準: `cdf14c79`（E11-DISPLAY統合直後）
 LR-01仕様判断基準: `7d3f159e`（`dd70c322`のセーブ境界修正を含む）
-統合後同期基準: `474b0f3e`（E11外装・U-04）／`c6eb9130`（LR-05 preflight・process-group回収）／`38d02325`（E11配布境界remediation）／`ec1157b6`（LR-05判定・SIGTERM回収remediation）
+統合後同期基準: `474b0f3e`（E11外装・U-04）／`c6eb9130`（LR-05 preflight・process-group回収）／`38d02325`（E11配布境界remediation）／`ec1157b6`（LR-05判定・SIGTERM回収remediation）／`ba6050b9`（LR-05成果物env隔離remediation）
 
 位置づけ: ローンチ直前のbehavior-preserving整理と、ローンチ後も拡張を続けるための構造課題を分離した監査記録。発売進捗の正本は `docs/30_v2_expansion_overview.md` §6、UI判断の正本は `docs/19_ui_production_playbook.md` と `docs/qa/` のまま変更しない。
 
@@ -19,7 +19,7 @@ LR-01仕様判断基準: `7d3f159e`（`dd70c322`のセーブ境界修正を含�
 - セーブcodec/repository分割と乱数domain分離は、公開APIを維持した小スライスへ分ける。一括書き換えはしない。
 - E11のINPUT-COMMON / EXTERIORと固定RCを優先し、構造変更をRCへ無制限に持ち込まない。
 - LR-01はv1.0では、現行の共通`save_failed`通知、操作成功と保存失敗の別経路、終了時再試行、港の保存失敗時遷移抑止でcloseする。`dirty` / `persisted`契約は実装せず、ローンチ後の独立sliceへ送る。
-- `474b0f3e` でE11実装側（設定・セーブ・表示・入力・正式外装/U-04・最小export回帰）は統合済み、`38d02325`で旧icon配布除外・version/ICNS・8状態同一条件証拠をremediationした。`c6eb9130` でLR-05のpreflight／process-group回収を統合し、`ec1157b6`で未説明ERROR/WARNING拒否とrunner自身SIGTERM時の回収・初回TERM送信のBaseException保護をremediationした。ただしこれはPre-RC、固定RC、Launch Gate、v1.0 releaseの完了ではない。
+- `474b0f3e` でE11実装側（設定・セーブ・表示・入力・正式外装/U-04・最小export回帰）は統合済み、`38d02325`で旧icon配布除外・version/ICNS・8状態同一条件証拠をremediationした。`c6eb9130` でLR-05のpreflight／process-group回収を統合し、`ec1157b6`で未説明ERROR/WARNING拒否とrunner自身SIGTERM時の回収・初回TERM送信のBaseException保護をremediation、`ba6050b9`で成果物envをpreflight子processとself-test内部fixtureから隔離した。ただしこれはPre-RC、固定RC、Launch Gate、v1.0 releaseの完了ではない。
 
 ## 2. リファクタ前ベースライン
 
@@ -121,7 +121,7 @@ namespace migratorはlockを持つが、通常のslot save / deleteはプロセ�
 
 優先度: **固定RC前／remediation・self-test確認済み**
 
-`c6eb9130` で、`release_verify` 本体のself-test、E11 probe harness、settings isolation self-testを通常のrelease verify本体の前段へ固定順で各1回直列接続した。どれかが失敗した場合は本体へ進まず、preflight前後のsource／manifest安定性を確認する。`ec1157b6` で、exit codeだけでなく未説明ERROR/WARNINGもpreflight失敗とし、timeoutや割り込み時はprocess-groupをTERM→KILLで回収する。runner自身のSIGTERM時も子process groupを回収し、初回TERM送信を含むcleanupをBaseException保護内で実行する。negative/interrupt fixtureと`python3 tools/release_verify_self_test.py`はexit 0、ただし固定RCの全runner実行と最終配布物verifyは未完である。
+`c6eb9130` で、`release_verify` 本体のself-test、E11 probe harness、settings isolation self-testを通常のrelease verify本体の前段へ固定順で各1回直列接続した。どれかが失敗した場合は本体へ進まず、preflight前後のsource／manifest安定性を確認する。`ec1157b6` で、exit codeだけでなく未説明ERROR/WARNINGもpreflight失敗とし、timeoutや割り込み時はprocess-groupをTERM→KILLで回収する。runner自身のSIGTERM時も子process groupを回収し、初回TERM送信を含むcleanupをBaseException保護内で実行する。`ba6050b9`で外側`TSURI_EXPORT_ARTIFACT_LOG`／`TSURI_EXPORT_VERIFY_LOG`をpreflight子processとself-test内部fixtureから隔離した。通常／bogus／既存形式poisoned env self-testはgreen、ただし固定RCの全runner実行と最終配布物verifyは未完である。
 
 ### LR-06: QA shell runtimeの共通化
 
@@ -149,7 +149,7 @@ pause menu、modal pause、cutscene pauseのいずれかを追加する前に、
 
 1. E11の実装側（INPUT-COMMON → EXTERIOR → U-04 → 最小export回帰）は完了済み。Pre-RCの最終文書・外部証拠・最終受入を完了する。
 2. LR-01のv1.0仕様判断は完了済みで、Gate充足済みとする。現行の共通通知＋操作成功と保存失敗の別経路＋終了時再試行＋港の保存失敗時遷移抑止をRC入力として扱い、`dirty` / `persisted` 契約は追加しない。
-3. LR-05のrelease preflight／process-group回収は`c6eb9130`で1コマンドへ接続し、`ec1157b6`で未説明ERROR/WARNING拒否とrunner自身SIGTERM時の回収をremediation済み。negative/interrupt fixtureを含むself-test exit 0を確認済み。
+3. LR-05のrelease preflight／process-group回収は`c6eb9130`で1コマンドへ接続し、`ec1157b6`で未説明ERROR/WARNING拒否とrunner自身SIGTERM時の回収を、`ba6050b9`で成果物env隔離をremediation済み。negative/interrupt fixtureと通常／bogus／既存形式poisoned envを含むself-test exit 0を確認済み。成果物env付きskeleton verifierはgreenだが`--rc`ではない。
 4. clean worktreeから固定RCを作り、release verifier、性能 / soak、3難易度通し確認を行う。
 
 ### ローンチ直後
@@ -184,7 +184,7 @@ pause menu、modal pause、cutscene pauseのいずれかを追加する前に、
 | 対象 | 結果 | 事実 |
 |---|---|---|
 | title exterior asset check / self-test | pass | source→product処理、self-test、title name/version/icon/splash/namespace/runtimeを確認 |
-| release verifier self-test | pass | `c6eb9130` のpreflight固定順、source／manifest安定性、process-group回収、atomic reportに加え、`ec1157b6` の未説明ERROR/WARNING拒否、runner自身SIGTERM、初回TERM送信のcleanupを自己検証 |
+| release verifier self-test | pass | `c6eb9130` のpreflight固定順、source／manifest安定性、process-group回収、atomic reportに加え、`ec1157b6` の未説明ERROR/WARNING拒否、runner自身SIGTERM、初回TERM送信のcleanup、`ba6050b9`の成果物env隔離を自己検証 |
 | E11 QA harness | pass | 13画面finding 0、baseline再現性、strict負fixture、release tests=47 |
 | settings isolation | pass | settings isolation self-test: ok |
 | export launch regression | pass | macOS Universal debug/release `.app`、create/reload/migration、bundle manifest 11件、PCK hash一致、source commit `474b0f3e201d...`。`38d02325`のfresh macOS release manifest/PCKは旧icon source/import/CTEX 0、新icon marker、ICNS、debug/release `CFBundleShortVersionString`/`CFBundleVersion`=1.0.0を確認 |
@@ -192,4 +192,10 @@ pause menu、modal pause、cutscene pauseのいずれかを追加する前に、
 | remediation review / targeted QA | pass | 独立review P0〜P3 0。save、title input、main navigation、targeted QA、validate、export green。初回Godot signal11 runは不採用、別fresh rootの成功runだけを採用 |
 | `git diff --check` | pass | exit 0 |
 
-この同期は、`0fcba1d5` のLR-01 v1.0保存結果契約、`c6eb9130` のLR-05、`474b0f3e` のE11外装/U-04、および`ec1157b6`／`38d02325`の最終remediationを実測可能な範囲で台帳へ反映するためのもの。Pre-RC、RIGHTS-01AのU-01/U-02/U-03/U-05/U-06/U-08、RIGHTS-01B/U-07、TARGET-01、Apple Developer Program加入・証明書・署名・公証・staple、固定RC全verify、性能/soak、9セル、DOCS-RELEASE最終close、itch.io配布は未完のまま管理する。
+### LR-05成果物env remediationの追補実測
+
+- 初回統合後attempt `a078bb14` はfresh export自体はPASSしたが、成果物env付きskeleton verifierがpreflight 1本目で停止した。外側`TSURI_EXPORT_ARTIFACT_LOG`／`TSURI_EXPORT_VERIFY_LOG`の内部fixture漏洩によるsource衝突と`KeyError: tests`を確認し、`/private/tmp/tsuri_release_verify_final_a078bb14_20260728_0100/release_verify_report.json`（status=failed、source/manifest stable）はPASS根拠に採用しない
+- `d6d2b771`（worker）→`ba6050b9`（main）で、outer本体は成果物envを消費したままpreflight子processから2変数を除去し、self-test直接起動時も内部fixtureへ漏らさない。fresh export `/private/tmp/tsuri_quest_umi_export_envfix_ba6050b9_20260728_0130` はsource tree `c6581fcaca9a1017a4f4bf3a30f94e34aaeef0ef`、release pack 1003、PCK hash `777a4b8f0c3084dd265c7041dddb140ce75798675435186952445ee283b7b15f`一致、artifact contract pass
+- 成果物env付きskeleton verifier `/private/tmp/tsuri_release_verify_envfix_ba6050b9_20260728_0130/release_verify_report.json` は`skeleton_passed`。preflight 3本全pass、validation pass、discovery 47、passed 45／covered_by_save_system_verify 1／pending_rc_evidence 1、export_evidence=consumed、source/manifest stable、未説明ERROR/WARNING 0、残留process 0。`--rc`ではなく、固定RC full verify、署名／公証／最終hash、RIGHTS-01B、性能/soak、9セル、最終ZIP、Pre-RC／RC／Launch Gate／releaseは未完
+
+この同期は、`0fcba1d5` のLR-01 v1.0保存結果契約、`c6eb9130` のLR-05、`474b0f3e` のE11外装/U-04、および`ec1157b6`／`38d02325`／`ba6050b9`の段階的remediationを実測可能な範囲で台帳へ反映するためのもの。Pre-RC、RIGHTS-01AのU-01/U-02/U-03/U-05/U-06/U-08、RIGHTS-01B/U-07、TARGET-01、Apple Developer Program加入・証明書・署名・公証・staple、固定RC全verify、性能/soak、9セル、DOCS-RELEASE最終close、itch.io配布は未完のまま管理する。
