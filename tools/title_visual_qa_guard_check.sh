@@ -27,6 +27,11 @@ ACTIVE_RUNNER_START_IDENTITY=""
 ACTIVE_RUNNER_COMMAND=""
 ACTIVE_RUNNER_PARENT_PID=""
 ACTIVE_RUNNER_PROCESS_GROUP=""
+RUNNER_SPAWN_IN_PROGRESS=0
+PENDING_GUARD_SIGNAL=""
+PENDING_GUARD_EXIT_CODE=""
+GUARD_INITIALIZATION_IN_PROGRESS=1
+RUNNER_CLEANUP_FAILED=0
 
 path_identity() {
   local target="$1"
@@ -98,17 +103,33 @@ terminate_active_runner() {
     fi
     kill -TERM "$process_id" 2>/dev/null || true
     local attempt
+    local identity_changed=0
+    local process_gone=0
     for attempt in {1..50}; do
       if ! kill -0 "$process_id" 2>/dev/null; then
+        process_gone=1
+        break
+      fi
+      if [[ -z "$(process_start_identity "$process_id" 2>/dev/null || true)" ]]; then
+        process_gone=1
         break
       fi
       if ! active_runner_matches "$process_id"; then
-        echo "active runnerのcleanup中にidentityが変化したためsignalを拒否しました: $process_id" >&2
+        if [[ -z "$(process_start_identity "$process_id" 2>/dev/null || true)" ]]; then
+          process_gone=1
+          break
+        fi
+        if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
+          echo "active runnerはTERM後にzombie化したため追加signalを拒否しました: $process_id" >&2
+          identity_changed=1
+          break
+        fi
+        echo "active runnerのcleanup中にidentityが変化したため追加signalを拒否しました: pid=$process_id start=$(process_start_identity "$process_id" 2>/dev/null || true) command=$(process_command "$process_id" 2>/dev/null || true) ppid=$(process_parent_pid "$process_id" 2>/dev/null || true) pgid=$(process_group_id "$process_id" 2>/dev/null || true) state=$(process_state "$process_id" 2>/dev/null || true)" >&2
         return 1
       fi
       sleep 0.02
     done
-    if kill -0 "$process_id" 2>/dev/null; then
+    if [[ "$identity_changed" == "0" && "$process_gone" == "0" ]] && kill -0 "$process_id" 2>/dev/null; then
       if ! active_runner_matches "$process_id"; then
         echo "active runnerのKILL前identity照合に失敗したためsignalを拒否しました: $process_id" >&2
         return 1
@@ -142,6 +163,10 @@ process_parent_pid() {
 
 process_group_id() {
   ps -ww -p "$1" -o pgid= | tr -d '[:space:]'
+}
+
+process_state() {
+  ps -ww -p "$1" -o state= | tr -d '[:space:]'
 }
 
 record_active_runner() {
@@ -179,7 +204,10 @@ cleanup_guard() {
   if [[ -n "$SYMLINK_PATH" ]]; then
     remove_owned_symlink "$SYMLINK_PATH" || status=1
   fi
-  if [[ "$runner_cleanup_ok" == "1" && -n "$RUN_ROOT" && -n "$RUN_ROOT_ID" ]]; then
+  if [[ "$RUNNER_CLEANUP_FAILED" == "1" ]]; then
+    status=125
+    echo "active runnerのprocess group cleanup失敗を検知したためrun root cleanupを保留します。" >&2
+  elif [[ "$runner_cleanup_ok" == "1" && -n "$RUN_ROOT" && -n "$RUN_ROOT_ID" ]]; then
     remove_owned_root "$RUN_ROOT" "$RUN_ROOT_ID" || status=1
   fi
   exit "$status"
@@ -188,6 +216,20 @@ cleanup_guard() {
 handle_guard_signal() {
   local signal_name="$1"
   local exit_code="$2"
+  if [[ "$RUNNER_SPAWN_IN_PROGRESS" == "1" ]]; then
+    if [[ -z "$PENDING_GUARD_SIGNAL" ]]; then
+      PENDING_GUARD_SIGNAL="$signal_name"
+      PENDING_GUARD_EXIT_CODE="$exit_code"
+    fi
+    return 0
+  fi
+  if [[ "$GUARD_INITIALIZATION_IN_PROGRESS" == "1" ]]; then
+    if [[ -z "$PENDING_GUARD_SIGNAL" ]]; then
+      PENDING_GUARD_SIGNAL="$signal_name"
+      PENDING_GUARD_EXIT_CODE="$exit_code"
+    fi
+    return 0
+  fi
   trap '' HUP INT TERM
   if ! terminate_active_runner "$ACTIVE_RUNNER_PID"; then
     echo "${signal_name}受信時のactive runner cleanupがidentity不一致で失敗しました。" >&2
@@ -213,6 +255,15 @@ SYMLINK_PATH="$(mktemp -d "$PRIVATE_TMP/${RUN_PREFIX}_link.XXXXXX")"
 SYMLINK_PATH_ID="$(path_identity "$SYMLINK_PATH")"
 rmdir -- "$SYMLINK_PATH"
 ln -s -- "$RUN_ROOT" "$SYMLINK_PATH"
+
+GUARD_INITIALIZATION_IN_PROGRESS=0
+if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
+  pending_signal="$PENDING_GUARD_SIGNAL"
+  pending_exit_code="$PENDING_GUARD_EXIT_CODE"
+  PENDING_GUARD_SIGNAL=""
+  PENDING_GUARD_EXIT_CODE=""
+  handle_guard_signal "$pending_signal" "$pending_exit_code"
+fi
 
 expect_rejected() {
   local candidate="$1"
@@ -257,12 +308,14 @@ run_bounded() {
   local label="$1"
   local log_path="$2"
   shift 2
+  RUNNER_SPAWN_IN_PROGRESS=1
   python3 "$COMMAND_RUNNER" run \
     --timeout-seconds "$COMMAND_TIMEOUT_SECONDS" \
     --term-grace-seconds "$TERM_GRACE_SECONDS" \
     --log "$log_path" -- "$@" &
   ACTIVE_RUNNER_PID=$!
   if ! record_active_runner; then
+    RUNNER_SPAWN_IN_PROGRESS=0
     echo "active runnerの起動identityを取得できませんでした。" >&2
     local identity_status=125
     if wait "$ACTIVE_RUNNER_PID"; then
@@ -271,7 +324,22 @@ run_bounded() {
       identity_status=$?
     fi
     clear_active_runner
+    if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
+      local pending_signal="$PENDING_GUARD_SIGNAL"
+      local pending_exit_code="$PENDING_GUARD_EXIT_CODE"
+      PENDING_GUARD_SIGNAL=""
+      PENDING_GUARD_EXIT_CODE=""
+      handle_guard_signal "$pending_signal" "$pending_exit_code"
+    fi
     return "$identity_status"
+  fi
+  RUNNER_SPAWN_IN_PROGRESS=0
+  if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
+    local pending_signal="$PENDING_GUARD_SIGNAL"
+    local pending_exit_code="$PENDING_GUARD_EXIT_CODE"
+    PENDING_GUARD_SIGNAL=""
+    PENDING_GUARD_EXIT_CODE=""
+    handle_guard_signal "$pending_signal" "$pending_exit_code"
   fi
   local status=0
   if wait "$ACTIVE_RUNNER_PID"; then
@@ -280,6 +348,10 @@ run_bounded() {
     status=$?
   fi
   clear_active_runner
+  if [[ "$status" -eq 125 ]]; then
+    RUNNER_CLEANUP_FAILED=1
+    echo "title visual QA guardの${label}がprocess group cleanup失敗(status=125)を返しました。run root cleanupを保留します。" >&2
+  fi
   if [[ "$status" -ne 0 ]]; then
     echo "title visual QA guardの${label}が失敗しました: status=$status" >&2
     if [[ -f "$log_path" && ! -L "$log_path" ]]; then

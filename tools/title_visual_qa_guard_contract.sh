@@ -10,6 +10,7 @@ EVENT_LOG="$CONTRACT_ROOT/fake-events.log"
 CONTRACT_ROOT_ID=""
 HANG_PID_PATH=""
 HANG_SWAP_TARGET=""
+HANG_SWAP_TARGET_ID=""
 ACTIVE_TEST_PIDS=()
 ACTIVE_TEST_START_IDENTITIES=()
 ACTIVE_TEST_COMMANDS=()
@@ -39,6 +40,10 @@ process_parent_pid() {
 
 process_group_id() {
   ps -ww -p "$1" -o pgid= | tr -d '[:space:]'
+}
+
+process_state() {
+  ps -ww -p "$1" -o state= | tr -d '[:space:]'
 }
 
 register_test_pid() {
@@ -84,18 +89,34 @@ terminate_test_pids() {
         continue
       fi
       kill -TERM "$process_id" 2>/dev/null || true
+      local identity_changed=0
+      local process_gone=0
       for attempt in {1..50}; do
         if ! kill -0 "$process_id" 2>/dev/null; then
+          process_gone=1
+          break
+        fi
+        if [[ -z "$(process_start_identity "$process_id" 2>/dev/null || true)" ]]; then
+          process_gone=1
           break
         fi
         if ! test_pid_matches "$index"; then
-          echo "contract childのcleanup中にidentityが変化したためsignalを拒否しました: $process_id" >&2
+          if [[ -z "$(process_start_identity "$process_id" 2>/dev/null || true)" ]]; then
+            process_gone=1
+            break
+          fi
+          if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
+            echo "contract childはTERM後にzombie化したため追加signalを拒否しました: $process_id" >&2
+            identity_changed=1
+            break
+          fi
+          echo "contract childのcleanup中にidentityが変化したため追加signalを拒否しました: $process_id" >&2
           status=1
           break
         fi
         sleep 0.02
       done
-      if kill -0 "$process_id" 2>/dev/null; then
+      if [[ "$identity_changed" == "0" && "$process_gone" == "0" ]] && kill -0 "$process_id" 2>/dev/null; then
         if test_pid_matches "$index"; then
           kill -KILL "$process_id" 2>/dev/null || true
         else
@@ -149,10 +170,26 @@ trap 'handle_contract_signal 130' INT
 trap 'handle_contract_signal 143' TERM
 CONTRACT_ROOT_ID="$(path_identity "$CONTRACT_ROOT")"
 
+SIGNAL_LAUNCHER="$CONTRACT_ROOT/signal_launcher"
+cat >"$SIGNAL_LAUNCHER" <<'SIGNAL_LAUNCHER'
+#!/usr/bin/env python3
+import os
+import signal
+import sys
+
+for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signal_number, signal.SIG_DFL)
+os.execv(sys.argv[1], sys.argv[1:])
+SIGNAL_LAUNCHER
+chmod +x "$SIGNAL_LAUNCHER"
+
 cat >"$FAKE_GODOT" <<'FAKE_GODOT'
 #!/usr/bin/env bash
 set -euo pipefail
 
+project_root="${TSURI_TITLE_GUARD_RUN_ROOT}/project"
+[[ ! -L "$project_root" && -f "$project_root/project.godot" ]]
+[[ "$*" == *"--path $project_root"* ]]
 printf '%s|%s|%s\n' "${HOME:-}" "${TSURI_TITLE_PREVIEW_OUT:-}" "$*" >>"$TSURI_TITLE_GUARD_FAKE_EVENT_LOG"
 
 if [[ "${TSURI_TITLE_GUARD_FAKE_HANG:-0}" == "1" ]]; then
@@ -218,12 +255,38 @@ assert_no_pngs() {
   fi
 }
 
-assert_no_generated_pngs() {
-  if find "$CONTRACT_ROOT" -type f -path '*/outputs/*.png' -print -quit | grep -q .; then
+assert_no_generated_pngs_in() {
+  local target="$1"
+  if find "$target" -type f -path '*/outputs/*.png' -print -quit | grep -q .; then
     echo "contract終了後に生成PNGが残っています。" >&2
-    find "$CONTRACT_ROOT" -type f -path '*/outputs/*.png' -print >&2
+    find "$target" -type f -path '*/outputs/*.png' -print >&2
     exit 1
   fi
+}
+
+assert_no_generated_pngs() {
+  assert_no_generated_pngs_in "$CONTRACT_ROOT"
+}
+
+remove_owned_swap_target() {
+  local target="$1"
+  local expected_identity="$2"
+  if [[ ! -e "$target" && ! -L "$target" ]]; then
+    return 0
+  fi
+  if [[ -L "$target" ]]; then
+    echo "退避run rootのsymlink差し替えを検出したため削除を拒否しました: $target" >&2
+    return 1
+  fi
+  if [[ ! -d "$target" || "$(path_identity "$target")" != "$expected_identity" ]]; then
+    echo "退避run rootのidentity差し替えを検出したため削除を拒否しました: $target" >&2
+    return 1
+  fi
+  local parent canonical_parent
+  parent="$(dirname "$target")"
+  canonical_parent="$(cd "$parent" && pwd -P)"
+  [[ "$canonical_parent" == "$CONTRACT_ROOT" ]]
+  rm -rf -- "$target"
 }
 
 run_success_case() {
@@ -294,6 +357,76 @@ fi
 assert_no_run_paths "$PARALLEL_ONE_PREFIX"
 assert_no_run_paths "$PARALLEL_TWO_PREFIX"
 assert_no_generated_pngs
+
+run_signal_case() {
+  local prefix="$1"
+  local signal_name="$2"
+  local expected_status="$3"
+  local ready="$CONTRACT_ROOT/${prefix}.ready"
+  local pid_path="$CONTRACT_ROOT/${prefix}.pid"
+  local marker="$CONTRACT_ROOT/${prefix}.marker"
+  local log_path="$CONTRACT_ROOT/${prefix}.log"
+  env -u TSURI_GODOT_HOME \
+    GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=0.1 \
+    TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" \
+    TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" TSURI_TITLE_GUARD_FAKE_MARKER="$marker" \
+    TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
+    "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
+  local guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then
+    echo "${signal_name} guardの起動identityを記録できません。" >&2
+    exit 1
+  fi
+  for _attempt in {1..100}; do
+    if [[ -f "$ready" && -s "$pid_path" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$ready" || ! -s "$pid_path" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "${signal_name} hang fixtureの準備に失敗しました。" >&2
+    exit 1
+  fi
+  if ! test_pid_matches 0; then
+    echo "${signal_name} guardのsignal前identity再照合に失敗しました。" >&2
+    exit 1
+  fi
+  kill -s "$signal_name" "$guard_pid"
+  local signal_status=0
+  if wait "$guard_pid"; then
+    signal_status=0
+  else
+    signal_status=$?
+  fi
+  clear_test_pids
+  if [[ "$signal_status" -ne "$expected_status" ]]; then
+    cat "$log_path" >&2
+    echo "${signal_name}の終了コードが不正です: $signal_status" >&2
+    exit 1
+  fi
+  local child_pid="$(cat "$pid_path")"
+  if kill -0 "$child_pid" 2>/dev/null; then
+    if ! register_test_pid "$child_pid"; then
+      echo "${signal_name}残存descendantのidentityを記録できません。" >&2
+      exit 1
+    fi
+    if ! terminate_test_pids; then
+      echo "${signal_name}残存descendantのcleanupに失敗しました。" >&2
+      exit 1
+    fi
+  fi
+  [[ ! -e "$marker" ]]
+  assert_no_run_paths "$prefix"
+  assert_no_generated_pngs
+}
+
+SIGNAL_HUP_PREFIX="tsuri_title_guard_contract_hup_${TOKEN}"
+SIGNAL_INT_PREFIX="tsuri_title_guard_contract_int_${TOKEN}"
+run_signal_case "$SIGNAL_HUP_PREFIX" HUP 129
+run_signal_case "$SIGNAL_INT_PREFIX" INT 130
 
 # 外部TERM: import中のTERM無視fakeとそのdescendantをrunner経由で回収する。
 HANG_READY="$CONTRACT_ROOT/hang-ready"
@@ -374,7 +507,11 @@ if [[ ! -d "$HANG_SWAP_TARGET" ]]; then
   echo "root差し替えfixtureの安全側残置が確認できません。" >&2
   exit 1
 fi
-rm -rf -- "$HANG_SWAP_TARGET"
+HANG_SWAP_TARGET_ID="$(path_identity "$HANG_SWAP_TARGET")"
+assert_no_generated_pngs_in "$HANG_SWAP_TARGET"
+if ! remove_owned_swap_target "$HANG_SWAP_TARGET" "$HANG_SWAP_TARGET_ID"; then
+  exit 1
+fi
 [[ ! -e "$HANG_SWAP_TARGET" ]]
 assert_no_pngs
 
