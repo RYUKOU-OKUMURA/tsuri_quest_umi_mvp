@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_boot_publish_contract.XXXXXX)"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
+source "$ROOT/tools/title_exterior_evidence_lock.sh"
 contract_id="${fixture_root##*/}"
 fake_bin="$fixture_root/bin"
 fake_home_a="$(mktemp -d /private/tmp/tsuri_title_exterior_boot_capture.contractA.XXXXXX)"
@@ -11,7 +13,7 @@ target="$fixture_root/2026-07-27_u04_boot_splash_runtime.png"
 tracked_target="$ROOT/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png"
 tracked_before="$(shasum -a 256 "$tracked_target" | awk '{print $1}')"
 cleanup() {
-	for path in "${source_a-}" "${source_b-}"; do
+	for path in "${source_a-}" "${source_b-}" "${barrier_source-}"; do
 		if [[ -n "$path" && -e "$path" ]]; then unlink "$path"; fi
 	done
 	for path in "$fake_home_a" "$fake_home_b"; do
@@ -94,6 +96,13 @@ if TSURI_BOOT_CAPTURE_HOME="$fake_home_a" TSURI_BOOT_CAPTURE_OUTPUT="$tracked_ta
 	echo "default boot capture accepted tracked output path" >&2
 	exit 1
 fi
+set +e
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=0 \
+	"$ROOT/tools/title_exterior_boot_publish.sh" "/private/tmp/tsuri_title_exterior_boot_splash.${suffix_a}.png" "$tracked_target" >"$fixture_root/canonical_rejected.log" 2>&1
+canonical_publish_status=$?
+set -e
+[[ "$canonical_publish_status" != "0" ]] || { echo "standalone canonical boot publish bypassed lock" >&2; exit 1; }
+test "$(shasum -a 256 "$tracked_target" | awk '{print $1}')" == "$tracked_before"
 
 printf 'old-evidence\n' > "$target"
 "$ROOT/tools/title_exterior_boot_publish.sh" \
@@ -114,4 +123,46 @@ if ! cmp -s "$target" "$source_a" && ! cmp -s "$target" "$source_b"; then
 fi
 unlink "$source_a"
 unlink "$source_b"
+
+# TOCTOU barrier: the old writer must not replace the canonical target after
+# its owner lock is released and a new owner publishes a complete target.
+barrier_source="/private/tmp/tsuri_title_exterior_boot_splash.${contract_id}.barrier.png"
+barrier_target="$fixture_root/2026-07-27_u04_boot_splash_runtime.png"
+barrier_marker="$fixture_root/barrier_before_replace.marker"
+barrier_gate="$fixture_root/barrier_before_replace.gate"
+: >"$barrier_gate"
+cp "$fixture_root/capture.png" "$barrier_source"
+printf 'old-boot-evidence\n' >"$barrier_target"
+acquire_title_exterior_evidence_lock
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+set +e
+TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_MARKER="$barrier_marker" \
+TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_GATE="$barrier_gate" \
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+  "$ROOT/tools/title_exterior_boot_publish.sh" "$barrier_source" "$barrier_target" >"$fixture_root/barrier_old.log" 2>&1 &
+barrier_old_pid=$!
+for _attempt in $(seq 1 300); do
+	[[ -e "$barrier_marker" ]] && break
+	sleep 0.05
+done
+[[ -e "$barrier_marker" ]] || { echo "boot publish barrier hook was not reached" >&2; kill -KILL "$barrier_old_pid" 2>/dev/null || true; wait "$barrier_old_pid" 2>/dev/null || true; exit 1; }
+release_title_exterior_evidence_lock
+(
+	unexport TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+	source "$ROOT/tools/title_exterior_evidence_lock.sh"
+	acquire_title_exterior_evidence_lock
+	printf 'new-boot-owner\n' >"$barrier_target"
+	release_title_exterior_evidence_lock
+) >"$fixture_root/barrier_new.log" 2>&1
+unlink "$barrier_gate"
+barrier_status=0
+wait "$barrier_old_pid" || barrier_status=$?
+set -e
+[[ "$barrier_status" == "125" ]] || { echo "boot publish barrier expected rc125, got $barrier_status" >&2; cat "$fixture_root/barrier_old.log" >&2; exit 1; }
+rg -q 'pause|lock|refused' "$fixture_root/barrier_old.log"
+rg -q '^new-boot-owner$' "$barrier_target"
+[[ -n "$(find "$fixture_root" -maxdepth 1 -name '.title_exterior_boot_publish.*' -print -quit)" ]] || { echo "boot publish lost stale temp recovery" >&2; exit 1; }
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "boot barrier left lock residue" >&2; exit 1; }
 echo "title_exterior_boot_publish_contract: parallel default isolation and atomic persist pass"

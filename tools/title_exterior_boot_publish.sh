@@ -40,6 +40,10 @@ target_parent="$(cd "$target_parent" && pwd -P)"
 }
 [[ -f "$source_path" && ! -L "$source_path" ]] || { echo "source is not a regular file" >&2; exit 1; }
 [[ ! -L "$target_path" ]] || { echo "target symlink is forbidden" >&2; exit 1; }
+if [[ "$target_path" == "$ROOT/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png" && -z "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" && "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" != "1" ]]; then
+	echo "boot publish requires the inherited U-04 evidence lock for the canonical target" >&2
+	exit 125
+fi
 assert_inherited_lock_owner || exit 125
 if [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" || "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" == "1" ]]; then
 	snapshot_title_exterior_evidence_lock || { echo "boot publish could not snapshot inherited evidence lock" >&2; exit 125; }

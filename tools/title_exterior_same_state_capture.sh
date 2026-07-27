@@ -32,6 +32,9 @@ esac
 pause_marker="${TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER:-}"
 pause_gate="${TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE:-}"
 pause_marker_created=0
+pause_marker_device_inode=""
+pause_marker_owner=""
+pause_marker_content=""
 validate_pause_path() {
 	local kind="$1" requested="$2" parent base canonical
 	[[ -n "$requested" ]] || return 0
@@ -89,7 +92,7 @@ transaction_targets+=(
 )
 
 rollback_transaction() {
-	local target target_base restore_tmp
+	local target target_base restore_tmp recovery_tmp
 	if [[ -z "$transaction_root" || ! -d "$transaction_root/backup" ]]; then
 		return 0
 	fi
@@ -109,6 +112,16 @@ rollback_transaction() {
 		target_base="${target##*/}"
 		restore_tmp="$(mktemp "${target%/*}/.u04_same_state_restore.XXXXXX")" || return 1
 		cp "$transaction_root/backup/$target_base" "$restore_tmp" || return 1
+		if ! lock_matches_snapshot; then
+			mkdir -p "$transaction_root/recovery"
+			recovery_tmp="$transaction_root/recovery/${target_base}.$$.restore"
+			if ! mv -f "$restore_tmp" "$recovery_tmp"; then
+				echo "same-state rollback lost staged recovery copy: $target" >&2
+				return 1
+			fi
+			echo "same-state rollback refused immediately before restore; retained staged recovery: $recovery_tmp" >&2
+			return 1
+		fi
 		mv -f "$restore_tmp" "$target" || return 1
 	done
 }
@@ -138,8 +151,16 @@ cleanup_capture() {
 	if [[ "$rollback_failed" != "1" && -n "$transaction_root" && -d "$transaction_root" ]]; then
 		find "$transaction_root" -depth -delete
 	fi
-	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" && -e "$pause_marker" && ! -L "$pause_marker" ]]; then
-		unlink "$pause_marker"
+	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" ]]; then
+		current_marker_device_inode="$(stat -f '%d:%i' "$pause_marker" 2>/dev/null || true)"
+		current_marker_owner="$(stat -f '%Su' "$pause_marker" 2>/dev/null || true)"
+		current_marker_content="$(cat "$pause_marker" 2>/dev/null || true)"
+		if [[ -f "$pause_marker" && ! -L "$pause_marker" && "$current_marker_device_inode" == "$pause_marker_device_inode" && "$current_marker_owner" == "$pause_marker_owner" && "$current_marker_content" == "$pause_marker_content" ]]; then
+			unlink "$pause_marker"
+		else
+			exit_status=125
+			echo "same-state pause marker ownership/content changed; refusing cleanup: $pause_marker" >&2
+		fi
 	fi
 	release_title_exterior_evidence_lock
 	trap - INT TERM
@@ -311,6 +332,9 @@ if [[ -n "$pause_marker" ]]; then
 	fi
 	unlink "$marker_tmp"
 	pause_marker_created=1
+	pause_marker_device_inode="$(stat -f '%d:%i' "$pause_marker")"
+	pause_marker_owner="$(stat -f '%Su' "$pause_marker")"
+	pause_marker_content="$$"
 	while [[ -e "$pause_gate" ]]; do
 		sleep 0.05
 	done

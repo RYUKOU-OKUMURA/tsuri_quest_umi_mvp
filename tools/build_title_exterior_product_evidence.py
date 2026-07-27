@@ -71,11 +71,16 @@ def _lock_snapshot() -> dict[str, object] | None:
 def _assert_lock_snapshot(snapshot: dict[str, object] | None) -> None:
     if snapshot is None:
         return
-    _assert_inherited_lock_owner()
-    lock_path = snapshot["lock_path"]
-    token_path = snapshot["token_path"]
-    if lock_path.stat().st_ino != snapshot["inode"] or token_path.stat().st_ino != snapshot["token_inode"]:
-        raise RuntimeError("inherited evidence lock identity changed before product publish")
+    try:
+        _assert_inherited_lock_owner()
+        lock_path = snapshot["lock_path"]
+        token_path = snapshot["token_path"]
+        if lock_path.stat().st_ino != snapshot["inode"] or token_path.stat().st_ino != snapshot["token_inode"]:
+            raise RuntimeError("inherited evidence lock identity changed before product publish")
+    except (OSError, RuntimeError) as error:
+        if "product publish" in str(error):
+            raise
+        raise RuntimeError("inherited evidence lock became unavailable before product publish") from error
 
 
 def _pause_before_replace() -> None:
@@ -110,6 +115,9 @@ def main() -> int:
         return 2
     lock_snapshot = _lock_snapshot()
     evidence_dir = Path(sys.argv[1]).resolve()
+    canonical_evidence_dir = (ROOT / "docs/qa/evidence/title").resolve()
+    if evidence_dir == canonical_evidence_dir and lock_snapshot is None:
+        raise RuntimeError("product evidence requires the inherited U-04 evidence lock for the canonical directory")
     evidence_dir.mkdir(parents=True, exist_ok=True)
     with Image.open(ICON) as opened_icon:
         icon = opened_icon.convert("RGB")

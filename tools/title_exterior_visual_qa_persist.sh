@@ -20,6 +20,9 @@ managed_child_log=""
 managed_direct_root_fixture=0
 PERSIST_RUNNER_TERM_GRACE_SECONDS=4
 PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS=120
+managed_spawn_in_progress=0
+managed_clear_in_progress=0
+managed_signal_pending=0
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 persist_tracked_paths=()
 for state in "${states[@]}"; do
@@ -80,7 +83,7 @@ snapshot_persist_evidence() {
 }
 
 restore_persist_evidence() {
-  local target target_dir target_base backup_path restore_tmp
+  local target target_dir target_base backup_path restore_tmp recovery_tmp
   if [[ "${TSURI_TITLE_EXTERIOR_RESTORE_FAIL:-0}" == "1" ]]; then
     echo "injected persist evidence restore failure" >&2
     return 1
@@ -100,6 +103,22 @@ restore_persist_evidence() {
     if ! cp "$backup_path" "$restore_tmp"; then
       echo "persist evidence restore could not copy backup: $target" >&2
       [[ -e "$restore_tmp" && ! -L "$restore_tmp" ]] && unlink "$restore_tmp"
+      return 1
+    fi
+    if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "restore_barrier" && "$target" == "${persist_tracked_paths[0]}" ]]; then
+      barrier_marker="${TSURI_PERSIST_CONTRACT_RESTORE_MARKER:?}"
+      barrier_gate="${TSURI_PERSIST_CONTRACT_RESTORE_GATE:?}"
+      ( set -o noclobber; : >"$barrier_marker" ) || return 1
+      while [[ -e "$barrier_gate" || -L "$barrier_gate" ]]; do sleep 0.05; done
+    fi
+    if ! lock_matches_snapshot; then
+      mkdir -p "$persist_backup_root/recovery"
+      recovery_tmp="$persist_backup_root/recovery/${target_base}.$$.restore"
+      if ! mv -f "$restore_tmp" "$recovery_tmp"; then
+        echo "persist evidence restore could not retain staged recovery copy: $target" >&2
+        return 1
+      fi
+      echo "persist evidence restore refused immediately before replace; retained staged recovery: $recovery_tmp" >&2
       return 1
     fi
     if ! mv -f "$restore_tmp" "$target"; then
@@ -282,13 +301,23 @@ kill_verified_managed_processes() {
 }
 
 managed_process_identity_state() {
-	local index="$1" pid
+	local index="$1" pid process_state
 	pid="${managed_snapshot_pids[$index]}"
 	if ! kill -0 "$pid" 2>/dev/null; then
 		return 1
 	fi
 	if snapshot_process_identity_is_owned "$index"; then
 		return 0
+	fi
+	# ps/ancestry reads can race with a short-lived child exiting. Recheck the
+	# process after the failed identity read; only a confirmed gone/zombie PID
+	# is gone. A live non-zombie mismatch remains state=2 and is never killed.
+	if ! kill -0 "$pid" 2>/dev/null; then
+		return 1
+	fi
+	process_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+	if [[ "$process_state" == Z* ]]; then
+		return 1
 	fi
 	return 2
 }
@@ -399,7 +428,7 @@ terminate_managed_child() {
 }
 
 run_managed() {
-	local child_status=0 child_log_dir
+	local child_status=0 child_log_dir pending_signal=0
 	child_log_dir="${TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR:-/private/tmp}"
 	[[ -d "$child_log_dir" && ! -L "$child_log_dir" ]] || {
 		echo "persist child log directory must be a physical directory: $child_log_dir" >&2
@@ -411,16 +440,27 @@ run_managed() {
 	if [[ -n "${TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD:-}" ]]; then
 		printf '%s\n' "$managed_child_log" >>"$TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD"
 	fi
+	managed_spawn_in_progress=1
 	python3 "$ROOT/tools/export_command_runner.py" run \
 	    --timeout-seconds "${TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS:-1800}" \
 	    --term-grace-seconds "$PERSIST_RUNNER_TERM_GRACE_SECONDS" \
     --log "$managed_child_log" --echo -- "$@" &
-  managed_child_pid=$!
+	  managed_child_pid=$!
+	managed_spawn_in_progress=0
+	if [[ "$managed_signal_pending" != "0" ]]; then
+		pending_signal="$managed_signal_pending"
+		if [[ -n "$managed_child_pid" ]]; then
+			kill -TERM "$managed_child_pid" 2>/dev/null || true
+		else
+			child_status=125
+		fi
+	fi
   if wait "$managed_child_pid"; then
     child_status=0
   else
     child_status=$?
   fi
+	managed_clear_in_progress=1
 	managed_child_pid=""
 	managed_snapshot_pids=()
 	managed_snapshot_ppids=()
@@ -430,7 +470,15 @@ run_managed() {
 	if [[ -n "$managed_child_log" && -e "$managed_child_log" ]]; then
     unlink "$managed_child_log"
   fi
-  managed_child_log=""
+	managed_child_log=""
+	managed_clear_in_progress=0
+	if [[ "$pending_signal" == "0" && "$managed_signal_pending" != "0" ]]; then
+		pending_signal="$managed_signal_pending"
+	fi
+	managed_signal_pending=0
+	if [[ "$pending_signal" != "0" ]]; then
+		return "$pending_signal"
+	fi
 	return "$child_status"
 }
 
@@ -543,7 +591,7 @@ PY
 	fi
 	# Hold signals during the only unsafe window: before the direct child has
 	# a complete PID/start/command/pgid/ppid snapshot.
-	trap '' INT TERM
+	trap '' HUP INT TERM
 	"$reuse_python_executable" "$reuse_script" "$reuse_marker" "$reuse_pid_file" "$reuse_identity_ready" "$reuse_early_term" &
 	reuse_child_pid=$!
 	reuse_child_start="$(process_start_identity "$reuse_child_pid")"
@@ -734,38 +782,82 @@ cleanup_persist_qa() {
 		echo "persist cleanup failed; preserving recovery backup root: $persist_backup_root" >&2
 	fi
 	release_title_exterior_evidence_lock
-	trap - INT TERM
+	trap - HUP INT TERM
 	exit "$exit_status"
 }
 trap cleanup_persist_qa EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+persist_signal() {
+	local signal_name="$1"
+	case "$signal_name" in
+		HUP) managed_signal_pending=129 ;;
+		INT) managed_signal_pending=130 ;;
+		TERM) managed_signal_pending=143 ;;
+		*) managed_signal_pending=125 ;;
+	esac
+	if [[ "$managed_spawn_in_progress" == "1" || "$managed_clear_in_progress" == "1" ]]; then
+		return 0
+	fi
+	exit "$managed_signal_pending"
+}
+trap 'persist_signal HUP' HUP
+trap 'persist_signal INT' INT
+trap 'persist_signal TERM' TERM
 
 # Contract-only path: exercise the real persist cleanup trap when a live child
 # has an unverifiable identity.  The recovery artifacts are supplied by the
 # fixture so the production cleanup must retain them and release only its own
 # lock; it must not silently restore or delete canonical evidence.
 if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "identity_mismatch_cleanup" ]]; then
-	identity_cleanup_home="${TSURI_PERSIST_CONTRACT_BOOT_HOME:?}"
+	identity_cleanup_root="${TSURI_PERSIST_CONTRACT_ROOT:?}"
+	[[ -d "$identity_cleanup_root" && ! -L "$identity_cleanup_root" ]] || exit 125
+	identity_cleanup_root="$(cd "$identity_cleanup_root" && pwd -P)"
+	case "$identity_cleanup_root" in /private/tmp/tsuri_title_*) ;; *) echo "identity cleanup root is outside private tmp" >&2; exit 125;; esac
+	[[ "$(stat -f '%Su' "$identity_cleanup_root")" == "$(id -un)" ]] || exit 125
+	identity_cleanup_home="$identity_cleanup_root/boot_home"
+	boot_output="$identity_cleanup_root/boot_output"
+	boot_log="$identity_cleanup_root/boot_log"
+	persist_backup_root="$identity_cleanup_root/backup"
+	managed_child_log="$identity_cleanup_root/child.log"
+	identity_cleanup_pid_file="$identity_cleanup_root/child.pid"
+	python3 - "$identity_cleanup_root" <<'PY'
+import os
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for dirname in ("boot_home", "backup"):
+    path = root / dirname
+    if path.exists() or path.is_symlink():
+        raise SystemExit(f"identity cleanup fixture path already exists: {path}")
+    path.mkdir(mode=0o700)
+for name, data in (("boot_output", b"boot output retained\n"), ("boot_log", b"boot log retained\n"), ("child.log", b"child diagnostic retained\n"), ("backup/marker", b"backup retained\n")):
+    path = root / name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+PY
+	identity_cleanup_home="$identity_cleanup_root/boot_home"
 	boot_home="$identity_cleanup_home"
-	boot_output="${TSURI_PERSIST_CONTRACT_BOOT_OUTPUT:?}"
-	boot_log="${TSURI_PERSIST_CONTRACT_BOOT_LOG:?}"
-	persist_backup_root="${TSURI_PERSIST_CONTRACT_BACKUP_ROOT:?}"
-	[[ -d "$boot_home" && ! -L "$boot_home" && -d "$persist_backup_root" && ! -L "$persist_backup_root" ]] || exit 125
-	printf 'boot output retained\n' >"$boot_output"
-	printf 'boot log retained\n' >"$boot_log"
-	printf 'backup retained\n' >"$persist_backup_root/marker"
 	persist_backup_ready=1
 	acquire_title_exterior_evidence_lock
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
 	managed_direct_root_fixture=1
-	managed_child_log="${TSURI_PERSIST_CONTRACT_CHILD_LOG:?}"
-	printf 'child diagnostic retained\n' >"$managed_child_log"
 	/bin/sleep 60 &
 	managed_child_pid=$!
-	printf '%s\n' "$managed_child_pid" >"${TSURI_PERSIST_CONTRACT_CHILD_PID:?}"
+	python3 - "$identity_cleanup_pid_file" "$managed_child_pid" <<'PY'
+import os, sys
+path, pid = sys.argv[1:]
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+fd = os.open(path, flags, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as stream:
+    stream.write(pid + "\n")
+PY
 	collect_managed_descendants
 	[[ "${#managed_snapshot_pids[@]}" -ge 1 ]] || exit 125
 	managed_snapshot_starts[0]='forced-unverified-start-identity'
@@ -784,9 +876,13 @@ acquire_title_exterior_evidence_lock
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+snapshot_title_exterior_evidence_lock || {
+	echo "persist could not snapshot evidence lock identity" >&2
+	exit 125
+}
 assert_inherited_publish_lock() {
-	lock_matches_owner || {
-		echo "persist publish refused: inherited evidence lock owner/token is no longer valid" >&2
+	lock_matches_snapshot || {
+		echo "persist publish refused: evidence lock owner/token/inode is no longer valid" >&2
 		return 1
 	}
 }

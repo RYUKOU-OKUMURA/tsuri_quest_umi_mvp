@@ -232,6 +232,10 @@ release_title_exterior_evidence_lock
 	wait "$late_writer_pid" 2>/dev/null || true
 	exit 1
 }
+# Replace the owned marker while the child is paused. Cleanup must detect the
+# inode/content change and leave this unrelated sentinel untouched.
+unlink "$late_pause_marker"
+printf 'replacement-sentinel\n' >"$late_pause_marker"
 unlink "$late_pause_gate"
 late_writer_status=0
 wait "$late_writer_pid" || late_writer_status=$?
@@ -241,6 +245,7 @@ set -e
 	exit 1
 }
 rg -q 'inherited evidence lock owner/token is no longer valid|publish refused' "$fixture_root/late_writer.log"
+rg -q '^replacement-sentinel$' "$late_pause_marker"
 for target in "${tracked_paths[@]}"; do
 	shasum -a 256 "$target"
 done >"$fixture_root/late_after_hashes.txt"
@@ -257,6 +262,13 @@ cmp -s "$late_before_hashes" "$fixture_root/late_after_hashes.txt"
 conflict_pause_marker="$fixture_root/conflict_pause_marker"
 conflict_pause_gate="$fixture_root/conflict_pause_gate"
 : >"$conflict_pause_gate"
+conflict_baseline_dir="$fixture_root/conflict_baseline"
+mkdir -p "$conflict_baseline_dir"
+for target in "${tracked_paths[@]}"; do
+	cp "$target" "$conflict_baseline_dir/${target##*/}"
+done
+conflict_before_baseline_hashes="$fixture_root/conflict_baseline_hashes.txt"
+for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done >"$conflict_before_baseline_hashes"
 conflict_before_new_owner="$fixture_root/conflict_new_owner_hashes.txt"
 acquire_title_exterior_evidence_lock
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
@@ -277,9 +289,16 @@ done
 release_title_exterior_evidence_lock
 conflict_new_owner_log="$fixture_root/conflict_new_owner.log"
 (
-	unexport TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+	set -euo pipefail
+	unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
 	source "$ROOT/tools/title_exterior_evidence_lock.sh"
 	acquire_title_exterior_evidence_lock
+	snapshot_title_exterior_evidence_lock
+	lock_matches_snapshot
+	printf 'owner_pid=%s\nowner_token=%s\nlock_inode=%s\ntoken_inode=%s\n' \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" \
+		>"$fixture_root/conflict_new_owner_identity.txt"
 	for target in "${tracked_paths[@]}"; do
 		printf 'new-owner-publish\n' >"$target"
 	done
@@ -308,7 +327,20 @@ conflict_recovery_root="$(rg -o '/private/tmp/[^ ]+' "$fixture_root/conflict_old
 	echo "stale rollback recovery backup is incomplete" >&2
 	exit 1
 }
+for target in "${tracked_paths[@]}"; do
+	cmp -s "$conflict_baseline_dir/${target##*/}" "$conflict_recovery_root/backup/${target##*/}" || {
+		echo "stale rollback recovery backup differs from pre-conflict bytes: $target" >&2
+		exit 1
+	}
+done
+[[ -s "$fixture_root/conflict_new_owner_identity.txt" ]] || { echo "new owner identity marker missing" >&2; exit 1; }
 [[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "stale rollback fixture left lock residue" >&2; exit 1; }
+# Restore only this disposable worktree's evidence before the independent
+# failure/provenance cases; the main checkout remains read-only throughout.
+acquire_title_exterior_evidence_lock
+lock_matches_owner
+git -C "$mutation_worktree" restore -- docs/qa/evidence/title
+release_title_exterior_evidence_lock
 
 # Positive provenance fixture: run the real helper in a clean temporary
 # worktree, then inspect the manifest it actually emitted.

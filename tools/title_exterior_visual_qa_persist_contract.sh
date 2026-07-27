@@ -472,6 +472,10 @@ if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_io_failure ]]; then
   echo 'intentional restore I/O failure after target mutation' >&2
   exit 41
 fi
+if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_barrier ]]; then
+  printf 'restore-barrier-same-state-failure\n' >&2
+  exit 41
+fi
 if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == nested_hang ]]; then
   python3 "$TSURI_PERSIST_CONTRACT_RUNNER" run \
     --timeout-seconds 30 --term-grace-seconds 1 --log "$TSURI_PERSIST_CONTRACT_INNER_LOG" -- \
@@ -753,6 +757,61 @@ for target in "${tracked_paths[@]}"; do
   shasum -a 256 "$target"
 done >"$hashes_after"
 cmp -s "$hashes_before" "$hashes_after"
+
+# Outer restore race: pause the real persist cleanup after it stages the first
+# restore, invalidate only this fixture lock, publish all 35 targets as a new
+# owner, and ensure the old cleanup returns 125 without clobbering that batch.
+outer_conflict_backup_parent="$fixture_root/outer_conflict_backups"
+outer_conflict_marker="$fixture_root/outer_conflict_restore.marker"
+outer_conflict_gate="$fixture_root/outer_conflict_restore.gate"
+outer_conflict_baseline="$fixture_root/outer_conflict_baseline"
+mkdir -p "$outer_conflict_backup_parent" "$outer_conflict_baseline"
+for target in "${tracked_paths[@]}"; do cp "$target" "$outer_conflict_baseline/${target##*/}"; done
+: >"$outer_conflict_gate"
+set +e
+TSURI_PERSIST_CONTRACT_MODE=restore_barrier \
+TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
+TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/outer_conflict_same_state.marker" \
+TSURI_PERSIST_CONTRACT_RESTORE_MARKER="$outer_conflict_marker" \
+TSURI_PERSIST_CONTRACT_RESTORE_GATE="$outer_conflict_gate" \
+TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/outer_conflict_live.marker" \
+TSURI_PERSIST_CONTRACT_PRODUCT_MARKER="$fixture_root/outer_conflict_product.marker" \
+TSURI_PERSIST_CONTRACT_PROCESSOR_MARKER="$fixture_root/outer_conflict_processor.marker" \
+TSURI_TITLE_EXTERIOR_BACKUP_PARENT="$outer_conflict_backup_parent" \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/outer_conflict_old.log" 2>&1 &
+outer_conflict_old_pid=$!
+for _attempt in $(seq 1 300); do
+  [[ -e "$outer_conflict_marker" ]] && break
+  sleep 0.05
+done
+[[ -e "$outer_conflict_marker" ]] || { echo "outer restore barrier hook was not reached" >&2; kill -KILL "$outer_conflict_old_pid" 2>/dev/null || true; wait "$outer_conflict_old_pid" 2>/dev/null || true; exit 1; }
+[[ -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "outer restore barrier had no old owner lock" >&2; exit 1; }
+unlink "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
+unlink "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token"
+(
+  set -euo pipefail
+  unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+  source "$fixture_tools/title_exterior_evidence_lock.sh"
+  acquire_title_exterior_evidence_lock
+  snapshot_title_exterior_evidence_lock
+  lock_matches_snapshot
+  for target in "${tracked_paths[@]}"; do printf 'new-owner-persist\n' >"$target"; done
+  for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done >"$fixture_root/outer_conflict_new_hashes.txt"
+  release_title_exterior_evidence_lock
+) >"$fixture_root/outer_conflict_new.log" 2>&1
+unlink "$outer_conflict_gate"
+outer_conflict_status=0
+wait "$outer_conflict_old_pid" || outer_conflict_status=$?
+set -e
+[[ "$outer_conflict_status" == "125" ]] || { echo "outer restore conflict expected rc125, got $outer_conflict_status" >&2; cat "$fixture_root/outer_conflict_old.log" >&2; exit 1; }
+rg -q 'restore refused|owner/token/inode' "$fixture_root/outer_conflict_old.log"
+for target in "${tracked_paths[@]}"; do rg -q '^new-owner-persist$' "$target" || { echo "outer restore clobbered new owner: $target" >&2; exit 1; }; done
+cmp -s "$fixture_root/outer_conflict_new_hashes.txt" <(for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done)
+outer_conflict_backup_root="$(find "$outer_conflict_backup_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_visual_qa_persist_backup.*' -print | sort | tail -1)"
+[[ -d "$outer_conflict_backup_root" && "$(find "$outer_conflict_backup_root" -maxdepth 1 -type f | wc -l | tr -d ' ')" == "35" ]] || { echo "outer restore did not retain complete backup" >&2; exit 1; }
+for target in "${tracked_paths[@]}"; do cmp -s "$outer_conflict_baseline/${target##*/}" "$outer_conflict_backup_root/${target##*/}" || { echo "outer backup differs from old bytes: $target" >&2; exit 1; }; done
+[[ -n "$(find "$outer_conflict_backup_root" -mindepth 2 -type f -print -quit)" ]] || { echo "outer restore did not retain staged recovery temp" >&2; exit 1; }
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "outer restore conflict left lock residue" >&2; exit 1; }
 
 # The fake same-state cases above do not create real transaction roots. This
 # fixture uses a clean detached worktree and the checked-in helper itself,
@@ -1502,6 +1561,127 @@ rg -q 'identity mismatch tri-state refused cleanup' "$fixture_root/identity_mism
 [[ -f "$identity_mismatch_dir/recovery/backup.marker" && -s "$identity_mismatch_dir/recovery/backup.marker" ]] || exit 1
 [[ -f "$identity_mismatch_dir/recovery/observed.marker" ]] || exit 1
 find "$identity_mismatch_dir" -depth -delete
+
+# The contract-only recovery branch accepts one owned run root and fixed
+# basenames only. Pre-existing regular and symlink entries must be rejected
+# without following or truncating them.
+for identity_negative_kind in regular symlink; do
+  identity_negative_root="$fixture_root/identity_cleanup_negative_${identity_negative_kind}"
+  mkdir -p "$identity_negative_root"
+  identity_negative_sentinel="$fixture_root/identity_negative_${identity_negative_kind}.sentinel"
+  printf 'sentinel-before\n' >"$identity_negative_sentinel"
+  if [[ "$identity_negative_kind" == regular ]]; then
+    printf 'preexisting-regular\n' >"$identity_negative_root/boot_output"
+  else
+    ln -s "$identity_negative_sentinel" "$identity_negative_root/boot_output"
+  fi
+  set +e
+  TSURI_PERSIST_CONTRACT_MODE=identity_mismatch_cleanup \
+  TSURI_PERSIST_CONTRACT_ROOT="$identity_negative_root" \
+  TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+    "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/identity_negative_${identity_negative_kind}.log" 2>&1
+  identity_negative_status=$?
+  set -e
+  [[ "$identity_negative_status" == "125" ]] || { echo "identity cleanup $identity_negative_kind negative expected rc125" >&2; exit 1; }
+  if [[ "$identity_negative_kind" == regular ]]; then
+    rg -q '^preexisting-regular$' "$identity_negative_root/boot_output"
+  else
+    [[ -L "$identity_negative_root/boot_output" ]] && cmp -s "$identity_negative_sentinel" "$identity_negative_root/boot_output"
+  fi
+done
+
+# Product writer TOCTOU barrier: the real product evidence builder must stage
+# its PNG, revalidate the inherited lock immediately before replace, and retain
+# the staged temp when a new owner publishes during the pause.
+product_barrier_dir="$fixture_root/product_barrier_evidence"
+product_barrier_marker="$fixture_root/product_before_replace.marker"
+product_barrier_gate="$fixture_root/product_before_replace.gate"
+mkdir -p "$product_barrier_dir"
+cp "$ROOT/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png" "$product_barrier_dir/2026-07-27_u04_boot_splash_runtime.png"
+printf 'old-product-evidence\n' >"$product_barrier_dir/2026-07-27_u04_product_icon_shrink.png"
+: >"$product_barrier_gate"
+unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+acquire_title_exterior_evidence_lock
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+set +e
+TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_MARKER="$product_barrier_marker" \
+TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_GATE="$product_barrier_gate" \
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+  python3 "$ROOT/tools/build_title_exterior_product_evidence.py" "$product_barrier_dir" >"$fixture_root/product_barrier_old.log" 2>&1 &
+product_barrier_pid=$!
+for _attempt in $(seq 1 300); do
+  [[ -e "$product_barrier_marker" ]] && break
+  sleep 0.05
+done
+[[ -e "$product_barrier_marker" ]] || { echo "product publish barrier hook was not reached" >&2; kill -KILL "$product_barrier_pid" 2>/dev/null || true; wait "$product_barrier_pid" 2>/dev/null || true; exit 1; }
+release_title_exterior_evidence_lock
+(
+  unexport TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+  source "$ROOT/tools/title_exterior_evidence_lock.sh"
+  acquire_title_exterior_evidence_lock
+  printf 'new-product-owner\n' >"$product_barrier_dir/2026-07-27_u04_product_icon_shrink.png"
+  release_title_exterior_evidence_lock
+) >"$fixture_root/product_barrier_new.log" 2>&1
+unlink "$product_barrier_gate"
+product_barrier_status=0
+wait "$product_barrier_pid" || product_barrier_status=$?
+set -e
+[[ "$product_barrier_status" != "0" ]] || { echo "product publish barrier unexpectedly succeeded" >&2; exit 1; }
+rg -q 'lock|identity|publish' "$fixture_root/product_barrier_old.log"
+rg -q '^new-product-owner$' "$product_barrier_dir/2026-07-27_u04_product_icon_shrink.png"
+[[ -n "$(find "$product_barrier_dir" -maxdepth 1 -name '.title_exterior_product_shrink.*' -print -quit)" ]] || { echo "product publish lost stale temp recovery" >&2; exit 1; }
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "product barrier left lock residue" >&2; exit 1; }
+unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+canonical_product_hash_before="$(shasum -a 256 "$ROOT/docs/qa/evidence/title/2026-07-27_u04_product_icon_shrink.png" | awk '{print $1}')"
+set +e
+python3 "$ROOT/tools/build_title_exterior_product_evidence.py" "$ROOT/docs/qa/evidence/title" >"$fixture_root/canonical_product_rejected.log" 2>&1
+canonical_product_status=$?
+set -e
+[[ "$canonical_product_status" != "0" ]] || { echo "standalone canonical product evidence bypassed lock" >&2; exit 1; }
+test "$(shasum -a 256 "$ROOT/docs/qa/evidence/title/2026-07-27_u04_product_icon_shrink.png" | awk '{print $1}')" == "$canonical_product_hash_before"
+
+# Exercise the production cleanup trap, rather than terminate_managed_child in
+# isolation. An identity-mismatched live child must retain every diagnostic
+# artifact and recovery backup, return 125, and release only its own lock.
+identity_cleanup_root="$fixture_root/identity_cleanup_root"
+mkdir -p "$identity_cleanup_root"
+printf 'canonical identity-cleanup baseline\n' >"$fixture_root/identity_cleanup_canonical.marker"
+identity_cleanup_before_hashes="$fixture_root/identity_cleanup_before_hashes.txt"
+for target in "${tracked_paths[@]}"; do
+  shasum -a 256 "$target"
+done >"$identity_cleanup_before_hashes"
+unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+set +e
+TSURI_PERSIST_CONTRACT_MODE=identity_mismatch_cleanup \
+TSURI_PERSIST_CONTRACT_ROOT="$identity_cleanup_root" \
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/identity_cleanup.log" 2>&1
+identity_cleanup_status=$?
+set -e
+[[ "$identity_cleanup_status" == "125" ]] || { echo "real identity cleanup expected rc125, got $identity_cleanup_status" >&2; cat "$fixture_root/identity_cleanup.log" >&2; exit 1; }
+rg -q 'preserving boot capture artifacts|preserving recovery backup root' "$fixture_root/identity_cleanup.log"
+identity_cleanup_home="$identity_cleanup_root/boot_home"
+identity_cleanup_output="$identity_cleanup_root/boot_output"
+identity_cleanup_log="$identity_cleanup_root/boot_log"
+identity_cleanup_backup="$identity_cleanup_root/backup"
+identity_cleanup_child_log="$identity_cleanup_root/child.log"
+identity_cleanup_pid_file="$identity_cleanup_root/child.pid"
+[[ -s "$identity_cleanup_pid_file" ]] || { echo "real identity cleanup did not record child PID" >&2; exit 1; }
+identity_cleanup_pid="$(<"$identity_cleanup_pid_file")"
+[[ "$identity_cleanup_pid" =~ ^[0-9]+$ ]] && kill -0 "$identity_cleanup_pid" 2>/dev/null || { echo "identity cleanup child was not retained for verified recovery" >&2; exit 1; }
+[[ -s "$identity_cleanup_child_log" && -s "$identity_cleanup_output" && -s "$identity_cleanup_log" && -d "$identity_cleanup_home" && -s "$identity_cleanup_backup/marker" ]] || {
+  echo "real identity cleanup did not retain all recovery artifacts" >&2
+  exit 1
+}
+for target in "${tracked_paths[@]}"; do
+  shasum -a 256 "$target"
+done >"$fixture_root/identity_cleanup_after_hashes.txt"
+cmp -s "$identity_cleanup_before_hashes" "$fixture_root/identity_cleanup_after_hashes.txt"
+kill -KILL "$identity_cleanup_pid" 2>/dev/null || true
+wait "$identity_cleanup_pid" 2>/dev/null || true
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "identity cleanup released a lock it did not own or left residue" >&2; exit 1; }
 
 # Terminate this contract itself while its nested supervisor fixture is live.
 # The child owns its exact root and PID files; no process-name or global /tmp
