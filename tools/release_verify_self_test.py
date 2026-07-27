@@ -1213,8 +1213,11 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     export_warning = "WARNING: 2 ObjectDB instances were leaked at exit (run with `--verbose` for details)."
     run_log.write_text(f"{export_warning}\nGodot: 4.7.rc.official.fixture\nTemplate: 4.7.rc ({template})\nArtifact hashes: {artifact_log.resolve()}\nexport_launch_verify: PASS\n")
     old_env = os.environ.copy()
+    # positive fixtureへ外部のmutation knobを漏らさず、negative区間だけ明示的に有効化する。
+    os.environ.pop("MUTATE_RC_ARTIFACT", None)
     os.environ.update(GODOT_BIN=str(fake), TSURI_EXPORT_ARTIFACT_LOG=str(artifact_log), TSURI_EXPORT_VERIFY_LOG=str(run_log))
     try:
+        assert "MUTATE_RC_ARTIFACT" not in os.environ
         with mock.patch("release_verify.Path.home", return_value=template_home):
             positive_rc = main(["--root", str(fixture), "--output-dir", str(evidence / "positive_out"), "--rc"], _run_preflight=False)
         positive_report = json.loads((evidence / "positive_out/release_verify_report.json").read_text())
