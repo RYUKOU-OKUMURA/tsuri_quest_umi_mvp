@@ -53,11 +53,11 @@ CLAUDE.md
 .godot/（Godotが生成するimport/cache。source管理・製品payloadの対象外）
 
 [PRE-RCで確定する項目]
-- E11統合後の実ファイル構成
+- E11-EXTERIOR・最終受入後の実ファイル構成
 - RIGHTS-01A確定後のライセンス・notice入力
-- 製品アイコン、ブートスプラッシュ、設定画面素材
-- 30対象・manifest完全一致へfreeze済みのrelease verifier骨格を固定RC modeで実行し、検査する配布物内ファイル一覧を確定
-- 最低macOS、対象Mac、Intel、署名・公証方針
+- 製品アイコン、ブートスプラッシュ等の製品外装素材
+- 47対象（46 tscn + script-only audit 1、direct_scene 42 / save_system 2 / direct_script 1 / export_evidence 1 / settings_smoke 1）へ更新済みのrelease verifier骨格を固定RC modeで実行し、検査する配布物内ファイル一覧を確定
+- 最低macOS、対象Mac、Intel、Apple Developer Program加入・証明書発行・署名・公証・stapleの外部実行証拠
 
 [RC固定時に記録する項目]
 - source commit

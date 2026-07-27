@@ -4,7 +4,7 @@
 
 ## [1.0.0] - 未リリース
 
-Pre-RC開発中。SAVE-04、E7難易度、release verifier骨格は完了しています。E11、権利・対象Mac・署名/公証判断、固定RCでのRC mode実行と最終RC検証が完了するまでリリース日と成果物hashは確定しません。
+Pre-RC開発中。SAVE-04、E7難易度、E11の設定・削除・表示・共通入力・13画面の画面別入力（finding 0）、release verifier骨格は完了しています。E11の残りは製品外装（EXTERIOR）と最終受入です。権利・対象Mac・Apple Developer Program加入・証明書発行・署名/公証/stapleの外部実行証拠、固定RCでのRC mode実行、性能/soak、3難易度9セル受入が完了するまでリリース日と成果物hashは確定しません。
 
 ### 追加
 
@@ -17,7 +17,7 @@ Pre-RC開発中。SAVE-04、E7難易度、release verifier骨格は完了して�
 - 旧saveの未知魚・サメ・ヌシ依頼を除去し、正常依頼を維持して3件へ補充するSAVE-04 repair
 - 新規セーブ時の3難易度、難易度別の安全域・ライン切れ・魚スタミナ・売値・料理/サメ餌やりEXP調整、タイトル選択・上書き確認、ステータス表示
 - macOS Universal向け最小export設定とexport起動smoke
-- 29 scene＋script-only audit 1件の完全列挙、manifest完全一致、run固有HOME/ログ、source開始終了digest、未知ERROR/WARNING検査、RC証跡再hashを行うrelease verifier骨格
+- 47対象（46 tscn + script-only audit 1、direct_scene 42 / save_system 2 / direct_script 1 / export_evidence 1 / settings_smoke 1）の完全列挙、manifest完全一致、run固有HOME/ログ、source開始終了digest、未知ERROR/WARNING検査、RC証跡再hashを行うrelease verifier骨格
 
 ### 改善
 
@@ -28,8 +28,8 @@ Pre-RC開発中。SAVE-04、E7難易度、release verifier骨格は完了して�
 
 ### リリース前の残作業
 
-- E11設定・入力・製品外装
-- RIGHTS-01A/01B、対象Mac、Intel確認、Developer ID署名・公証方針
+- E11製品外装（EXTERIOR）・最終受入（設定・削除・表示・共通入力・13画面入力は実装済み）
+- RIGHTS-01A/01B、対象Mac、Intel確認、Apple Developer Program加入・証明書発行・Developer ID署名・公証・stapleの外部実行証拠
 - 固定RCでのrelease verifier RC mode実行・最終証跡、最終配布物manifest、性能・9セル受入
 
 ## [0.1.0] - 2026-06-23
