@@ -1,6 +1,8 @@
 extends Node
 
 const CookingScreenScript = preload("res://src/ui/cooking_screen.gd")
+const LevelUpPanelScript = preload("res://src/ui/components/level_up_panel.gd")
+const CookingStatusPanelScript = preload("res://src/ui/components/cooking_status_panel.gd")
 const ThemeFactory = preload("res://src/ui/ui_theme.gd")
 const ProbeCommon = preload("res://tools/e11_probe_common.gd")
 
@@ -15,6 +17,7 @@ const EVIDENCE_MEAL := "2026-07-16_input_meal_result_focus.png"
 const EVIDENCE_EXP := "2026-07-16_input_exp_gain_focus.png"
 const EVIDENCE_LEVEL := "2026-07-16_input_level_up_focus.png"
 const EVIDENCE_STATUS := "2026-07-16_input_status_summary_focus.png"
+
 
 var _failed := false
 var _navigation_events: Array[String] = []
@@ -38,6 +41,9 @@ func _ready() -> void:
 	if _failed:
 		return
 	await _verify_level_overlay_flow()
+	if _failed:
+		return
+	await _verify_level_up_close_resolver_same_frame()
 	if _failed:
 		return
 	await _verify_mouse_regression()
@@ -214,14 +220,18 @@ func _verify_level_overlay_flow() -> void:
 	await _send_key_with_echo(KEY_ENTER)
 	await _wait_for(func() -> bool: return screen.preview_has_level_up_overlay(), TRANSITION_TIMEOUT_SECONDS)
 	_expect(screen.preview_has_level_up_overlay(), "EXP level branch should open LEVEL_UP_OVERLAY")
+	await _wait_for(func() -> bool: return not get_tree().paused, TRANSITION_TIMEOUT_SECONDS)
+	_expect(not get_tree().paused, "LEVEL_UP input fixture should start after hit-stop releases")
 	_expect(_focus_owner() != null and _focus_owner().name == "LevelUpConfirmButton", "LEVEL_UP should hand focus to LevelUpConfirmButton")
 	_expect(_only_overlay_focus(screen, "LevelUpConfirmButton"), "LEVEL_UP should trap focus to LevelUpConfirmButton")
 	await _capture_evidence(EVIDENCE_LEVEL)
 	await _send_cancel_with_echo()
 	_expect(screen.preview_has_level_up_overlay(), "LEVEL_UP Escape should not skip the result")
+	_expect(not screen._common_cancel_latched, "LEVEL_UP Escape release should clear the common cancel latch")
 	await _send_key_with_echo(KEY_ENTER)
 	await _wait_for(func() -> bool: return screen.preview_has_status_overlay(), TRANSITION_TIMEOUT_SECONDS)
 	_expect(screen.preview_has_status_overlay(), "LEVEL_UP confirm should hand off to STATUS_SUMMARY")
+	_expect(not screen._common_cancel_latched, "STATUS_SUMMARY handoff should not retain the previous Escape latch")
 	_expect(_focus_owner() != null and _focus_owner().name == "StatusReturnButton", "STATUS_SUMMARY should focus StatusReturnButton")
 	_expect(_only_overlay_focus(screen, "StatusReturnButton"), "STATUS_SUMMARY should trap focus to StatusReturnButton")
 	await _capture_evidence(EVIDENCE_STATUS)
@@ -229,6 +239,73 @@ func _verify_level_overlay_flow() -> void:
 	await _send_cancel_with_echo()
 	await _wait_for(func() -> bool: return not _navigation_events.is_empty(), TRANSITION_TIMEOUT_SECONDS)
 	_expect(_navigation_events == ["harbor"], "STATUS_SUMMARY Escape including echo should navigate to harbor exactly once")
+	await _free_screen(screen)
+
+
+func _verify_level_up_close_resolver_same_frame() -> void:
+	_seed_progress(5, {"aji": 3, "saba": 2})
+	var screen: Variant = await _make_screen()
+	screen._show_level_up(4, 5, {}, {})
+	await _settle()
+	await _wait_for(func() -> bool: return not get_tree().paused, TRANSITION_TIMEOUT_SECONDS)
+	_expect(not get_tree().paused, "same-frame resolver fixture should start after hit-stop releases")
+	var level_up: Control = null
+	for child in screen.get_children():
+		if child.get_script() == LevelUpPanelScript:
+			level_up = child as Control
+			break
+	_expect(level_up != null, "same-frame resolver fixture should create LevelUp overlay")
+	if level_up == null:
+		await _free_screen(screen)
+		return
+
+	# 実SubViewport入力で、LEVEL_UPのEscape releaseをフォーカス中のGUIへ通す。
+	var level_up_button := screen._find_named_control(level_up, "LevelUpConfirmButton") as Button
+	_expect(level_up_button != null, "same-frame resolver fixture should expose LevelUpConfirmButton")
+	if level_up_button == null:
+		await _free_screen(screen)
+		return
+	level_up_button.grab_focus()
+	await _settle()
+	_expect(_focus_owner() == level_up_button, "same-frame input fixture should focus LevelUpConfirmButton")
+	var fixture_event := InputEventKey.new()
+	fixture_event.keycode = KEY_ESCAPE
+	fixture_event.pressed = true
+	screen.handle_common_cancel(fixture_event)
+	_expect(screen._common_cancel_latched, "same-frame input fixture should latch LEVEL_UP Escape press")
+	var unrelated_release := InputEventKey.new()
+	unrelated_release.keycode = KEY_ENTER
+	unrelated_release.pressed = false
+	screen.handle_common_cancel(unrelated_release)
+	_expect(screen._common_cancel_latched, "unrelated key release should not clear the Escape cancel latch")
+	await _settle()
+	await _push_key(KEY_ESCAPE, false, false)
+	_expect(not screen._common_cancel_latched, "same-frame input fixture should release latch before GUI consumes Escape release")
+	var pause_event := InputEventKey.new()
+	pause_event.keycode = KEY_ESCAPE
+	pause_event.pressed = true
+	screen.handle_common_cancel(pause_event)
+	_expect(screen._common_cancel_latched, "pause-boundary fixture should latch the Escape press")
+	var pause_release := InputEventKey.new()
+	pause_release.keycode = KEY_ESCAPE
+	pause_release.pressed = false
+	get_tree().paused = true
+	_active_viewport.push_input(pause_release, true)
+	var unpause_timer := get_tree().create_timer(0.08, true, false, true)
+	unpause_timer.timeout.connect(func() -> void: get_tree().paused = false)
+	await unpause_timer.timeout
+	await _settle()
+	_expect(not screen._common_cancel_latched, "pause-boundary release loss should clear the common cancel latch")
+	# LevelUpPanel._complete_close() emits first and queue_free() second. Call the
+	# real close contract, then inspect the post-close same-frame overlay state.
+	level_up.call("_begin_close")
+	level_up.call("_complete_close")
+	var active := screen._active_cooking_overlay() as Control
+	_expect(
+		active != null and active.get_script() == CookingStatusPanelScript,
+		"LevelUp close callback same frame should resolve the new StatusSummary over queued LevelUp"
+	)
+	_expect(not screen._common_cancel_latched, "same-frame StatusSummary handoff should keep the common cancel latch clear")
 	await _free_screen(screen)
 
 
@@ -479,6 +556,11 @@ func _send_cancel_with_echo() -> void:
 
 func _push_key(keycode: Key, pressed: bool, echo := false, shift := false) -> void:
 	var event := InputEventKey.new()
+	if keycode == KEY_ESCAPE:
+		for mapped_event in InputMap.action_get_events(&"ui_cancel"):
+			if mapped_event is InputEventKey:
+				event = (mapped_event as InputEventKey).duplicate() as InputEventKey
+				break
 	event.keycode = keycode
 	event.pressed = pressed
 	event.echo = echo

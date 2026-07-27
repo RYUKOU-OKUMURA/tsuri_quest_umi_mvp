@@ -1903,6 +1903,8 @@ func _set_focus_target(control: Control, property: StringName, target: Control) 
 
 func _active_cooking_overlay() -> Control:
 	for child in get_children():
+		if child.is_queued_for_deletion():
+			continue
 		if (
 			child.get_script() == CookingRewardPanelScript
 			or child.get_script() == LevelUpPanelScript

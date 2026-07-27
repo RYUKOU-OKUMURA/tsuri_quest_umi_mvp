@@ -28,6 +28,8 @@ var _keyboard_focus_controls: Array[Control] = []
 var _preferred_keyboard_focus: Control
 var _common_cancel_handler := Callable()
 var _common_cancel_latched := false
+var _common_cancel_guard_generation := 0
+var _common_cancel_pause_observed := false
 
 
 func configure(payload: Dictionary) -> void:
@@ -35,11 +37,13 @@ func configure(payload: Dictionary) -> void:
 
 
 func _ready() -> void:
+	set_process_input(true)
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_build_screen()
 
 
 func _exit_tree() -> void:
+	_common_cancel_guard_generation += 1
 	stop_screen_bgm()
 
 
@@ -174,17 +178,50 @@ func _grab_initial_keyboard_focus() -> void:
 ## 戻る遷移先は画面側がCallableで渡す。ScreenBaseは1 key pressにつき1回だけ消費する。
 func set_common_cancel_handler(handler: Callable) -> void:
 	_common_cancel_handler = handler
-	_common_cancel_latched = false
+	_clear_common_cancel_latch()
 
 
 func clear_common_cancel_handler() -> void:
 	_common_cancel_handler = Callable()
+	_clear_common_cancel_latch()
+
+
+func _clear_common_cancel_latch() -> void:
 	_common_cancel_latched = false
+	_common_cancel_pause_observed = false
+	_common_cancel_guard_generation += 1
+
+
+func _schedule_common_cancel_release_guard(generation: int) -> void:
+	if generation != _common_cancel_guard_generation or not _common_cancel_latched or not is_inside_tree():
+		return
+	var guard := get_tree().create_timer(0.0, true, false, true)
+	guard.timeout.connect(
+		func() -> void:
+			if generation != _common_cancel_guard_generation or not _common_cancel_latched:
+				return
+			if get_tree().paused:
+				_common_cancel_pause_observed = true
+				_schedule_common_cancel_release_guard(generation)
+				return
+			if _common_cancel_pause_observed and not Input.is_key_pressed(KEY_ESCAPE):
+				_clear_common_cancel_latch()
+				return
+			_schedule_common_cancel_release_guard(generation)
+	)
+
+
+func _is_common_cancel_release(event: InputEvent) -> bool:
+	if event is InputEventKey:
+		var key_event := event as InputEventKey
+		if not key_event.pressed and key_event.keycode == KEY_ESCAPE:
+			return true
+	return event.is_action_released("ui_cancel")
 
 
 func handle_common_cancel(event: InputEvent) -> bool:
-	if event.is_action_released("ui_cancel"):
-		_common_cancel_latched = false
+	if _is_common_cancel_release(event):
+		_clear_common_cancel_latch()
 		return false
 	if not event.is_action_pressed("ui_cancel", true) or not _common_cancel_handler.is_valid():
 		return false
@@ -194,11 +231,20 @@ func handle_common_cancel(event: InputEvent) -> bool:
 		return true
 	if not _common_cancel_latched:
 		_common_cancel_latched = true
+		_common_cancel_pause_observed = false
+		var generation := _common_cancel_guard_generation
+		_schedule_common_cancel_release_guard(generation)
 		get_viewport().set_input_as_handled()
 		_common_cancel_handler.call()
 	else:
 		get_viewport().set_input_as_handled()
 	return true
+
+
+func _input(event: InputEvent) -> void:
+	# GUIがreleaseを消費しても、次のcancel pressへlatchを持ち越さない。
+	if _is_common_cancel_release(event):
+		_clear_common_cancel_latch()
 
 
 func _unhandled_input(event: InputEvent) -> void:
