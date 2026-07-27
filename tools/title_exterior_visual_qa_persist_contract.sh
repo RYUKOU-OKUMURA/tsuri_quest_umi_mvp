@@ -112,6 +112,17 @@ unregister_owned_pid() {
   fi
 }
 
+owned_pid_is_current() {
+  local sought="$1" index
+  for index in "${!owned_pids[@]}"; do
+    if [[ "${owned_pids[$index]}" == "$sought" ]]; then
+      owned_identity_matches "$index"
+      return
+    fi
+  done
+  return 1
+}
+
 owned_identity_matches() {
   local index="$1" pid current_start current_command current_parent current_group
   pid="${owned_pids[$index]}"
@@ -710,7 +721,9 @@ for real_iteration in 1 2 3; do
     sleep 0.05
   done
   if kill -0 "$real_launcher_pid" 2>/dev/null; then
-    kill -KILL "$real_launcher_pid" 2>/dev/null || true
+    if owned_pid_is_current "$real_launcher_pid"; then
+      kill -KILL "$real_launcher_pid" 2>/dev/null || true
+    fi
     echo "real launcher did not exit after bounded wrapper status" >&2
     exit 1
   fi
@@ -782,6 +795,7 @@ done
 [[ -s "$child_pid_file" ]] || { echo "persist wrapper child did not start" >&2; exit 1; }
 child_pid="$(<"$child_pid_file")"
 register_owned_pid "$child_pid"
+owned_pid_is_current "$persist_pid" || { echo "hang fixture wrapper identity changed before TERM" >&2; exit 1; }
 kill -TERM "$persist_pid"
 wait "$persist_pid" || hang_status=$?
 set -e
@@ -889,6 +903,7 @@ for nested_iteration in 1 2 3; do
   nested_leaf_pid="$(<"$nested_leaf_pid_file")"
   register_owned_pid "$nested_inner_pid"
   register_owned_pid "$nested_leaf_pid"
+  owned_pid_is_current "$nested_wrapper_pid" || { echo "nested wrapper identity changed before TERM" >&2; exit 1; }
   kill -TERM "$nested_wrapper_pid"
   nested_status=0
   wait "$nested_wrapper_pid" || nested_status=$?
