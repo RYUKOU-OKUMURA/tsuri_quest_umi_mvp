@@ -209,6 +209,7 @@ export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
 set +e
+TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish \
 GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
 TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$late_pause_marker" \
 TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE="$late_pause_gate" \
@@ -225,6 +226,7 @@ late_marker_ready=0
 release_title_exterior_evidence_lock
 [[ "$late_marker_ready" == "1" ]] || {
 	echo "late-writer fixture did not reach publish pause" >&2
+	cat "$fixture_root/late_writer.log" >&2 || true
 	release_title_exterior_evidence_lock
 	kill -KILL "$late_writer_pid" 2>/dev/null || true
 	wait "$late_writer_pid" 2>/dev/null || true
