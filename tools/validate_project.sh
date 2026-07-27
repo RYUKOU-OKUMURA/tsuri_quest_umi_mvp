@@ -24,6 +24,7 @@ python3 "$ROOT/tools/audit_product_identifiers.py"
 python3 "$ROOT/tools/audit_licensing_docs.py" --self-test
 python3 "$ROOT/tools/audit_licensing_docs.py"
 python3 "$ROOT/tools/build_screen_visual_comparison.py" --self-test
+"$ROOT/tools/title_visual_qa_guard_contract.sh"
 python3 "$ROOT/tools/cooking_generator_determinism_verify.py"
 python3 "$ROOT/tools/process_cooking_c1b_assets.py" --check
 python3 "$ROOT/tools/process_cooking_c1b_assets.py" --check-self-test
