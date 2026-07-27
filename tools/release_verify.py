@@ -42,6 +42,8 @@ EXPLAINED_ERROR_SCOPE_RULES = {
     ("direct_scene", "tools/fishing_harbor_return_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
     ("direct_scene", "tools/fishing_spot_select_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
     ("direct_scene", "tools/catch_fanfare_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
+    ("direct_scene", "tools/fishing_input_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
+    ("direct_scene", "tools/main_navigation_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
 }
 EXPLAINED_WARNING_RULES = {
     "all": [],
