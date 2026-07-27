@@ -16,11 +16,62 @@ fi
 AFTER_HEAD="$(git -C "$ROOT" rev-parse --verify HEAD^{commit})"
 AFTER_TREE="$(git -C "$ROOT" rev-parse --verify HEAD^{tree})"
 CAPTURE_HARNESS_BLOB="$(git -C "$ROOT" hash-object -- "$ROOT/$CAPTURE_HARNESS_PATH")"
-capture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_capture.XXXXXX)"
+capture_temp_parent="${TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT:-/private/tmp}"
+[[ -d "$capture_temp_parent" && ! -L "$capture_temp_parent" ]] || {
+	echo "same-state capture temp parent must be a physical directory: $capture_temp_parent" >&2
+	exit 1
+}
+capture_temp_parent="$(cd "$capture_temp_parent" && pwd -P)"
+case "$capture_temp_parent" in
+	/private/tmp|/private/tmp/tsuri_title_*) ;;
+	*)
+		echo "same-state capture temp parent is outside private tmp: $capture_temp_parent" >&2
+		exit 1
+		;;
+esac
+pause_marker="${TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER:-}"
+pause_gate="${TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE:-}"
+pause_marker_created=0
+validate_pause_path() {
+	local kind="$1" requested="$2" parent base canonical
+	[[ -n "$requested" ]] || return 0
+	parent="$(dirname "$requested")"
+	base="$(basename "$requested")"
+	[[ "$base" != "." && "$base" != ".." && "$base" != "/" && "$base" != *"/"* ]] || {
+		echo "same-state pause $kind must be a simple file path: $requested" >&2
+		exit 1
+	}
+	[[ -d "$parent" && ! -L "$parent" ]] || {
+		echo "same-state pause $kind parent must be a physical directory: $parent" >&2
+		exit 1
+	}
+	canonical="$(cd "$parent" && pwd -P)"
+	case "$canonical" in
+		/private/tmp|/private/tmp/tsuri_title_*) ;;
+		*)
+			echo "same-state pause $kind path is outside private tmp: $canonical" >&2
+			exit 1
+			;;
+	esac
+	if [[ "$kind" == marker ]]; then
+		[[ ! -e "$requested" && ! -L "$requested" ]] || {
+			echo "same-state pause marker must start absent and non-symlink: $requested" >&2
+			exit 1
+		}
+	else
+		[[ -f "$requested" && ! -L "$requested" ]] || {
+			echo "same-state pause gate must be a regular non-symlink file: $requested" >&2
+			exit 1
+		}
+	fi
+}
+validate_pause_path marker "$pause_marker"
+validate_pause_path gate "$pause_gate"
+capture_root="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_same_state_capture.XXXXXX")"
 baseline_root="$capture_root/baseline"
 after_root="$capture_root/after"
-baseline_home="$(mktemp -d /private/tmp/tsuri_title_exterior_baseline_homeXXXXXX)"
-after_home="$(mktemp -d /private/tmp/tsuri_title_exterior_after_homeXXXXXX)"
+baseline_home="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_baseline_home.XXXXXX")"
+after_home="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_after_home.XXXXXX")"
 transaction_root=""
 transaction_committed=0
 transaction_parent="${TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT:-/private/tmp}"
@@ -52,7 +103,8 @@ rollback_transaction() {
 
 cleanup_capture() {
 	local exit_status="$?"
-	trap - ERR INT TERM EXIT
+	trap - EXIT ERR
+	trap '' INT TERM
 	set +e
 	if [[ "$transaction_committed" != "1" ]]; then
 		rollback_transaction
@@ -69,7 +121,11 @@ cleanup_capture() {
 	if [[ -n "$transaction_root" && -d "$transaction_root" ]]; then
 		find "$transaction_root" -depth -delete
 	fi
+	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" && -e "$pause_marker" && ! -L "$pause_marker" ]]; then
+		unlink "$pause_marker"
+	fi
 	release_title_exterior_evidence_lock
+	trap - INT TERM
 	exit "$exit_status"
 }
 trap cleanup_capture EXIT
@@ -217,6 +273,20 @@ for target in "${transaction_targets[@]}"; do
 	test -s "$transaction_root/stage/${target##*/}"
 done
 assert_clean_after_source
+if [[ -n "$pause_marker" ]]; then
+	marker_tmp="$(mktemp "$(dirname "$pause_marker")/.tsuri_title_exterior_pause_marker.XXXXXX")"
+	printf '%s\n' "$$" >"$marker_tmp"
+	if ! ln "$marker_tmp" "$pause_marker"; then
+		unlink "$marker_tmp"
+		echo "same-state pause marker was created concurrently: $pause_marker" >&2
+		exit 1
+	fi
+	unlink "$marker_tmp"
+	pause_marker_created=1
+	while [[ -e "$pause_gate" ]]; do
+		sleep 0.05
+	done
+fi
 publish_move_count=0
 for target in "${transaction_targets[@]}"; do
 	mv -f "$transaction_root/stage/${target##*/}" "$target"

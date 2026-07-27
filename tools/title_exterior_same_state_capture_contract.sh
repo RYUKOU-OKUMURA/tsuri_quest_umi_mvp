@@ -110,6 +110,33 @@ fi
 rg -q 'requires a clean after worktree' "$fixture_root/dirty.log"
 unlink "$dirty_marker"
 
+# Pause hooks are test-only files, but an environment override must not be
+# able to truncate an arbitrary path or wait on a symlink. Both invalid forms
+# must fail before any evidence transaction is created.
+invalid_pause_marker="$ROOT/.title_exterior_invalid_pause_marker"
+rm -f "$invalid_pause_marker"
+set +e
+TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$invalid_pause_marker" \
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/invalid_marker.log" 2>&1
+invalid_marker_status=$?
+set -e
+[[ "$invalid_marker_status" != "0" ]] || { echo "invalid pause marker path unexpectedly succeeded" >&2; exit 1; }
+rg -q 'pause marker path is outside private tmp' "$fixture_root/invalid_marker.log"
+[[ ! -e "$invalid_pause_marker" ]] || { echo "invalid pause marker was created" >&2; exit 1; }
+
+invalid_pause_gate="$fixture_root/pause_gate_target"
+invalid_pause_gate_link="$fixture_root/pause_gate_symlink"
+: >"$invalid_pause_gate"
+ln -s "$invalid_pause_gate" "$invalid_pause_gate_link"
+set +e
+TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE="$invalid_pause_gate_link" \
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/invalid_gate.log" 2>&1
+invalid_gate_status=$?
+set -e
+[[ "$invalid_gate_status" != "0" ]] || { echo "symlink pause gate unexpectedly succeeded" >&2; exit 1; }
+rg -q 'pause gate must be a regular non-symlink file' "$fixture_root/invalid_gate.log"
+unlink "$invalid_pause_gate_link" "$invalid_pause_gate"
+
 # Positive provenance fixture: run the real helper in a clean temporary
 # worktree, then inspect the manifest it actually emitted.
 provenance_fake_godot="$fixture_root/provenance_fake_godot"

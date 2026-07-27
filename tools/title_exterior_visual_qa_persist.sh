@@ -9,10 +9,13 @@ boot_log=""
 persist_backup_root=""
 persist_backup_ready=0
 persist_committed=0
+persist_backup_parent=""
 managed_child_pid=""
-managed_child_pgid=""
-managed_descendant_pids=()
-managed_descendant_pgids=()
+managed_snapshot_pids=()
+managed_snapshot_ppids=()
+managed_snapshot_pgids=()
+managed_snapshot_starts=()
+managed_snapshot_commands=()
 managed_child_log=""
 PERSIST_RUNNER_TERM_GRACE_SECONDS=4
 PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS=120
@@ -32,8 +35,25 @@ persist_tracked_paths+=(
   "$ROOT/docs/qa/evidence/title/2026-07-27_u04_product_icon_shrink.png"
 )
 
+validate_persist_temp_parent() {
+  local requested="$1" canonical
+  [[ -d "$requested" && ! -L "$requested" ]] || {
+    echo "persist temporary parent must be a physical directory: $requested" >&2
+    return 1
+  }
+  canonical="$(cd "$requested" && pwd -P)" || return 1
+  case "$canonical" in
+    /private/tmp|/private/tmp/tsuri_title_*) printf '%s\n' "$canonical" ;;
+    *)
+      echo "persist temporary parent is outside private tmp: $canonical" >&2
+      return 1
+      ;;
+  esac
+}
+
 snapshot_persist_evidence() {
-  persist_backup_root="$(mktemp -d /private/tmp/tsuri_title_exterior_visual_qa_persist_backup.XXXXXX)"
+  persist_backup_parent="$(validate_persist_temp_parent "${TSURI_TITLE_EXTERIOR_BACKUP_PARENT:-/private/tmp}")"
+  persist_backup_root="$(mktemp -d "$persist_backup_parent/tsuri_title_exterior_visual_qa_persist_backup.XXXXXX")"
   for target in "${persist_tracked_paths[@]}"; do
     [[ -f "$target" && ! -L "$target" ]] || {
       echo "persist evidence backup target is missing or symlink: $target" >&2
@@ -55,71 +75,165 @@ restore_persist_evidence() {
   done
 }
 
+process_start_identity() {
+	local pid="$1"
+	ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true
+}
+
+process_parent_id() {
+	local pid="$1"
+	ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true
+}
+
+process_group_id() {
+	local pid="$1"
+	ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true
+}
+
+process_command_identity() {
+	local pid="$1"
+	ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true
+}
+
+snapshot_managed_process() {
+	local pid="$1" parent group start command existing
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 0
+	if [[ "${#managed_snapshot_pids[@]}" -gt 0 ]]; then
+		for existing in "${managed_snapshot_pids[@]}"; do
+			[[ "$existing" != "$pid" ]] || return 0
+		done
+	fi
+	parent="$(process_parent_id "$pid")"
+	group="$(process_group_id "$pid")"
+	start="$(process_start_identity "$pid")"
+	command="$(process_command_identity "$pid")"
+	[[ "$parent" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ && -n "$start" && -n "$command" ]] || return 0
+	managed_snapshot_pids+=("$pid")
+	managed_snapshot_ppids+=("$parent")
+	managed_snapshot_pgids+=("$group")
+	managed_snapshot_starts+=("$start")
+	managed_snapshot_commands+=("$command")
+}
+
 collect_managed_descendants() {
-	local parent child child_group
+	local parent child
 	local -a frontier=()
-	managed_descendant_pids=()
-	managed_descendant_pgids=()
+	managed_snapshot_pids=()
+	managed_snapshot_ppids=()
+	managed_snapshot_pgids=()
+	managed_snapshot_starts=()
+	managed_snapshot_commands=()
 	[[ -n "$managed_child_pid" ]] || return 0
+	snapshot_managed_process "$managed_child_pid"
 	frontier=("$managed_child_pid")
 	while [[ "${#frontier[@]}" -gt 0 ]]; do
 		parent="${frontier[0]}"
 		frontier=("${frontier[@]:1}")
 		while read -r child; do
 			[[ "$child" =~ ^[0-9]+$ ]] || continue
-			managed_descendant_pids+=("$child")
-			child_group="$(ps -o pgid= -p "$child" 2>/dev/null | tr -d ' ' || true)"
-			if [[ "$child_group" =~ ^[0-9]+$ ]]; then
-				managed_descendant_pgids+=("$child_group")
-			fi
+			snapshot_managed_process "$child"
 			frontier+=("$child")
 		done < <(ps -axo pid=,ppid= | awk -v parent="$parent" '$2 == parent {print $1}')
 	done
 }
 
-signal_managed_descendants() {
-	local signal_name="$1" pid group shell_group
-	shell_group="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ' || true)"
-	for pid in "${managed_descendant_pids[@]}"; do
-		kill -s "$signal_name" "$pid" 2>/dev/null || true
-	done
-	for group in "${managed_descendant_pgids[@]}"; do
-		if [[ "$group" =~ ^[0-9]+$ && "$group" != "$shell_group" && "$group" != "$managed_child_pgid" ]]; then
-			kill -s "$signal_name" -- "-$group" 2>/dev/null || true
-		fi
-	done
-}
-
-managed_process_tree_alive() {
-	local pid
-	if [[ -n "$managed_child_pid" ]] && kill -0 "$managed_child_pid" 2>/dev/null; then
-		return 0
-	fi
-	for pid in "${managed_descendant_pids[@]}"; do
-		if kill -0 "$pid" 2>/dev/null; then
+snapshot_index_for_pid() {
+	local sought_pid="$1" index
+	for index in "${!managed_snapshot_pids[@]}"; do
+		if [[ "${managed_snapshot_pids[$index]}" == "$sought_pid" ]]; then
+			printf '%s\n' "$index"
 			return 0
 		fi
 	done
 	return 1
 }
 
+snapshot_parent_chain_is_owned() {
+	local index="$1" parent parent_index depth=0
+	parent="${managed_snapshot_ppids[$index]}"
+	while [[ "$parent" =~ ^[0-9]+$ && "$parent" -gt 1 && "$depth" -lt 64 ]]; do
+		[[ "$parent" == "$managed_child_pid" ]] && return 0
+		parent_index="$(snapshot_index_for_pid "$parent" || true)"
+		[[ "$parent_index" =~ ^[0-9]+$ ]] || return 1
+		parent="${managed_snapshot_ppids[$parent_index]}"
+		depth=$((depth + 1))
+	done
+	return 1
+}
+
+snapshot_process_identity_is_owned() {
+	local index="$1" pid current_start current_parent current_group current_command expected_parent expected_group
+	pid="${managed_snapshot_pids[$index]}"
+	current_start="$(process_start_identity "$pid")"
+	current_parent="$(process_parent_id "$pid")"
+	current_group="$(process_group_id "$pid")"
+	current_command="$(process_command_identity "$pid")"
+	expected_group="${managed_snapshot_pgids[$index]}"
+	[[ -n "$current_start" && "$current_start" == "${managed_snapshot_starts[$index]}" ]] || return 1
+	[[ -n "$current_command" && "$current_command" == "${managed_snapshot_commands[$index]}" ]] || return 1
+	[[ "$current_group" == "$expected_group" ]] || return 1
+	expected_parent="${managed_snapshot_ppids[$index]}"
+	if [[ "$index" == "0" ]]; then
+		[[ "$current_parent" == "$expected_parent" && "$expected_parent" == "$$" ]]
+		return
+	fi
+	if [[ "$current_parent" == "$expected_parent" ]]; then
+		snapshot_parent_chain_is_owned "$index"
+		return
+	fi
+	# A runner can be reparented to launchd after its owner exits. Its saved
+	# ancestry is still accepted only when the start identity is unchanged.
+	if [[ "$current_parent" == "1" ]]; then
+		snapshot_parent_chain_is_owned "$index"
+		return
+	fi
+	return 1
+}
+
+kill_verified_managed_processes() {
+	local index pid
+	# Descendants first; no PGID-wide fallback is permitted after the grace.
+	for ((index=${#managed_snapshot_pids[@]} - 1; index >= 0; index--)); do
+		pid="${managed_snapshot_pids[$index]}"
+		if kill -0 "$pid" 2>/dev/null && snapshot_process_identity_is_owned "$index"; then
+			kill -KILL "$pid" 2>/dev/null || true
+		fi
+	done
+}
+
+managed_process_tree_alive() {
+	local index pid
+	for index in "${!managed_snapshot_pids[@]}"; do
+		pid="${managed_snapshot_pids[$index]}"
+		if kill -0 "$pid" 2>/dev/null && snapshot_process_identity_is_owned "$index"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+clear_managed_child_state() {
+	if [[ -n "$managed_child_log" && -e "$managed_child_log" && ! -L "$managed_child_log" ]]; then
+		unlink "$managed_child_log"
+	fi
+	managed_child_pid=""
+	managed_snapshot_pids=()
+	managed_snapshot_ppids=()
+	managed_snapshot_pgids=()
+	managed_snapshot_starts=()
+	managed_snapshot_commands=()
+	managed_child_log=""
+}
+
 terminate_managed_child() {
-	local attempt child_group shell_group
+	local attempt
 	if [[ -z "$managed_child_pid" ]]; then
 		return 0
 	fi
-	# The nested same-state fixture starts its inner runner with a new session.
-	# Snapshot descendants before TERM so that a detached inner session/leaf is
-	# still owned by this cleanup, rather than becoming an orphan after the
-	# outer runner exits.
+	# Send one TERM to the outer runner only. Its runner owns the child session
+	# and must perform the inner TERM->grace->KILL/reap sequence itself.
 	collect_managed_descendants
-	child_group="$(ps -o pgid= -p "$managed_child_pid" 2>/dev/null | tr -d ' ' || true)"
-	shell_group="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ' || true)"
 	kill -TERM "$managed_child_pid" 2>/dev/null || true
-	if [[ "$child_group" =~ ^[0-9]+$ && "$child_group" != "$shell_group" ]]; then
-		kill -TERM -- "-$child_group" 2>/dev/null || true
-	fi
-	signal_managed_descendants TERM
 	# inner same-state/boot runners each have a 1s grace plus their KILL/reap
 	# window. The outer runner therefore gets 4s, and this wrapper waits 6s
 	# before its own fallback KILL so the nested process groups can settle.
@@ -129,22 +243,18 @@ terminate_managed_child() {
 		fi
 		sleep 0.05
 	done
-	if kill -0 "$managed_child_pid" 2>/dev/null; then
-		kill -KILL "$managed_child_pid" 2>/dev/null || true
-		if [[ "$child_group" =~ ^[0-9]+$ && "$child_group" != "$shell_group" ]]; then
-			kill -KILL -- "-$child_group" 2>/dev/null || true
-		fi
-	fi
-	signal_managed_descendants KILL
+	kill_verified_managed_processes
 	wait "$managed_child_pid" 2>/dev/null || true
-	managed_child_pid=""
-	managed_child_pgid=""
-	managed_descendant_pids=()
-	managed_descendant_pgids=()
-  if [[ -n "$managed_child_log" && -e "$managed_child_log" ]]; then
-    unlink "$managed_child_log"
-  fi
-  managed_child_log=""
+	for attempt in $(seq 1 40); do
+		managed_process_tree_alive || break
+		sleep 0.05
+	done
+	if managed_process_tree_alive; then
+		echo "persist cleanup could not verify all owned process identities were gone" >&2
+		clear_managed_child_state
+		return 1
+	fi
+	clear_managed_child_state
 }
 
 run_managed() {
@@ -165,28 +275,86 @@ run_managed() {
 	    --term-grace-seconds "$PERSIST_RUNNER_TERM_GRACE_SECONDS" \
     --log "$managed_child_log" --echo -- "$@" &
   managed_child_pid=$!
-  managed_child_pgid="$(ps -o pgid= -p "$managed_child_pid" 2>/dev/null | tr -d ' ' || true)"
   if wait "$managed_child_pid"; then
     child_status=0
   else
     child_status=$?
   fi
 	managed_child_pid=""
-	managed_child_pgid=""
-	managed_descendant_pids=()
-	managed_descendant_pgids=()
-  if [[ -n "$managed_child_log" && -e "$managed_child_log" ]]; then
+	managed_snapshot_pids=()
+	managed_snapshot_ppids=()
+	managed_snapshot_pgids=()
+	managed_snapshot_starts=()
+	managed_snapshot_commands=()
+	if [[ -n "$managed_child_log" && -e "$managed_child_log" ]]; then
     unlink "$managed_child_log"
   fi
   managed_child_log=""
-  return "$child_status"
+	return "$child_status"
 }
 
+if [[ "${1:-}" == "--pid-reuse-negative" ]]; then
+	reuse_marker="$(mktemp /private/tmp/tsuri_title_persist_pid_reuse_marker.XXXXXX)"
+	reuse_child_pid=""
+	cleanup_pid_reuse_fixture() {
+		local exit_status="$?"
+		trap - EXIT INT TERM
+		if [[ -n "$reuse_child_pid" ]] && kill -0 "$reuse_child_pid" 2>/dev/null; then
+			kill -KILL "$reuse_child_pid" 2>/dev/null || true
+			wait "$reuse_child_pid" 2>/dev/null || true
+		fi
+		[[ -e "$reuse_marker" ]] && unlink "$reuse_marker"
+		return "$exit_status"
+	}
+	trap cleanup_pid_reuse_fixture EXIT INT TERM
+	/bin/sh -c 'trap "" TERM INT; while true; do printf marker >>"$1"; sleep 0.05; done' _ "$reuse_marker" &
+	reuse_child_pid=$!
+	for _attempt in $(seq 1 40); do
+		[[ -s "$reuse_marker" ]] && break
+		sleep 0.05
+	done
+	managed_child_pid="$reuse_child_pid"
+	collect_managed_descendants
+	[[ "${#managed_snapshot_pids[@]}" -gt 0 ]] || {
+		echo "PID reuse fixture child was not snapshotted" >&2
+		exit 1
+	}
+	reuse_marker_before="$(wc -c <"$reuse_marker" | tr -d ' ')"
+	managed_snapshot_starts[0]="simulated-reused-pid-start"
+	kill_verified_managed_processes
+	sleep 0.2
+	reuse_marker_after="$(wc -c <"$reuse_marker" | tr -d ' ')"
+	if ! kill -0 "$reuse_child_pid" 2>/dev/null || [[ "$reuse_marker_after" -le "$reuse_marker_before" ]]; then
+		echo "PID reuse negative fixture did not prove the reused PID was left alive" >&2
+		exit 1
+	fi
+	managed_snapshot_starts[0]="$(process_start_identity "$reuse_child_pid")"
+	kill_verified_managed_processes
+	wait "$reuse_child_pid" 2>/dev/null || true
+	for _attempt in $(seq 1 40); do
+		kill -0 "$reuse_child_pid" 2>/dev/null || break
+		sleep 0.05
+	done
+	if kill -0 "$reuse_child_pid" 2>/dev/null; then
+		echo "PID reuse fixture owned child was not recovered" >&2
+		exit 1
+	fi
+	reuse_child_pid=""
+	trap - EXIT INT TERM
+	[[ -e "$reuse_marker" ]] && unlink "$reuse_marker"
+	clear_managed_child_state
+	echo "title_exterior_visual_qa_persist: PID reuse identity negative pass"
+	exit 0
+fi
+
 cleanup_persist_qa() {
-  local exit_status="$?"
-  trap - EXIT INT TERM
-  set +e
-  terminate_managed_child
+	local exit_status="$?"
+	trap - EXIT
+	trap '' INT TERM
+	set +e
+	if ! terminate_managed_child; then
+		exit_status=125
+	fi
   if [[ -n "$boot_home" && -d "$boot_home" ]]; then
     rm -rf "$boot_home"
   fi
@@ -199,11 +367,12 @@ cleanup_persist_qa() {
   if [[ "$persist_committed" != "1" && "$persist_backup_ready" == "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
     restore_persist_evidence
   fi
-  if [[ -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
-    find "$persist_backup_root" -depth -delete
-  fi
-  release_title_exterior_evidence_lock
-  exit "$exit_status"
+	if [[ -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
+		find "$persist_backup_root" -depth -delete
+	fi
+	release_title_exterior_evidence_lock
+	trap - INT TERM
+	exit "$exit_status"
 }
 trap cleanup_persist_qa EXIT
 trap 'exit 130' INT

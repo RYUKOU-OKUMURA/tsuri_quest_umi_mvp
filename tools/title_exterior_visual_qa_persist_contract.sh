@@ -33,7 +33,16 @@ tracked_paths+=(
   "$fixture_evidence/2026-07-27_u04_boot_splash_runtime.png"
   "$fixture_evidence/2026-07-27_u04_product_icon_shrink.png"
 )
+real_worktree="$fixture_root/real_worktree"
+real_persist_pid=""
 cleanup() {
+  if [[ -n "$real_persist_pid" ]] && kill -0 "$real_persist_pid" 2>/dev/null; then
+    kill -KILL "$real_persist_pid" 2>/dev/null || true
+    wait "$real_persist_pid" 2>/dev/null || true
+  fi
+  if [[ -d "$real_worktree" ]]; then
+    git -C "$ROOT" worktree remove --force "$real_worktree" >/dev/null 2>&1 || true
+  fi
   if [[ -n "$spoof_owner_pid" ]] && kill -0 "$spoof_owner_pid" 2>/dev/null; then
     kill -KILL "$spoof_owner_pid" 2>/dev/null || true
     wait "$spoof_owner_pid" 2>/dev/null || true
@@ -256,6 +265,113 @@ if cmp -s "$hashes_initial" "$hashes_before"; then
   echo "success fixture did not mutate the complete 35-target batch" >&2
   exit 1
 fi
+
+# The fake same-state cases above do not create real transaction roots. This
+# fixture uses a clean detached worktree and the checked-in helper itself,
+# pauses after the real stage/backup exists, then sends TERM three times to the
+# outer persist wrapper. All roots and all 35 canonical targets must recover.
+real_temp_parent="$fixture_root/real_temp"
+real_transaction_parent="$fixture_root/real_transactions"
+real_backup_parent="$fixture_root/real_backups"
+real_log_dir="$fixture_root/real_logs"
+real_lock="$fixture_root/real_lock/tsuri_title_exterior_evidence_publish.lock"
+real_lock_trace="$fixture_root/real_lock.trace"
+real_gate="$fixture_root/real_pause_gate"
+real_marker="$fixture_root/real_pause_marker"
+real_fake_godot="$fixture_root/real_fake_godot"
+mkdir -p "$real_temp_parent" "$real_transaction_parent" "$real_backup_parent" "$real_log_dir" "${real_lock%/*}"
+git -C "$ROOT" worktree add --detach "$real_worktree" HEAD >/dev/null
+cat >"$real_fake_godot" <<'REAL_FAKE_GODOT'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ " $* " == *" --import "* ]]; then
+  exit 0
+fi
+cp "$TSURI_REAL_CAPTURE_SOURCE" "$TSURI_TITLE_PREVIEW_OUT"
+REAL_FAKE_GODOT
+chmod +x "$real_fake_godot"
+real_source_png="$real_worktree/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+real_states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
+real_tracked_paths=()
+for state in "${real_states[@]}"; do
+  real_tracked_paths+=(
+    "$real_worktree/docs/qa/evidence/title/2026-07-27_u04_before_${state}.png"
+    "$real_worktree/docs/qa/evidence/title/2026-07-27_u04_after_${state}.png"
+    "$real_worktree/docs/qa/evidence/title/2026-07-27_u04_before_after_${state}.png"
+    "$real_worktree/docs/qa/evidence/title/2026-07-27_u04_shrink_${state}.png"
+  )
+done
+real_tracked_paths+=(
+  "$real_worktree/docs/qa/evidence/title/2026-07-27_u04_same_state_capture_manifest.txt"
+  "$real_worktree/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png"
+  "$real_worktree/docs/qa/evidence/title/2026-07-27_u04_product_icon_shrink.png"
+)
+for real_iteration in 1 2 3; do
+  real_hashes_before="$fixture_root/real_hashes_before_${real_iteration}.txt"
+  real_hashes_after="$fixture_root/real_hashes_after_${real_iteration}.txt"
+  for target in "${real_tracked_paths[@]}"; do
+    shasum -a 256 "$target"
+  done >"$real_hashes_before"
+  : >"$real_gate"
+  set +e
+  GODOT_BIN="$real_fake_godot" \
+  TSURI_REAL_CAPTURE_SOURCE="$real_source_png" \
+  TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$real_temp_parent" \
+  TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT="$real_transaction_parent" \
+  TSURI_TITLE_EXTERIOR_BACKUP_PARENT="$real_backup_parent" \
+  TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$real_log_dir" \
+  TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$real_lock" \
+  TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$real_lock_trace" \
+  TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$real_marker" \
+  TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE="$real_gate" \
+  "$real_worktree/tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/real_wrapper_${real_iteration}.log" 2>&1 &
+  real_persist_pid=$!
+  for _attempt in $(seq 1 300); do
+    [[ -s "$real_marker" ]] && break
+    sleep 0.05
+  done
+  [[ -s "$real_marker" ]] || {
+    cat "$fixture_root/real_wrapper_${real_iteration}.log" >&2
+    echo "real same-state transaction pause was not reached on iteration $real_iteration" >&2
+    exit 1
+  }
+  real_transaction_count="$(find "$real_transaction_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' | wc -l | tr -d ' ')"
+  real_capture_count="$(find "$real_temp_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_capture.*' | wc -l | tr -d ' ')"
+  [[ "$real_transaction_count" == "1" && "$real_capture_count" == "1" ]] || {
+    echo "real same-state pause did not expose transaction/capture roots: transaction=$real_transaction_count capture=$real_capture_count" >&2
+    exit 1
+  }
+  kill -TERM "$real_persist_pid" 2>/dev/null || true
+  sleep 0.05
+  kill -TERM "$real_persist_pid" 2>/dev/null || true
+  sleep 0.05
+  kill -TERM "$real_persist_pid" 2>/dev/null || true
+  real_status=0
+  wait "$real_persist_pid" || real_status=$?
+  set -e
+  real_persist_pid=""
+  [[ "$real_status" != "0" ]] || { echo "real persist TERM fixture unexpectedly succeeded" >&2; exit 1; }
+  [[ ! -e "$real_gate" ]] || unlink "$real_gate"
+  for _attempt in $(seq 1 20); do
+    [[ ! -e "$real_marker" ]] && break
+    sleep 0.05
+  done
+  [[ ! -e "$real_marker" ]] || { echo "real same-state pause marker residue remains" >&2; exit 1; }
+  for target in "${real_tracked_paths[@]}"; do
+    shasum -a 256 "$target"
+  done >"$real_hashes_after"
+  cmp -s "$real_hashes_before" "$real_hashes_after"
+  [[ -z "$(find "$real_temp_parent" -mindepth 1 -print -quit)" ]] || { echo "real capture_root residue remains" >&2; exit 1; }
+  [[ -z "$(find "$real_transaction_parent" -mindepth 1 -print -quit)" ]] || { echo "real transaction_root residue remains" >&2; exit 1; }
+  [[ -z "$(find "$real_backup_parent" -mindepth 1 -print -quit)" ]] || { echo "real persist backup residue remains" >&2; exit 1; }
+  [[ -z "$(find "$real_log_dir" -mindepth 1 -print -quit)" ]] || { echo "real child-log residue remains" >&2; exit 1; }
+  [[ ! -e "$real_lock" && ! -e "$real_lock.owner_token" ]] || { echo "real persist lock residue remains" >&2; exit 1; }
+done
+git -C "$real_worktree" status --porcelain=v1 --untracked-files=all >"$fixture_root/real_worktree_status.txt"
+[[ ! -s "$fixture_root/real_worktree_status.txt" ]] || { echo "real transaction fixture left worktree changes" >&2; exit 1; }
+git -C "$ROOT" worktree remove --force "$real_worktree" >/dev/null
+real_worktree=""
+
 failure_marker="$fixture_root/same_state_failure.marker"
 failure_live_marker="$fixture_root/failure_live_after.marker"
 set +e
