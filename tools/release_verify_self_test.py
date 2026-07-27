@@ -402,6 +402,53 @@ with tempfile.TemporaryDirectory() as temporary:
                     time.sleep(0.01)
                 assert not process_exists(pid), f"二度目割り込みfixtureのPIDが残りました: {pid}"
 
+    # 初回TERM送信そのものへの二度目割り込みでも、対象PGをKILL/reapして元例外を再送出する。
+    term_send_parent = root / "term_send_parent.pid"
+    term_send_grandchild = root / "term_send_grandchild.pid"
+
+    def start_term_send_interrupt_fixture(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if term_send_parent.is_file() and term_send_grandchild.is_file():
+                return InterruptingProcess(process)
+            if process.poll() is not None:
+                raise AssertionError(f"TERM送信割り込みfixtureが早期終了しました: {process.returncode}")
+            time.sleep(0.01)
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise AssertionError("TERM送信割り込みfixtureのPID markerが準備されませんでした")
+
+    real_killpg = os.killpg
+
+    def interrupt_first_term(pgid, sig):
+        if sig == signal.SIGTERM:
+            raise KeyboardInterrupt()
+        return real_killpg(pgid, sig)
+
+    try:
+        try:
+            with mock.patch("release_verify.subprocess.Popen", side_effect=start_term_send_interrupt_fixture):
+                with mock.patch("release_verify.os.killpg", side_effect=interrupt_first_term):
+                    run(
+                        [sys.executable, str(interrupt_child), str(term_send_parent), str(term_send_grandchild)],
+                        root,
+                        os.environ.copy(),
+                        root / "term-send-interrupt.log",
+                    )
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("初回TERM送信中の割り込みが再送出されませんでした")
+    finally:
+        for pid_file in (term_send_parent, term_send_grandchild):
+            if pid_file.is_file():
+                pid = int(pid_file.read_text(encoding="utf-8"))
+                deadline = time.monotonic() + 2
+                while process_exists(pid) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert not process_exists(pid), f"初回TERM送信割り込みfixtureのPIDが残りました: {pid}"
+
     logs_target = root / "outside_logs"
     logs_target.mkdir()
     logs_marker = logs_target / "marker"
@@ -456,6 +503,82 @@ with tempfile.TemporaryDirectory() as temporary:
     assert validate_export_run_log(export_log, artifact_log, "4.7", "4.7", template)["warnings"]["unexplained"] == []
     export_log.write_text(f"WARNING: unknown\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
     must_fail("export未知WARNING", lambda: validate_export_run_log(export_log, artifact_log, "4.7", "4.7", template))
+
+# runner自身へのSIGTERMも例外化して、preflightの子PG/grandchildを回収しfailed reportを確定する。
+with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as output_temporary:
+    fixture = Path(temporary)
+    tools = fixture / "tools"
+    tools.mkdir()
+    started_marker = Path(output_temporary) / "sigterm_preflight_started"
+    child_pid_file = Path(output_temporary) / "sigterm_grandchild.pid"
+    delayed_marker = Path(output_temporary) / "sigterm_delayed_marker"
+    grandchild_code = (
+        "import signal, time\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "time.sleep(0.8)\n"
+        f"Path({str(delayed_marker)!r}).write_text('orphan', encoding='utf-8')\n"
+    )
+    (tools / "release_verify_self_test.py").write_text(
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"Path({str(child_pid_file)!r}).write_text(str(grandchild.pid), encoding='utf-8')\n"
+        f"Path({str(started_marker)!r}).write_text('started', encoding='utf-8')\n"
+        "while True:\n"
+        "    time.sleep(1)\n",
+        encoding="utf-8",
+    )
+    for script_name in ("e11_qa_harness_verify.sh", "settings_isolation_self_test.sh"):
+        script = tools / script_name
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+    (tools / "release_test_manifest.txt").write_text("", encoding="utf-8")
+    fake_godot = fixture / "fake_godot"
+    fake_godot.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_godot.chmod(0o755)
+    subprocess.run(["git", "init", "-q"], cwd=fixture, check=True)
+    subprocess.run(["git", "add", "."], cwd=fixture, check=True)
+    subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], cwd=fixture, check=True)
+    runner_output = Path(output_temporary) / "runner-output"
+    runner_env = os.environ.copy() | {
+        "GODOT_BIN": str(fake_godot),
+        "TSURI_RELEASE_HOME_PARENT": output_temporary,
+        "TSURI_RELEASE_TERM_GRACE_SECONDS": "0.1",
+    }
+    runner = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve().with_name("release_verify.py")), "--root", str(fixture), "--output-dir", str(runner_output)],
+        cwd=fixture,
+        env=runner_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if started_marker.is_file():
+            break
+        if runner.poll() is not None:
+            raise AssertionError(f"SIGTERM runner fixtureが早期終了しました: {runner.returncode}")
+        time.sleep(0.01)
+    assert started_marker.is_file()
+    runner.send_signal(signal.SIGTERM)
+    runner_output_text, _ = runner.communicate(timeout=5)
+    assert runner.returncode == 1, runner_output_text.decode("utf-8", errors="replace")
+    report = json.loads((runner_output / "release_verify_report.json").read_text(encoding="utf-8"))
+    assert report["status"] == "failed" and "SIGTERM" in report["error"], repr(report)
+    grandchild_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError(f"runner SIGTERM後にgrandchild PIDが残りました: {grandchild_pid}")
+    time.sleep(1)
+    assert not delayed_marker.exists(), "runner SIGTERM後に孤児grandchildが遅延markerを書きました"
 
 # app bundle evidenceはcanonical treeとlive treeを一致させ、外部symlinkを追跡しない。
 with tempfile.TemporaryDirectory() as temporary:
@@ -700,6 +823,69 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     assert report["preflight"][0]["status"] == "failed"
     assert preflight_marker.read_text(encoding="utf-8") == "release_verify_self_test\n"
     assert not body_marker.exists()
+
+
+def assert_preflight_output_fails(line: str, field: str) -> None:
+    with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as output_temporary:
+        fixture = Path(temporary)
+        tools = fixture / "tools"
+        tools.mkdir()
+        preflight_marker = fixture / "preflight.marker"
+        body_marker = fixture / "body.marker"
+        (tools / "release_verify_self_test.py").write_text(
+            "from pathlib import Path\n"
+            f"print({line!r})\n"
+            f"Path({str(preflight_marker)!r}).write_text('release_verify_self_test\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        for script_name, marker in (
+            ("e11_qa_harness_verify.sh", "e11_qa_harness"),
+            ("settings_isolation_self_test.sh", "settings_isolation"),
+        ):
+            script = tools / script_name
+            script.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' '{marker}' >> '{preflight_marker}'\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+        (tools / "validate_project.sh").write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' body >> '{body_marker}'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (tools / "validate_project.sh").chmod(0o755)
+        (tools / "release_test_manifest.txt").write_text("", encoding="utf-8")
+        fake_godot = fixture / "fake_godot"
+        fake_godot.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_godot.chmod(0o755)
+        subprocess.run(["git", "init", "-q"], cwd=fixture, check=True)
+        subprocess.run(["git", "add", "."], cwd=fixture, check=True)
+        subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], cwd=fixture, check=True)
+        old_env = os.environ.copy()
+        os.environ.update(GODOT_BIN=str(fake_godot), TSURI_RELEASE_HOME_PARENT=output_temporary)
+        try:
+            output = Path(output_temporary) / "out"
+            rc = main(["--root", str(fixture), "--output-dir", str(output), "--rc"])
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        report = json.loads((output / "release_verify_report.json").read_text(encoding="utf-8"))
+        preflight = report["preflight"]
+        assert rc == 1 and report["status"] == "failed" and report["mode"] == "rc", repr(report)
+        assert len(preflight) == 1 and preflight[0]["name"] == "release_verify_self_test"
+        assert preflight[0]["status"] == "failed"
+        observed = preflight[0]["unexplained_errors"] if field == "unexplained_errors" else preflight[0][field]["unexplained"]
+        assert observed == [line]
+        assert preflight_marker.read_text(encoding="utf-8") == "release_verify_self_test\n"
+        assert not body_marker.exists()
+
+
+# exit 0でも未説明ERROR/WARNINGがあればpreflight failedとして本体を開始しない。
+assert_preflight_output_fails("ERROR: injected preflight error", "unexplained_errors")
+assert_preflight_output_fails("WARNING: injected preflight warning", "warnings")
 
 
 def assert_preflight_mutation_fails(kind: str) -> None:

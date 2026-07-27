@@ -91,6 +91,14 @@ PREFLIGHTS = (
 )
 
 
+class ReleaseVerifyTerminated(BaseException):
+    """runner自身のSIGTERMを、子process group回収へ渡す終了要求。"""
+
+
+def raise_release_verify_terminated(_signum: int, _frame: object) -> None:
+    raise ReleaseVerifyTerminated("release verifierがSIGTERMを受信しました")
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -266,10 +274,10 @@ def terminate_process_group(process: subprocess.Popen[bytes], grace: float) -> t
     """start_new_sessionで分離したprocess groupをTERM→KILLの順に回収する。"""
     pgid = process.pid
     try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
         deadline = time.monotonic() + max(grace, 0.0)
         while True:
             # leaderだけが先に終了する通常ケースでも、zombieをPG生存と
@@ -546,7 +554,9 @@ def run_preflight(root: Path, env: dict[str, str], home_root: Path, logs: Path) 
             results.append(record)
             return results, False
         record = {"name": name, "script": str(script), **execution}
-        record["status"] = "passed" if execution["exit_code"] == 0 else "failed"
+        warnings = execution["warnings"]
+        passed = execution["exit_code"] == 0 and not execution["timed_out"] and not execution["unexplained_errors"] and not warnings["unexplained"]
+        record["status"] = "passed" if passed else "failed"
         results.append(record)
         if record["status"] != "passed":
             return results, False
@@ -554,6 +564,15 @@ def run_preflight(root: Path, env: dict[str, str], home_root: Path, logs: Path) 
 
 
 def main(argv: Iterable[str] | None = None, *, _run_preflight: bool = True) -> int:
+    previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, raise_release_verify_terminated)
+    try:
+        return _main(argv, _run_preflight=_run_preflight)
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
+
+
+def _main(argv: Iterable[str] | None = None, *, _run_preflight: bool = True) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--manifest", type=Path)
