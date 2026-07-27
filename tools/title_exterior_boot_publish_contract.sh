@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_boot_publish_contract.XXXXXX)"
+fixture_root=""
+fixture_root_created=0
 early_fixture_cleanup() {
 	local status="$?"
 	trap - EXIT HUP INT TERM
@@ -11,8 +12,9 @@ early_fixture_cleanup() {
 	fi
 	exit "$status"
 }
-fixture_root_created=1
 trap early_fixture_cleanup EXIT HUP INT TERM
+fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_boot_publish_contract.XXXXXX)"
+fixture_root_created=1
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
@@ -204,3 +206,46 @@ rg -q 'pause|lock|refused' "$fixture_root/barrier_old.log"
 rg -q '^new-boot-owner$' "$barrier_target"
 [[ -n "$(find "$fixture_root" -maxdepth 1 -name '.title_exterior_boot_publish.*' -print -quit)" ]] || { echo "boot publish lost stale temp recovery" >&2; exit 1; }
 [[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "boot barrier left lock residue" >&2; exit 1; }
+
+# A second barrier is placed after the writer's final pre-replace check. The
+# old owner must revalidate after the gate, so a new owner cannot win the
+# canonical replace race during that last commit boundary.
+after_barrier_source="/private/tmp/tsuri_title_exterior_boot_splash.${contract_id}.after-check.png"
+after_barrier_target="$fixture_root/2026-07-27_u04_boot_splash_runtime.png"
+after_barrier_marker="$fixture_root/after_final_check.marker"
+after_barrier_gate="$fixture_root/after_final_check.gate"
+: >"$after_barrier_gate"
+printf 'old-boot-after-check\n' >"$after_barrier_target"
+printf 'complete-after-check\n' >"$after_barrier_source"
+acquire_title_exterior_evidence_lock
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+set +e
+TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER="$after_barrier_marker" \
+TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_GATE="$after_barrier_gate" \
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+  "$ROOT/tools/title_exterior_boot_publish.sh" "$after_barrier_source" "$after_barrier_target" >"$fixture_root/after_barrier_old.log" 2>&1 &
+after_barrier_old_pid=$!
+for _attempt in $(seq 1 300); do
+	[[ -e "$after_barrier_marker" ]] && break
+	sleep 0.05
+done
+[[ -e "$after_barrier_marker" ]] || { echo "boot final-check barrier hook was not reached" >&2; kill -KILL "$after_barrier_old_pid" 2>/dev/null || true; wait "$after_barrier_old_pid" 2>/dev/null || true; exit 1; }
+release_title_exterior_evidence_lock
+(
+	unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+	source "$ROOT/tools/title_exterior_evidence_lock.sh"
+	acquire_title_exterior_evidence_lock
+	printf 'new-boot-after-check\n' >"$after_barrier_target"
+	release_title_exterior_evidence_lock
+) >"$fixture_root/after_barrier_new.log" 2>&1
+unlink "$after_barrier_gate"
+after_barrier_status=0
+wait "$after_barrier_old_pid" || after_barrier_status=$?
+set -e
+[[ "$after_barrier_status" == "125" ]] || { echo "boot final-check barrier expected rc125, got $after_barrier_status" >&2; cat "$fixture_root/after_barrier_old.log" >&2; exit 1; }
+rg -q 'final-check barrier|evidence lock owner/token/inode is no longer valid' "$fixture_root/after_barrier_old.log"
+rg -q '^new-boot-after-check$' "$after_barrier_target"
+[[ -n "$(find "$fixture_root" -maxdepth 1 -name '.title_exterior_boot_publish.*' -print -quit)" ]] || { echo "boot final-check barrier lost stale temp recovery" >&2; exit 1; }
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "boot final-check barrier left lock residue" >&2; exit 1; }

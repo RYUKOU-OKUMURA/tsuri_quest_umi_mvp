@@ -6,7 +6,8 @@ set -euo pipefail
 # retired live-after cp path, even when the old environment flag is present.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
-fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_visual_qa_persist_contract.XXXXXX)"
+fixture_root=""
+fixture_root_created=0
 early_fixture_cleanup() {
   local status="$?"
   trap - EXIT HUP INT TERM
@@ -15,10 +16,31 @@ early_fixture_cleanup() {
   fi
   exit "$status"
 }
-fixture_root_created=1
 trap early_fixture_cleanup EXIT HUP INT TERM
+fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_visual_qa_persist_contract.XXXXXX)"
+fixture_root_created=1
+write_fixture_root_record() {
+  local record_path="$1"
+  python3 - "$record_path" "$fixture_root" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+record = Path(sys.argv[1])
+fixture = Path(sys.argv[2]).resolve()
+parent = record.parent
+if parent.is_symlink() or parent.resolve() != parent or parent.parent != Path("/private/tmp") or not parent.name.startswith("tsuri_title_") or parent.stat().st_uid != os.getuid():
+    raise SystemExit("fixture root record must be inside an owned physical /private/tmp/tsuri_* root")
+if not record.name.startswith("tsuri_title_exterior_visual_qa_persist_contract.") or record.is_symlink() or record.exists():
+    raise SystemExit("fixture root record must be a unique, absent regular path")
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(record, flags, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as stream:
+    stream.write(str(fixture) + "\n")
+PY
+}
 if [[ -n "${TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE:-}" ]]; then
-  printf '%s\n' "$fixture_root" >"$TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE"
+  write_fixture_root_record "$TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE"
 fi
 fixture_tools="$fixture_root/tools"
 fixture_evidence="$fixture_root/docs/qa/evidence/title"
@@ -26,6 +48,24 @@ export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterio
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$fixture_root/lock.trace"
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
+
+# The real checkout may not use this contract's alternate lock. Only the
+# copied fixture tools rooted at fixture_root are permitted to do so.
+set +e
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/real_repo_alternate.lock" \
+  "$ROOT/tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/real_repo_override_rejected.log" 2>&1
+real_repo_override_status=$?
+set -e
+[[ "$real_repo_override_status" == "125" ]] || { echo "real repository accepted external fixture lock" >&2; exit 1; }
+rg -q 'cannot override the production evidence lock path' "$fixture_root/real_repo_override_rejected.log"
+
+set +e
+TSURI_PERSIST_CONTRACT_MODE=runner_identity_negative \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/runner_identity_negative.log" 2>&1
+runner_identity_negative_status=$?
+set -e
+[[ "$runner_identity_negative_status" == "0" ]] || { echo "runner identity mismatch negative expected rc0, got $runner_identity_negative_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
+rg -q 'runner identity mismatch refused TERM/KILL pass' "$fixture_root/runner_identity_negative.log"
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 stale_child_log="$fixture_root/stale_child.log"
 stale_child_log_created=1
@@ -96,24 +136,35 @@ untrack_owned_pid_file() {
 }
 
 register_owned_pid() {
-  local pid="$1" ppid pgid start command existing
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  if [[ "${#owned_pids[@]}" -gt 0 ]]; then
+  local pid="$1" ppid pgid start command existing result=0
+  trap '' HUP INT TERM
+  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+    result=1
+  elif [[ "${#owned_pids[@]}" -gt 0 ]]; then
     for existing in "${owned_pids[@]}"; do
-      [[ "$existing" != "$pid" ]] || return 0
+      if [[ "$existing" == "$pid" ]]; then
+        trap early_fixture_cleanup HUP INT TERM
+        return 0
+      fi
     done
   fi
-  ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
-  pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
-  start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
-  command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
-  [[ "$ppid" =~ ^[0-9]+$ && "$pgid" =~ ^[0-9]+$ && -n "$start" && -n "$command" ]] || return 1
-  owned_pids+=("$pid")
-  owned_ppids+=("$ppid")
-  owned_pgids+=("$pgid")
-  owned_starts+=("$start")
-  owned_commands+=("$command")
+  if [[ "$result" == "0" ]]; then
+    ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+    command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+    if [[ ! "$ppid" =~ ^[0-9]+$ || ! "$pgid" =~ ^[0-9]+$ || -z "$start" || -z "$command" ]]; then
+      result=1
+    else
+      owned_pids+=("$pid")
+      owned_ppids+=("$ppid")
+      owned_pgids+=("$pgid")
+      owned_starts+=("$start")
+      owned_commands+=("$command")
+    fi
+  fi
+  trap early_fixture_cleanup HUP INT TERM
+  return "$result"
 }
 
 write_owned_pid_record() {
@@ -807,12 +858,12 @@ mkdir -p "$outer_conflict_backup_parent" "$outer_conflict_baseline"
 for target in "${tracked_paths[@]}"; do cp "$target" "$outer_conflict_baseline/${target##*/}"; done
 : >"$outer_conflict_gate"
 set +e
-TSURI_PERSIST_CONTRACT_MODE=restore_barrier \
+TSURI_PERSIST_CONTRACT_MODE=restore_after_check \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/outer_conflict_same_state.marker" \
 TSURI_PERSIST_CONTRACT_ROOT="$fixture_root" \
-TSURI_PERSIST_CONTRACT_RESTORE_MARKER="$outer_conflict_marker" \
-TSURI_PERSIST_CONTRACT_RESTORE_GATE="$outer_conflict_gate" \
+TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER="$outer_conflict_marker" \
+TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_GATE="$outer_conflict_gate" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/outer_conflict_live.marker" \
 TSURI_PERSIST_CONTRACT_PRODUCT_MARKER="$fixture_root/outer_conflict_product.marker" \
 TSURI_PERSIST_CONTRACT_PROCESSOR_MARKER="$fixture_root/outer_conflict_processor.marker" \
@@ -1698,8 +1749,8 @@ export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
 set +e
-TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_MARKER="$product_barrier_marker" \
-TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_GATE="$product_barrier_gate" \
+TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_MARKER="$product_barrier_marker" \
+TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE="$product_barrier_gate" \
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
   python3 "$ROOT/tools/build_title_exterior_product_evidence.py" "$product_barrier_dir" >"$fixture_root/product_barrier_old.log" 2>&1 &
 product_barrier_pid=$!
@@ -1720,8 +1771,8 @@ unlink "$product_barrier_gate"
 product_barrier_status=0
 wait "$product_barrier_pid" || product_barrier_status=$?
 set -e
-[[ "$product_barrier_status" != "0" ]] || { echo "product publish barrier unexpectedly succeeded" >&2; exit 1; }
-rg -q 'lock|identity|publish' "$fixture_root/product_barrier_old.log"
+[[ "$product_barrier_status" == "125" ]] || { echo "product publish barrier expected rc125, got $product_barrier_status" >&2; exit 1; }
+rg -q '^title_exterior_product_evidence: inherited evidence lock became unavailable before product publish$' "$fixture_root/product_barrier_old.log"
 rg -q '^new-product-owner$' "$product_barrier_dir/2026-07-27_u04_product_icon_shrink.png"
 [[ -n "$(find "$product_barrier_dir" -maxdepth 1 -name '.title_exterior_product_shrink.*' -print -quit)" ]] || { echo "product publish lost stale temp recovery" >&2; exit 1; }
 [[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "product barrier left lock residue" >&2; exit 1; }
@@ -1810,8 +1861,21 @@ find "$identity_cleanup_root" -depth -delete
 meta_root="$(mktemp -d /private/tmp/tsuri_title_exterior_visual_qa_persist_cleanup_meta.XXXXXX)"
 meta_ready="$meta_root/ready"
 meta_gate="$meta_root/gate"
-meta_fixture_file="$meta_root/fixture_root"
+meta_fixture_file="$meta_root/tsuri_title_exterior_visual_qa_persist_contract.meta_fixture_root"
 : >"$meta_gate"
+meta_bad_target="$meta_root/preexisting_sentinel"
+meta_bad_record="$meta_root/tsuri_title_exterior_visual_qa_persist_contract.bad_record"
+printf 'must-not-change\n' >"$meta_bad_target"
+ln -s "$meta_bad_target" "$meta_bad_record"
+set +e
+TSURI_PERSIST_CONTRACT_META_ONLY=1 \
+TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE="$meta_bad_record" \
+  "$0" >"$meta_root/bad_record.log" 2>&1
+meta_bad_status=$?
+set -e
+[[ "$meta_bad_status" != "0" ]] || { echo "pre-existing fixture record symlink was accepted" >&2; exit 1; }
+cmp -s <(printf 'must-not-change\n') "$meta_bad_target"
+unlink "$meta_bad_record"
 set +e
 TSURI_PERSIST_CONTRACT_META_ONLY=1 \
 TSURI_PERSIST_CONTRACT_META_READY="$meta_ready" \

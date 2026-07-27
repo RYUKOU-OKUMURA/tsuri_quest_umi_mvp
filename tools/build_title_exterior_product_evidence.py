@@ -30,6 +30,18 @@ def _is_owned_fixture_root(path: Path) -> bool:
         return False
 
 
+def _is_owned_fixture_worktree(worktree: Path, fixture_root: Path) -> bool:
+    if not _is_owned_fixture_root(fixture_root):
+        return False
+    try:
+        if worktree.is_symlink() or not worktree.is_dir() or worktree.resolve() != worktree:
+            return False
+        fixture_root = fixture_root.resolve()
+        return worktree == fixture_root or fixture_root in worktree.parents
+    except OSError:
+        return False
+
+
 def _assert_inherited_lock_owner() -> None:
     owner_pid = os.environ.get("TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID", "")
     held = os.environ.get("TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD", "0")
@@ -119,6 +131,47 @@ def _pause_before_replace() -> None:
     raise RuntimeError("product publish pause gate timed out")
 
 
+def _pause_after_lock_check() -> None:
+    marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_MARKER", "")
+    if not marker_name:
+        return
+    marker = Path(marker_name)
+    gate = Path(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE", ""))
+    fixture_root_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
+    fixture_root_raw = Path(fixture_root_name)
+    fixture_root = fixture_root_raw.resolve()
+    if (
+        not _is_owned_fixture_root(fixture_root_raw)
+        or marker.parent != fixture_root
+        or gate.parent != fixture_root
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", marker.name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name)
+        or marker.exists()
+        or marker.is_symlink()
+        or not gate.is_file()
+        or gate.is_symlink()
+    ):
+        raise RuntimeError("product final-check barrier files are invalid")
+    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    marker_stat = marker.lstat()
+    try:
+        for _ in range(600):
+            if not gate.exists() and not gate.is_symlink():
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("product final-check barrier gate timed out")
+    finally:
+        try:
+            current = marker.lstat()
+            if (current.st_dev, current.st_ino, current.st_uid, current.st_size) != (marker_stat.st_dev, marker_stat.st_ino, marker_stat.st_uid, 0):
+                raise RuntimeError("product final-check barrier marker identity changed")
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _mean_difference(left: Image.Image, right: Image.Image) -> float:
     diff = ImageChops.difference(left.convert("RGB"), right.convert("RGB"))
     histogram = diff.histogram()
@@ -139,7 +192,7 @@ def main() -> int:
         "/private/tmp/tsuri_title_exterior_evidence_publish.lock",
     )).resolve()
     fixture_root_for_lock = Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", str(ROOT)))
-    if evidence_dir == canonical_evidence_dir and not _is_owned_fixture_root(fixture_root_for_lock) and configured_lock != Path("/private/tmp/tsuri_title_exterior_evidence_publish.lock"):
+    if evidence_dir == canonical_evidence_dir and not _is_owned_fixture_worktree(ROOT, fixture_root_for_lock) and configured_lock != Path("/private/tmp/tsuri_title_exterior_evidence_publish.lock"):
         raise RuntimeError("canonical repository product evidence cannot override the production evidence lock path")
     if evidence_dir == canonical_evidence_dir and lock_snapshot is None:
         raise RuntimeError("product evidence requires the inherited U-04 evidence lock for the canonical directory")
@@ -164,6 +217,8 @@ def main() -> int:
         shrink.save(temp_name, format="PNG", optimize=False, compress_level=9)
         _assert_lock_snapshot(lock_snapshot)
         _pause_before_replace()
+        _assert_lock_snapshot(lock_snapshot)
+        _pause_after_lock_check()
         _assert_lock_snapshot(lock_snapshot)
         os.replace(temp_name, product_target)
         temp_name = ""

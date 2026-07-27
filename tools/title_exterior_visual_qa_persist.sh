@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_LOGICAL="$(cd "$(dirname "$0")/.." && pwd -L)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
 boot_home=""
@@ -197,17 +196,24 @@ try:
         finally:
             os.close(file_fd)
         quarantine = f".{name}.owned.{os.getpid()}"
-        if os.path.lexists(os.path.join(parent, quarantine)):
-            raise RuntimeError("restore barrier marker quarantine already exists")
-        os.rename(name, quarantine, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        quarantine_fd = os.open(quarantine, file_flags, dir_fd=directory_fd)
+        os.mkdir(os.path.join(parent, quarantine), 0o700)
+        quarantine_fd = os.open(os.path.join(parent, quarantine), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=directory_fd)
         try:
-            quarantine_stat = os.fstat(quarantine_fd)
-            if f"{quarantine_stat.st_dev}:{quarantine_stat.st_ino}" != expected_dev_inode:
-                raise RuntimeError("restore barrier marker quarantine identity changed")
+            os.rename(name, "marker", src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
+            moved_fd = os.open("marker", file_flags, dir_fd=quarantine_fd)
+            try:
+                quarantine_stat = os.fstat(moved_fd)
+                quarantine_content = os.read(moved_fd, 1 << 20)
+                if (f"{quarantine_stat.st_dev}:{quarantine_stat.st_ino}" != expected_dev_inode
+                        or pwd.getpwuid(quarantine_stat.st_uid).pw_name != expected_owner
+                        or quarantine_content != (expected_content + "\n").encode()):
+                    raise RuntimeError("restore barrier marker quarantine identity/content changed")
+            finally:
+                os.close(moved_fd)
+            os.unlink("marker", dir_fd=quarantine_fd)
         finally:
             os.close(quarantine_fd)
-        os.unlink(quarantine, dir_fd=directory_fd)
+        os.rmdir(os.path.join(parent, quarantine))
     finally:
         os.close(directory_fd)
 except (OSError, RuntimeError) as error:
@@ -272,11 +278,15 @@ restore_persist_evidence() {
       [[ -e "$restore_tmp" && ! -L "$restore_tmp" ]] && unlink "$restore_tmp"
       return 1
     fi
-    if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "restore_barrier" && "$target" == "${persist_tracked_paths[0]}" ]]; then
+	if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "restore_barrier" && "$target" == "${persist_tracked_paths[0]}" ]]; then
       create_restore_barrier_marker || return 1
-      while [[ -e "$barrier_gate" || -L "$barrier_gate" ]]; do sleep 0.05; done
-    fi
-    if ! lock_matches_snapshot; then
+		while [[ -e "$barrier_gate" || -L "$barrier_gate" ]]; do sleep 0.05; done
+	fi
+	if [[ "$target" == "${persist_tracked_paths[0]}" && -n "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER:-}" ]]; then
+		title_exterior_prepare_barrier_marker "$TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_GATE:-}" || return 1
+		title_exterior_wait_barrier_gate "$TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_GATE:-}" || return 1
+	fi
+	if ! lock_matches_snapshot; then
       mkdir -p "$persist_backup_root/recovery"
       recovery_tmp="$persist_backup_root/recovery/${target_base}.$$.restore"
       if ! mv -f "$restore_tmp" "$recovery_tmp"; then
@@ -526,13 +536,22 @@ clear_managed_child_state() {
 
 managed_runner_identity_matches() {
 	local pid="$1" current_start current_group current_command
-	[[ -n "$pid" && "$pid" == "$managed_child_pid" ]] || return 1
+	if [[ -z "$pid" || "$pid" != "$managed_child_pid" ]]; then
+		return 1
+	fi
 	current_start="$(process_start_identity "$pid")"
 	current_group="$(process_group_id "$pid")"
 	current_command="$(process_command_identity "$pid")"
-	[[ -n "$current_start" && "$current_start" == "$managed_child_start" ]]
-	[[ -n "$current_group" && "$current_group" == "$managed_child_group" ]]
-	[[ -n "$current_command" && "$current_command" == "$managed_child_command" ]]
+	if [[ -z "$current_start" || "$current_start" != "$managed_child_start" ]]; then
+		return 1
+	fi
+	if [[ -z "$current_group" || "$current_group" != "$managed_child_group" ]]; then
+		return 1
+	fi
+	if [[ -z "$current_command" || "$current_command" != "$managed_child_command" ]]; then
+		return 1
+	fi
+	return 0
 }
 
 managed_runner_live() {
@@ -652,8 +671,12 @@ run_managed() {
 	managed_spawn_in_progress=0
 	if [[ "$managed_signal_pending" != "0" ]]; then
 		pending_signal="$managed_signal_pending"
-		if [[ -n "$managed_child_pid" ]]; then
+		if [[ -n "$managed_child_pid" ]] && managed_runner_identity_matches "$managed_child_pid"; then
 			kill -TERM "$managed_child_pid" 2>/dev/null || true
+		elif [[ -n "$managed_child_pid" ]] && managed_runner_live "$managed_child_pid"; then
+			echo "persist signal refused TERM for an unverified runner identity" >&2
+			managed_signal_pending=125
+			managed_keep_state=1
 		else
 			child_status=125
 		fi
@@ -668,12 +691,16 @@ run_managed() {
 	# the trap defers the outer exit until the PID/log state is cleared.
 	managed_wait_in_progress=1
 	managed_clear_in_progress=1
+	# Snapshot the runner and all currently owned descendants before wait. This
+	# preserves a late-cleanup diagnosis even when the runner exits rc125 and
+	# cannot be rediscovered after it reparents its children.
+	collect_managed_descendants
 	if wait "$managed_child_pid"; then
 	  child_status=0
 	else
 	  child_status=$?
 	fi
-	if [[ "$managed_signal_pending" != "0" || "$pending_signal" != "0" ]] && managed_runner_live "$managed_child_pid"; then
+	if [[ "$managed_signal_pending" != "0" || "$pending_signal" != "0" || "$child_status" == "125" ]] && managed_runner_live "$managed_child_pid"; then
 		collect_managed_descendants
 	fi
 	# Bash may interrupt wait(2) to run the signal trap while the runner is
@@ -1060,8 +1087,12 @@ persist_signal() {
 		*) managed_signal_pending=125 ;;
 	esac
 	if [[ "$managed_wait_in_progress" == "1" ]]; then
-		if [[ -n "$managed_child_pid" ]]; then
+		if [[ -n "$managed_child_pid" ]] && managed_runner_identity_matches "$managed_child_pid"; then
 			kill -TERM "$managed_child_pid" 2>/dev/null || true
+		elif [[ -n "$managed_child_pid" ]] && managed_runner_live "$managed_child_pid"; then
+			echo "persist signal refused TERM for an unverified runner identity" >&2
+			managed_signal_pending=125
+			managed_keep_state=1
 		fi
 		return 0
 	fi
@@ -1073,6 +1104,45 @@ persist_signal() {
 trap 'persist_signal HUP' HUP
 trap 'persist_signal INT' INT
 trap 'persist_signal TERM' TERM
+
+# Contract-only direct-runner identity negative. Every saved identity field is
+# checked fail-closed; only after restoring the complete saved identity may the
+# owned child be reaped.
+if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "runner_identity_negative" ]]; then
+	managed_runner_identity_test_pid=""
+	cleanup_runner_identity_test() {
+		local status="$?"
+		trap - EXIT HUP INT TERM
+		if [[ -n "$managed_runner_identity_test_pid" ]] && kill -0 "$managed_runner_identity_test_pid" 2>/dev/null; then
+			kill -KILL "$managed_runner_identity_test_pid" 2>/dev/null || true
+			wait "$managed_runner_identity_test_pid" 2>/dev/null || true
+		fi
+		exit "$status"
+	}
+	trap cleanup_runner_identity_test EXIT HUP INT TERM
+	/bin/sleep 60 &
+	managed_runner_identity_test_pid=$!
+	managed_child_pid="$managed_runner_identity_test_pid"
+	managed_child_start="$(process_start_identity "$managed_child_pid")"
+	managed_child_group="$(process_group_id "$managed_child_pid")"
+	managed_child_command="$(process_command_identity "$managed_child_pid")"
+	[[ -n "$managed_child_start" && -n "$managed_child_group" && -n "$managed_child_command" ]] || exit 125
+	saved_runner_start="$managed_child_start"
+	saved_runner_group="$managed_child_group"
+	saved_runner_command="$managed_child_command"
+	managed_child_start="runner-start-mismatch"
+	managed_runner_identity_matches "$managed_child_pid" && { echo "runner start mismatch was accepted" >&2; exit 1; }
+	managed_child_start="$saved_runner_start"
+	managed_child_group="runner-group-mismatch"
+	managed_runner_identity_matches "$managed_child_pid" && { echo "runner group mismatch was accepted" >&2; exit 1; }
+	managed_child_group="$saved_runner_group"
+	managed_child_command="runner-command-mismatch"
+	managed_runner_identity_matches "$managed_child_pid" && { echo "runner command mismatch was accepted" >&2; exit 1; }
+	managed_child_command="$saved_runner_command"
+	managed_runner_identity_matches "$managed_child_pid" || { echo "saved runner identity was rejected" >&2; exit 1; }
+	echo "title_exterior_visual_qa_persist: runner identity mismatch refused TERM/KILL pass"
+	exit 0
+fi
 
 # Contract-only path: exercise the real persist cleanup trap when a live child
 # has an unverifiable identity.  The recovery artifacts are supplied by the
@@ -1148,7 +1218,7 @@ PY
 fi
 
 fixture_lock_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-$ROOT}"
-if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && { [[ "$ROOT_LOGICAL" != "$ROOT" ]] || ! title_exterior_is_owned_fixture_root "$fixture_lock_root"; }; then
+if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && ! title_exterior_is_owned_fixture_worktree "$ROOT" "$fixture_lock_root"; then
 	echo "canonical repository persist cannot override the production evidence lock path" >&2
 	exit 125
 fi

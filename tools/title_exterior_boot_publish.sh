@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_LOGICAL="$(cd "$(dirname "$0")/.." && pwd -L)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
 publish_lock_guarded=0
@@ -66,7 +65,7 @@ if [[ "$target_parent/$target_base" == "$canonical_target" ]]; then
 		exit 125
 	}
 	fixture_lock_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-$ROOT}"
-	if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && { [[ "$ROOT_LOGICAL" != "$ROOT" ]] || ! title_exterior_is_owned_fixture_root "$fixture_lock_root"; }; then
+	if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && ! title_exterior_is_owned_fixture_worktree "$ROOT" "$fixture_lock_root"; then
 		echo "canonical repository boot publish cannot override the production evidence lock path" >&2
 		exit 125
 	fi
@@ -114,6 +113,13 @@ if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_MARKER:-}" ]]; then
 		sleep 0.05
 	done
 	[[ ! -e "$gate" && ! -L "$gate" ]] || { echo "boot publish pause gate timed out" >&2; exit 125; }
+	assert_inherited_lock_owner || exit 125
+fi
+if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER:-}" ]]; then
+	barrier_marker="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER}"
+	barrier_gate="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_GATE:-}"
+	title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || { publish_lock_failed=1; echo "boot publish final-check barrier could not be created" >&2; exit 125; }
+	title_exterior_wait_barrier_gate "$barrier_marker" "$barrier_gate" || { publish_lock_failed=1; echo "boot publish final-check barrier failed" >&2; exit 125; }
 	assert_inherited_lock_owner || exit 125
 fi
 mv -f "$publish_tmp" "$target_path"

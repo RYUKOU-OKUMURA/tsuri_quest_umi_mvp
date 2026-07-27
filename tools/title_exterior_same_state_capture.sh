@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_LOGICAL="$(cd "$(dirname "$0")/.." && pwd -L)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
 fixture_lock_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-$ROOT}"
-if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && { [[ "$ROOT_LOGICAL" != "$ROOT" ]] || ! title_exterior_is_owned_fixture_root "$fixture_lock_root"; }; then
+if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && ! title_exterior_is_owned_fixture_worktree "$ROOT" "$fixture_lock_root"; then
 	echo "canonical repository same-state capture cannot override the production evidence lock path" >&2
 	exit 125
 fi
@@ -138,6 +137,11 @@ rollback_transaction() {
 			echo "same-state rollback refused immediately before restore; retained staged recovery: $recovery_tmp" >&2
 			return 1
 		fi
+		if [[ "$target" == "${transaction_targets[0]}" && -n "${TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER:-}" ]]; then
+			title_exterior_prepare_barrier_marker "$TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_GATE:-}" || return 1
+			title_exterior_wait_barrier_gate "$TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_GATE:-}" || return 1
+			lock_matches_snapshot || return 1
+		fi
 		mv -f "$restore_tmp" "$target" || return 1
 	done
 }
@@ -146,7 +150,7 @@ cleanup_capture() {
 	local exit_status="$?"
 	local rollback_failed=0
 	trap - EXIT ERR
-	trap '' INT TERM
+	trap '' HUP INT TERM
 	set +e
 	if [[ "$transaction_committed" != "1" ]]; then
 		if ! rollback_transaction; then
@@ -199,26 +203,30 @@ try:
         finally:
             os.close(file_fd)
         quarantine = f".{name}.owned.{os.getpid()}"
-        if os.path.lexists(os.path.join(parent, quarantine)):
-            raise RuntimeError("marker quarantine path already exists")
-        # Isolate the already-verified directory entry before unlinking it.
-        # A concurrent replacement remains at the original name; it is never
-        # unlinked by this cleanup. The quarantined inode is revalidated.
-        os.rename(name, quarantine, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        quarantine_fd = os.open(quarantine, file_flags, dir_fd=directory_fd)
+        # A private directory makes the rename destination non-replaceable by
+        # a concurrent entry. A swapped source is quarantined and then fails
+        # identity/content validation without deleting the unrelated entry.
+        os.mkdir(os.path.join(parent, quarantine), 0o700)
+        quarantine_fd = os.open(os.path.join(parent, quarantine), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=directory_fd)
         try:
-            quarantine_stat = os.fstat(quarantine_fd)
-            quarantine_content = b""
-            while True:
-                chunk = os.read(quarantine_fd, 4096)
-                if not chunk:
-                    break
-                quarantine_content += chunk
-            if f"{quarantine_stat.st_dev}:{quarantine_stat.st_ino}" != expected_dev_inode or pwd.getpwuid(quarantine_stat.st_uid).pw_name != expected_owner or quarantine_content != expected_bytes:
-                raise RuntimeError("marker quarantine identity/content mismatch")
+            os.rename(name, "marker", src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
+            moved_fd = os.open("marker", file_flags, dir_fd=quarantine_fd)
+            try:
+                quarantine_stat = os.fstat(moved_fd)
+                quarantine_content = b""
+                while True:
+                    chunk = os.read(moved_fd, 4096)
+                    if not chunk:
+                        break
+                    quarantine_content += chunk
+                if f"{quarantine_stat.st_dev}:{quarantine_stat.st_ino}" != expected_dev_inode or pwd.getpwuid(quarantine_stat.st_uid).pw_name != expected_owner or quarantine_content != expected_bytes:
+                    raise RuntimeError("marker quarantine identity/content mismatch")
+            finally:
+                os.close(moved_fd)
+            os.unlink("marker", dir_fd=quarantine_fd)
         finally:
             os.close(quarantine_fd)
-        os.unlink(quarantine, dir_fd=directory_fd)
+        os.rmdir(os.path.join(parent, quarantine))
     finally:
         os.close(directory_fd)
 except (OSError, RuntimeError) as error:
@@ -412,6 +420,11 @@ fi
 publish_move_count=0
 for target in "${transaction_targets[@]}"; do
 	assert_publish_lock_owner
+	if [[ "$publish_move_count" == "0" && -n "${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER:-}" ]]; then
+		title_exterior_prepare_barrier_marker "$TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_GATE:-}" || exit 125
+		title_exterior_wait_barrier_gate "$TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_GATE:-}" || exit 125
+		assert_publish_lock_owner || exit 125
+	fi
 	mv -f "$transaction_root/stage/${target##*/}" "$target"
 	publish_move_count=$((publish_move_count + 1))
 	if [[ "${TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES:-}" == "$publish_move_count" ]]; then

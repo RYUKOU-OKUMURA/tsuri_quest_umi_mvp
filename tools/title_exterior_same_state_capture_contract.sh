@@ -4,7 +4,8 @@ set -euo pipefail
 # A failed capture must not publish a partially refreshed before/after batch.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
-fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_contractXXXXXX)"
+fixture_root=""
+fixture_root_created=0
 early_fixture_cleanup() {
 	local status="$?"
 	trap - EXIT HUP INT TERM
@@ -13,8 +14,9 @@ early_fixture_cleanup() {
 	fi
 	exit "$status"
 }
-fixture_root_created=1
 trap early_fixture_cleanup EXIT HUP INT TERM
+fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_contractXXXXXX)"
+fixture_root_created=1
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root"
 mutation_worktree="$fixture_root/mutation_worktree"
 fake_godot="$fixture_root/fake_godot"
@@ -99,6 +101,17 @@ export TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT="$transaction_parent"
 # Every fixture that can publish evidence runs in its own clean detached
 # worktree. The main checkout is a read-only subject of this contract.
 git -C "$ROOT" worktree add --detach "$mutation_worktree" HEAD >/dev/null
+
+# The real checkout may not use an external fixture lock even when the caller
+# supplies the isolated-fixture flag. Only a copied worktree inside that root
+# may use the alternate lock.
+set +e
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/real_repo_alternate.lock" \
+	"$ROOT/tools/title_exterior_same_state_capture.sh" >"$fixture_root/real_repo_override_rejected.log" 2>&1
+real_repo_override_status=$?
+set -e
+[[ "$real_repo_override_status" == "125" ]] || { echo "real repository accepted external fixture lock" >&2; exit 1; }
+rg -q 'cannot override the production evidence lock path' "$fixture_root/real_repo_override_rejected.log"
 
 same_state_repo_symlink="$fixture_root/repo_symlink"
 ln -s "$ROOT" "$same_state_repo_symlink"
@@ -267,11 +280,11 @@ unlink "$late_pause_gate"
 late_writer_status=0
 wait "$late_writer_pid" || late_writer_status=$?
 set -e
-[[ "$late_writer_status" != "0" ]] || {
+[[ "$late_writer_status" == "125" ]] || {
 	echo "late-writer child unexpectedly published after parent lock release" >&2
 	exit 1
 }
-rg -q 'inherited evidence lock owner/token is no longer valid|publish refused' "$fixture_root/late_writer.log"
+rg -q '^same-state publish refused: evidence lock owner/token/inode is no longer valid$' "$fixture_root/late_writer.log"
 rg -q '^replacement-sentinel$' "$late_pause_marker"
 for target in "${tracked_paths[@]}"; do
 	shasum -a 256 "$target"
@@ -285,6 +298,53 @@ late_recovery_root="$(sed -n 's/.*preserving recovery transaction root: //p' "$f
 if [[ -n "$late_recovery_root" && -d "$late_recovery_root" ]]; then
 	find "$late_recovery_root" -depth -delete
 fi
+
+# Barrier after the first publish lock check: the old writer must re-check
+# before its first mv after a new owner has published a complete batch.
+after_check_marker="$fixture_root/after_publish_check.marker"
+after_check_gate="$fixture_root/after_publish_check.gate"
+: >"$after_check_gate"
+acquire_title_exterior_evidence_lock
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+set +e
+TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish \
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
+TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER="$after_check_marker" \
+TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_GATE="$after_check_gate" \
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/after_publish_check_old.log" 2>&1 &
+after_check_old_pid=$!
+for _attempt in $(seq 1 300); do
+	[[ -e "$after_check_marker" ]] && break
+	sleep 0.05
+done
+[[ -e "$after_check_marker" ]] || { echo "same-state after-check barrier was not reached" >&2; kill -KILL "$after_check_old_pid" 2>/dev/null || true; wait "$after_check_old_pid" 2>/dev/null || true; exit 1; }
+release_title_exterior_evidence_lock
+(
+	set -euo pipefail
+	unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+	source "$ROOT/tools/title_exterior_evidence_lock.sh"
+	acquire_title_exterior_evidence_lock
+	for target in "${tracked_paths[@]}"; do printf 'new-owner-after-check\n' >"$target"; done
+	for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done >"$fixture_root/after_publish_check_new_hashes.txt"
+	release_title_exterior_evidence_lock
+) >"$fixture_root/after_publish_check_new.log" 2>&1
+unlink "$after_check_gate"
+after_check_old_status=0
+wait "$after_check_old_pid" || after_check_old_status=$?
+set -e
+[[ "$after_check_old_status" == "125" ]] || { echo "same-state after-check barrier expected rc125, got $after_check_old_status" >&2; cat "$fixture_root/after_publish_check_old.log" >&2; exit 1; }
+rg -q 'publish refused|owner/token/inode changed' "$fixture_root/after_publish_check_old.log"
+for target in "${tracked_paths[@]}"; do rg -q '^new-owner-after-check$' "$target" || exit 1; done
+cmp -s "$fixture_root/after_publish_check_new_hashes.txt" <(for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done)
+after_check_recovery_root="$(sed -n 's/.*preserving recovery transaction root: //p' "$fixture_root/after_publish_check_old.log" | tail -1 || true)"
+[[ -n "$after_check_recovery_root" && -d "$after_check_recovery_root/backup" ]] || { echo "same-state after-check barrier did not retain recovery" >&2; exit 1; }
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || exit 1
+acquire_title_exterior_evidence_lock
+git -C "$mutation_worktree" restore -- docs/qa/evidence/title
+release_title_exterior_evidence_lock
+find "$after_check_recovery_root" -depth -delete
 
 # True rollback race: the old child has a transaction/backup, the parent lock
 # is released, and a new owner publishes every canonical target before the old
@@ -529,6 +589,52 @@ if ! cmp -s "$rollback_failure_dirs_before" "$rollback_failure_dirs_after"; then
 	diff -u "$rollback_failure_dirs_before" "$rollback_failure_dirs_after" >&2 || true
 	exit 1
 fi
+
+# Rollback's staged restore also has a post-check barrier. A new owner batch
+# must survive while the old rollback returns 125 with its recovery root.
+rollback_check_marker="$fixture_root/rollback_after_check.marker"
+rollback_check_gate="$fixture_root/rollback_after_check.gate"
+: >"$rollback_check_gate"
+acquire_title_exterior_evidence_lock
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+set +e
+TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES=5 \
+TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER="$rollback_check_marker" \
+TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_GATE="$rollback_check_gate" \
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/rollback_after_check_old.log" 2>&1 &
+rollback_check_old_pid=$!
+for _attempt in $(seq 1 300); do
+	[[ -e "$rollback_check_marker" ]] && break
+	sleep 0.05
+done
+[[ -e "$rollback_check_marker" ]] || { echo "rollback after-check barrier was not reached" >&2; kill -KILL "$rollback_check_old_pid" 2>/dev/null || true; wait "$rollback_check_old_pid" 2>/dev/null || true; exit 1; }
+release_title_exterior_evidence_lock
+(
+	set -euo pipefail
+	unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+	source "$ROOT/tools/title_exterior_evidence_lock.sh"
+	acquire_title_exterior_evidence_lock
+	for target in "${tracked_paths[@]}"; do printf 'new-owner-rollback-check\n' >"$target"; done
+	for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done >"$fixture_root/rollback_after_check_new_hashes.txt"
+	release_title_exterior_evidence_lock
+) >"$fixture_root/rollback_after_check_new.log" 2>&1
+unlink "$rollback_check_gate"
+rollback_check_old_status=0
+wait "$rollback_check_old_pid" || rollback_check_old_status=$?
+set -e
+[[ "$rollback_check_old_status" == "125" ]] || { echo "rollback after-check barrier expected rc125, got $rollback_check_old_status" >&2; cat "$fixture_root/rollback_after_check_old.log" >&2; exit 1; }
+for target in "${tracked_paths[@]}"; do rg -q '^new-owner-rollback-check$' "$target" || exit 1; done
+cmp -s "$fixture_root/rollback_after_check_new_hashes.txt" <(for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done)
+rollback_check_recovery_root="$(sed -n 's/.*preserving recovery transaction root: //p' "$fixture_root/rollback_after_check_old.log" | tail -1 || true)"
+[[ -n "$rollback_check_recovery_root" && -d "$rollback_check_recovery_root/backup" ]] || exit 1
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || exit 1
+acquire_title_exterior_evidence_lock
+git -C "$mutation_worktree" restore -- docs/qa/evidence/title
+release_title_exterior_evidence_lock
+find "$rollback_check_recovery_root" -depth -delete
 
 # Two direct same-state runs must be single-writer. The failing run may be
 # scheduled before or after success, but its rollback must never erase the

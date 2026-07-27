@@ -26,6 +26,122 @@ title_exterior_is_owned_fixture_root() {
 	[[ "$(stat -f '%Su' "$canonical" 2>/dev/null || true)" == "$(id -un)" ]]
 }
 
+# An alternate lock is safe only when the helper itself is running from the
+# disposable physical worktree owned by the fixture.  Merely pointing a real
+# checkout at an owned /private/tmp root would otherwise permit a second lock
+# to publish into the canonical repository evidence.
+title_exterior_is_owned_fixture_worktree() {
+	local worktree="$1" fixture_root="$2" canonical_worktree canonical_fixture
+	title_exterior_is_owned_fixture_root "$fixture_root" || return 1
+	[[ -d "$worktree" && ! -L "$worktree" ]] || return 1
+	canonical_worktree="$(cd "$worktree" 2>/dev/null && pwd -P)" || return 1
+	canonical_fixture="$(cd "$fixture_root" 2>/dev/null && pwd -P)" || return 1
+	[[ "$worktree" == "$canonical_worktree" && "$fixture_root" == "$canonical_fixture" ]] || return 1
+	case "$canonical_worktree/" in
+		"$canonical_fixture/"*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+title_exterior_barrier_marker_inode=""
+title_exterior_barrier_marker_owner=""
+title_exterior_barrier_marker_content=""
+
+title_exterior_prepare_barrier_marker() {
+	local marker="$1" gate="$2" fixture_root parent gate_parent marker_base gate_base marker_tmp
+	fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
+	title_exterior_is_owned_fixture_root "$fixture_root" || return 1
+	parent="$(dirname "$marker")"
+	gate_parent="$(dirname "$gate")"
+	marker_base="$(basename "$marker")"
+	gate_base="$(basename "$gate")"
+	[[ "$parent" == "$fixture_root" && "$gate_parent" == "$fixture_root" ]] || return 1
+	[[ "$(cd "$parent" 2>/dev/null && pwd -P)" == "$fixture_root" ]] || return 1
+	[[ "$marker_base" =~ ^[A-Za-z0-9._-]+$ && "$gate_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+	[[ ! -e "$marker" && ! -L "$marker" && -f "$gate" && ! -L "$gate" ]] || return 1
+	marker_tmp="$(mktemp "$fixture_root/.u04_lock_barrier_marker.XXXXXX")" || return 1
+	printf '%s\n' "$$" >"$marker_tmp"
+	if ! ln "$marker_tmp" "$marker"; then
+		unlink "$marker_tmp"
+		return 1
+	fi
+	unlink "$marker_tmp"
+	title_exterior_barrier_marker_inode="$(stat -f '%d:%i' "$marker" 2>/dev/null || true)"
+	title_exterior_barrier_marker_owner="$(stat -f '%Su' "$marker" 2>/dev/null || true)"
+	title_exterior_barrier_marker_content="$$"
+	[[ -n "$title_exterior_barrier_marker_inode" && "$title_exterior_barrier_marker_owner" == "$(id -un)" ]]
+}
+
+title_exterior_remove_barrier_marker() {
+	local marker="$1"
+	python3 - "$marker" "$title_exterior_barrier_marker_inode" "$title_exterior_barrier_marker_owner" "$title_exterior_barrier_marker_content" <<'PY'
+import os
+import pwd
+import sys
+
+path, expected_dev_inode, expected_owner, expected_content = sys.argv[1:]
+parent, name = os.path.split(path)
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+try:
+    directory_fd = os.open(parent, directory_flags)
+    quarantine_dir = f".{name}.owned.{os.getpid()}"
+    os.mkdir(os.path.join(parent, quarantine_dir), 0o700)
+    try:
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        file_fd = os.open(name, file_flags, dir_fd=directory_fd)
+        try:
+            stat_result = os.fstat(file_fd)
+            content = os.read(file_fd, 1 << 20)
+        finally:
+            os.close(file_fd)
+        expected_bytes = (expected_content + "\n").encode()
+        if (f"{stat_result.st_dev}:{stat_result.st_ino}" != expected_dev_inode
+                or pwd.getpwuid(stat_result.st_uid).pw_name != expected_owner
+                or content != expected_bytes):
+            raise RuntimeError("barrier marker identity/content mismatch")
+        quarantine_fd = os.open(os.path.join(parent, quarantine_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=directory_fd)
+        try:
+            os.rename(name, "marker", src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
+            moved_fd = os.open("marker", file_flags, dir_fd=quarantine_fd)
+            try:
+                moved = os.fstat(moved_fd)
+                moved_content = os.read(moved_fd, 1 << 20)
+            finally:
+                os.close(moved_fd)
+            if (f"{moved.st_dev}:{moved.st_ino}" != expected_dev_inode
+                    or pwd.getpwuid(moved.st_uid).pw_name != expected_owner
+                    or moved_content != expected_bytes):
+                raise RuntimeError("barrier marker quarantine identity/content mismatch")
+            os.unlink("marker", dir_fd=quarantine_fd)
+        finally:
+            os.close(quarantine_fd)
+        os.rmdir(os.path.join(parent, quarantine_dir))
+    except Exception:
+        # Keep the quarantined inode for recovery when a concurrent replacement
+        # was detected. The unrelated entry at the original name is never
+        # unlinked by this cleanup.
+        raise
+    finally:
+        os.close(directory_fd)
+except (OSError, RuntimeError) as error:
+    print(f"safe barrier marker cleanup refused: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
+title_exterior_wait_barrier_gate() {
+	local marker="$1" gate="$2" attempt
+	for attempt in $(seq 1 600); do
+		if [[ ! -e "$gate" && ! -L "$gate" ]]; then
+			title_exterior_remove_barrier_marker "$marker"
+			return $?
+		fi
+		sleep 0.05
+	done
+	title_exterior_remove_barrier_marker "$marker" || true
+	return 1
+}
+
 trace_title_exterior_evidence_lock() {
 	if [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE:-}" ]]; then
 		printf '%s pid=%s event=%s\n' "$(date +%s)" "$$" "$1" >>"$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE"
