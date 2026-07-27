@@ -67,6 +67,12 @@ EXPLAINED_WARNING_SCOPE_RULES = {
     ("direct_scene", "tools/main_navigation_smoke.tscn"): [
         (re.compile(r"^WARNING: 未知の画面IDです: unknown_screen$"), "main navigation smokeの未知route拒否fixture"),
     ],
+    ("direct_scene", "tools/fishing_input_smoke.tscn"): [
+        (
+            re.compile(r"^WARNING: 4 ObjectDB instances were leaked at exit \(run with `--verbose` for details\)\.$"),
+            "fishing input smoke終了時に観測済みのAudioStream cleanup診断",
+        ),
+    ],
     ("save_system", SAVE_SYSTEM_WARNING_SCOPE): [
         (re.compile(r"^WARNING: Exponent too high$"), "save verifierの極端な指数を含む破損JSON fixture"),
     ],
