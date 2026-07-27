@@ -5,14 +5,20 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 fixture_root=""
 fixture_root_created=0
 early_fixture_cleanup() {
-	local status="$?"
+	local status="${1:-$?}"
 	trap - EXIT HUP INT TERM
 	if [[ -d "${fixture_root:-}" && ! -L "${fixture_root:-}" && "${fixture_root_created:-0}" == "1" ]]; then
 		find "$fixture_root" -depth -delete
 	fi
 	exit "$status"
 }
-trap early_fixture_cleanup EXIT HUP INT TERM
+early_fixture_signal_cleanup() {
+	early_fixture_cleanup "$1"
+}
+trap early_fixture_cleanup EXIT
+trap 'early_fixture_signal_cleanup 129' HUP
+trap 'early_fixture_signal_cleanup 130' INT
+trap 'early_fixture_signal_cleanup 143' TERM
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_boot_publish_contract.XXXXXX)"
 fixture_root_created=1
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1

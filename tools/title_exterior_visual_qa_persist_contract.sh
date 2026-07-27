@@ -9,14 +9,24 @@ export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
 fixture_root=""
 fixture_root_created=0
 early_fixture_cleanup() {
-  local status="$?"
+  local status="${1:-$?}"
   trap - EXIT HUP INT TERM
   if [[ -d "${fixture_root:-}" && ! -L "${fixture_root:-}" && "${fixture_root_created:-0}" == "1" ]]; then
-    find "$fixture_root" -depth -delete
+    if [[ "${TSURI_PERSIST_CONTRACT_KEEP_FIXTURE:-0}" == "1" ]]; then
+      echo "persist contract retained fixture root: $fixture_root" >&2
+    else
+      find "$fixture_root" -depth -delete
+    fi
   fi
   exit "$status"
 }
-trap early_fixture_cleanup EXIT HUP INT TERM
+early_fixture_signal_cleanup() {
+  early_fixture_cleanup "$1"
+}
+trap early_fixture_cleanup EXIT
+trap 'early_fixture_signal_cleanup 129' HUP
+trap 'early_fixture_signal_cleanup 130' INT
+trap 'early_fixture_signal_cleanup 143' TERM
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_visual_qa_persist_contract.XXXXXX)"
 fixture_root_created=1
 write_fixture_root_record() {
@@ -135,7 +145,9 @@ register_owned_pid() {
   elif [[ "${#owned_pids[@]}" -gt 0 ]]; then
     for existing in "${owned_pids[@]}"; do
       if [[ "$existing" == "$pid" ]]; then
-        trap early_fixture_cleanup HUP INT TERM
+        trap 'early_fixture_signal_cleanup 129' HUP
+        trap 'early_fixture_signal_cleanup 130' INT
+        trap 'early_fixture_signal_cleanup 143' TERM
         return 0
       fi
     done
@@ -155,7 +167,9 @@ register_owned_pid() {
       owned_commands+=("$command")
     fi
   fi
-  trap early_fixture_cleanup HUP INT TERM
+  trap 'early_fixture_signal_cleanup 129' HUP
+  trap 'early_fixture_signal_cleanup 130' INT
+  trap 'early_fixture_signal_cleanup 143' TERM
   return "$result"
 }
 
@@ -398,7 +412,7 @@ cleanup_owned_processes() {
 cleanup() {
   local exit_status="$?" pid_adoption_failed=0
   trap - EXIT
-  trap '' INT TERM
+  trap '' HUP INT TERM
   set +e
   # Recover only PID files with an atomic, fixture-owned identity record. A
   # cleanup path must never infer ownership from a reused PID number.
@@ -422,7 +436,7 @@ cleanup() {
       echo "persist contract could not remove real fixture worktree; retaining fixture root: $real_worktree" >&2
     fi
   fi
-  if [[ "$exit_status" != "125" && -d "$fixture_root" ]]; then
+  if [[ "$exit_status" != "125" && -d "$fixture_root" && "${TSURI_PERSIST_CONTRACT_KEEP_FIXTURE:-0}" != "1" ]]; then
     find "$fixture_root" -depth -delete
   elif [[ -d "$fixture_root" ]]; then
     echo "persist contract cleanup retained fixture root for diagnosis: $fixture_root" >&2
@@ -440,7 +454,7 @@ cleanup() {
   if [[ "$exit_status" == "0" ]]; then
     echo "title_exterior_visual_qa_persist_contract: deterministic delegation, no live cp, failure hash preservation pass"
   fi
-  trap - INT TERM
+  trap - HUP INT TERM
   exit "$exit_status"
 }
 trap cleanup EXIT
@@ -559,6 +573,10 @@ if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_io_failure ]]; then
 fi
 if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_barrier ]]; then
   printf 'restore-barrier-same-state-failure\n' >&2
+  exit 41
+fi
+if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_after_check ]]; then
+  printf 'restore-after-check-same-state-failure\n' >&2
   exit 41
 fi
 if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == nested_hang ]]; then
