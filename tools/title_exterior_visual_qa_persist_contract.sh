@@ -49,7 +49,7 @@ owned_pid_files=()
 track_owned_pid_file() {
   local path="$1" existing
   [[ -n "$path" ]] || return 0
-  for existing in "${owned_pid_files[@]}"; do
+  for existing in "${owned_pid_files[@]-}"; do
     [[ "$existing" != "$path" ]] || return 0
   done
   owned_pid_files+=("$path")
@@ -97,11 +97,19 @@ unregister_owned_pid() {
     next_starts+=("${owned_starts[$index]}")
     next_commands+=("${owned_commands[$index]}")
   done
-  owned_pids=("${next_pids[@]}")
-  owned_ppids=("${next_ppids[@]}")
-  owned_pgids=("${next_pgids[@]}")
-  owned_starts=("${next_starts[@]}")
-  owned_commands=("${next_commands[@]}")
+  if [[ "${#next_pids[@]}" -gt 0 ]]; then
+    owned_pids=("${next_pids[@]}")
+    owned_ppids=("${next_ppids[@]}")
+    owned_pgids=("${next_pgids[@]}")
+    owned_starts=("${next_starts[@]}")
+    owned_commands=("${next_commands[@]}")
+  else
+    owned_pids=()
+    owned_ppids=()
+    owned_pgids=()
+    owned_starts=()
+    owned_commands=()
+  fi
 }
 
 owned_identity_matches() {
@@ -149,9 +157,11 @@ cleanup_owned_processes() {
     owned_processes_alive || break
     sleep 0.05
   done
-  for pid in "${owned_pids[@]}"; do
-    wait "$pid" 2>/dev/null || true
-  done
+  if [[ "${#owned_pids[@]}" -gt 0 ]]; then
+    for pid in "${owned_pids[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+  fi
   if owned_processes_alive; then
     echo "persist contract cleanup left a registered owned process" >&2
     return 1
@@ -170,7 +180,7 @@ cleanup() {
   set +e
   # Recover PID files written just before an outer TERM. Registration is
   # identity-aware; no cleanup path may kill a PID by name or by stale number.
-  for pid_file in "${owned_pid_files[@]}"; do
+  for pid_file in "${owned_pid_files[@]-}"; do
     register_owned_pid_file "$pid_file"
   done
   if ! cleanup_owned_processes; then
