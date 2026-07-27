@@ -58,14 +58,6 @@ real_repo_override_status=$?
 set -e
 [[ "$real_repo_override_status" == "125" ]] || { echo "real repository accepted external fixture lock" >&2; exit 1; }
 rg -q 'cannot override the production evidence lock path' "$fixture_root/real_repo_override_rejected.log"
-
-set +e
-TSURI_PERSIST_CONTRACT_MODE=runner_identity_negative \
-  "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/runner_identity_negative.log" 2>&1
-runner_identity_negative_status=$?
-set -e
-[[ "$runner_identity_negative_status" == "0" ]] || { echo "runner identity mismatch negative expected rc0, got $runner_identity_negative_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
-rg -q 'runner identity mismatch refused TERM/KILL pass' "$fixture_root/runner_identity_negative.log"
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 stale_child_log="$fixture_root/stale_child.log"
 stale_child_log_created=1
@@ -498,6 +490,14 @@ if rg -n 'mktemp .*XXXXXX\.log' "$ROOT/tools/title_exterior_visual_qa_persist.sh
   echo "persist wrapper still appends a literal suffix after BSD mktemp XXXXXX" >&2
   exit 1
 fi
+
+set +e
+TSURI_PERSIST_CONTRACT_MODE=runner_identity_negative \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/runner_identity_negative.log" 2>&1
+runner_identity_negative_status=$?
+set -e
+[[ "$runner_identity_negative_status" == "0" ]] || { echo "runner identity mismatch negative expected rc0, got $runner_identity_negative_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
+rg -q 'runner identity mismatch refused TERM/KILL pass' "$fixture_root/runner_identity_negative.log"
 
 cat >"$fixture_tools/process_title_exterior_assets.py" <<'FAKE_PROCESSOR'
 from pathlib import Path
