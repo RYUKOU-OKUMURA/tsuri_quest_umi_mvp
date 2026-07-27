@@ -32,9 +32,20 @@ parallel_worktree_a="$fixture_root/parallel_worktree_a"
 parallel_worktree_b="$fixture_root/parallel_worktree_b"
 dirty_marker="$mutation_worktree/.title_exterior_same_state_capture_contract_dirty"
 provenance_worktree="$fixture_root/provenance_worktree"
+invalid_pause_marker=""
+invalid_pause_marker_preexisting=0
+invalid_pause_marker_inode=""
+invalid_pause_marker_owner=""
 cleanup() {
 	if [[ -e "$dirty_marker" ]]; then
 		unlink "$dirty_marker"
+	fi
+	if [[ "$invalid_pause_marker_preexisting" == "0" && -n "$invalid_pause_marker" && -n "$invalid_pause_marker_inode" && -e "$invalid_pause_marker" && ! -L "$invalid_pause_marker" && -f "$invalid_pause_marker" ]]; then
+		current_inode="$(stat -f '%i' "$invalid_pause_marker" 2>/dev/null || true)"
+		current_owner="$(stat -f '%Su' "$invalid_pause_marker" 2>/dev/null || true)"
+		if [[ "$current_inode" == "$invalid_pause_marker_inode" && "$current_owner" == "$invalid_pause_marker_owner" && "$current_owner" == "$(id -un)" ]]; then
+			unlink "$invalid_pause_marker"
+		fi
 	fi
 	if [[ -d "$provenance_worktree" ]]; then
 		git -C "$ROOT" worktree remove --force "$provenance_worktree" >/dev/null 2>&1 || true
@@ -113,8 +124,12 @@ unlink "$dirty_marker"
 # Pause hooks are test-only files, but an environment override must not be
 # able to truncate an arbitrary path or wait on a symlink. Both invalid forms
 # must fail before any evidence transaction is created.
-invalid_pause_marker="$ROOT/.title_exterior_invalid_pause_marker"
-rm -f "$invalid_pause_marker"
+invalid_pause_marker="$ROOT/.title_exterior_invalid_pause_marker_${fixture_root##*/}"
+[[ ! -e "$invalid_pause_marker" && ! -L "$invalid_pause_marker" ]] || {
+	invalid_pause_marker_preexisting=1
+	echo "invalid pause marker fixture path unexpectedly exists" >&2
+	exit 1
+}
 set +e
 TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$invalid_pause_marker" \
 	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/invalid_marker.log" 2>&1
@@ -122,7 +137,28 @@ invalid_marker_status=$?
 set -e
 [[ "$invalid_marker_status" != "0" ]] || { echo "invalid pause marker path unexpectedly succeeded" >&2; exit 1; }
 rg -q 'pause marker path is outside private tmp' "$fixture_root/invalid_marker.log"
+if [[ -e "$invalid_pause_marker" && ! -L "$invalid_pause_marker" && -f "$invalid_pause_marker" ]]; then
+	invalid_pause_marker_inode="$(stat -f '%i' "$invalid_pause_marker")"
+	invalid_pause_marker_owner="$(stat -f '%Su' "$invalid_pause_marker")"
+fi
 [[ ! -e "$invalid_pause_marker" ]] || { echo "invalid pause marker was created" >&2; exit 1; }
+
+direct_pause_marker="/private/tmp/tsuri_title_direct_pause_marker_${fixture_root##*/}"
+traversal_pause_marker="$fixture_root/../tsuri_title_traversal_pause_marker_${fixture_root##*/}"
+[[ ! -e "$direct_pause_marker" && ! -L "$direct_pause_marker" && ! -e "$traversal_pause_marker" && ! -L "$traversal_pause_marker" ]] || {
+	echo "pause marker scope fixture path unexpectedly exists" >&2
+	exit 1
+}
+for invalid_pause_path in "$direct_pause_marker" "$traversal_pause_marker"; do
+	set +e
+	TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$invalid_pause_path" \
+		"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/invalid_pause_scope.log" 2>&1
+	invalid_pause_scope_status=$?
+	set -e
+	[[ "$invalid_pause_scope_status" != "0" ]] || { echo "shared/traversal pause marker unexpectedly succeeded" >&2; exit 1; }
+	rg -q 'pause marker path is outside private tmp' "$fixture_root/invalid_pause_scope.log"
+	[[ ! -e "$invalid_pause_path" ]] || { echo "invalid pause scope marker was created" >&2; exit 1; }
+done
 
 invalid_pause_gate="$fixture_root/pause_gate_target"
 invalid_pause_gate_link="$fixture_root/pause_gate_symlink"
@@ -254,6 +290,40 @@ if ! cmp -s "$transaction_dirs_before" "$transaction_dirs_after"; then
 	echo "mid-publish failure fixture changed the pre-existing transaction directory set" >&2
 	exit 1
 fi
+
+# A rollback failure must be loud and retain the complete recovery copy. The
+# fixture restores its disposable worktree from that copy before later cases.
+rollback_failure_dirs_before="$fixture_root/rollback_failure_dirs_before.txt"
+rollback_failure_dirs_after="$fixture_root/rollback_failure_dirs_after.txt"
+find "$transaction_parent" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort >"$rollback_failure_dirs_before"
+set +e
+TSURI_TITLE_EXTERIOR_ROLLBACK_FAIL=1 TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES=5 \
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/rollback_failure.log" 2>&1
+rollback_failure_status=$?
+set -e
+[[ "$rollback_failure_status" == "125" ]] || {
+	echo "rollback failure fixture expected rc125, got $rollback_failure_status" >&2
+	exit 1
+}
+rg -q 'injected same-state rollback failure' "$fixture_root/rollback_failure.log"
+rollback_failure_root="$(find "$transaction_parent" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort | tail -1)"
+[[ -d "$rollback_failure_root/backup" ]] || { echo "rollback failure did not retain backup root" >&2; exit 1; }
+[[ "$(find "$rollback_failure_root/backup" -maxdepth 1 -type f | wc -l | tr -d ' ')" == "33" ]] || {
+	echo "rollback failure backup is incomplete" >&2
+	exit 1
+}
+rg -q 'preserving recovery transaction root:' "$fixture_root/rollback_failure.log"
+for target in "${tracked_paths[@]}"; do
+	cp "$rollback_failure_root/backup/${target##*/}" "$target"
+done
+find "$rollback_failure_root" -depth -delete
+for target in "${tracked_paths[@]}"; do
+	shasum -a 256 "$target"
+done >"$after_hashes"
+cmp -s "$before_hashes" "$after_hashes"
+find "$transaction_parent" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort >"$rollback_failure_dirs_after"
+cmp -s "$rollback_failure_dirs_before" "$rollback_failure_dirs_after"
 
 # Two direct same-state runs must be single-writer. The failing run may be
 # scheduled before or after success, but its rollback must never erase the

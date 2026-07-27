@@ -47,7 +47,7 @@ validate_pause_path() {
 	}
 	canonical="$(cd "$parent" && pwd -P)"
 	case "$canonical" in
-		/private/tmp|/private/tmp/tsuri_title_*) ;;
+		/private/tmp/tsuri_title_*) ;;
 		*)
 			echo "same-state pause $kind path is outside private tmp: $canonical" >&2
 			exit 1
@@ -93,6 +93,10 @@ rollback_transaction() {
 	if [[ -z "$transaction_root" || ! -d "$transaction_root/backup" ]]; then
 		return 0
 	fi
+	if [[ "${TSURI_TITLE_EXTERIOR_ROLLBACK_FAIL:-0}" == "1" ]]; then
+		echo "injected same-state rollback failure" >&2
+		return 1
+	fi
 	for target in "${transaction_targets[@]}"; do
 		target_base="${target##*/}"
 		restore_tmp="$(mktemp "${target%/*}/.u04_same_state_restore.XXXXXX")" || return 1
@@ -103,11 +107,16 @@ rollback_transaction() {
 
 cleanup_capture() {
 	local exit_status="$?"
+	local rollback_failed=0
 	trap - EXIT ERR
 	trap '' INT TERM
 	set +e
 	if [[ "$transaction_committed" != "1" ]]; then
-		rollback_transaction
+		if ! rollback_transaction; then
+			exit_status=125
+			rollback_failed=1
+			echo "same-state rollback failed; preserving recovery transaction root: $transaction_root" >&2
+		fi
 	fi
 	if [[ -d "$capture_root" ]]; then
 		find "$capture_root" -depth -delete
@@ -118,7 +127,7 @@ cleanup_capture() {
 	if [[ -d "$after_home" ]]; then
 		find "$after_home" -depth -delete
 	fi
-	if [[ -n "$transaction_root" && -d "$transaction_root" ]]; then
+	if [[ "$rollback_failed" != "1" && -n "$transaction_root" && -d "$transaction_root" ]]; then
 		find "$transaction_root" -depth -delete
 	fi
 	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" && -e "$pause_marker" && ! -L "$pause_marker" ]]; then

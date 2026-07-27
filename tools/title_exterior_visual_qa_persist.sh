@@ -66,6 +66,10 @@ snapshot_persist_evidence() {
 
 restore_persist_evidence() {
   local target target_dir target_base restore_tmp
+  if [[ "${TSURI_TITLE_EXTERIOR_RESTORE_FAIL:-0}" == "1" ]]; then
+    echo "injected persist evidence restore failure" >&2
+    return 1
+  fi
   for target in "${persist_tracked_paths[@]}"; do
     target_dir="${target%/*}"
     target_base="${target##*/}"
@@ -148,43 +152,80 @@ snapshot_index_for_pid() {
 	return 1
 }
 
-snapshot_parent_chain_is_owned() {
-	local index="$1" parent parent_index depth=0
-	parent="${managed_snapshot_ppids[$index]}"
-	while [[ "$parent" =~ ^[0-9]+$ && "$parent" -gt 1 && "$depth" -lt 64 ]]; do
-		[[ "$parent" == "$managed_child_pid" ]] && return 0
-		parent_index="$(snapshot_index_for_pid "$parent" || true)"
-		[[ "$parent_index" =~ ^[0-9]+$ ]] || return 1
-		parent="${managed_snapshot_ppids[$parent_index]}"
-		depth=$((depth + 1))
-	done
-	return 1
-}
-
-snapshot_process_identity_is_owned() {
-	local index="$1" pid current_start current_parent current_group current_command expected_parent expected_group
+snapshot_basic_identity_is_owned() {
+	local index="$1" pid current_start current_group current_command expected_group
 	pid="${managed_snapshot_pids[$index]}"
 	current_start="$(process_start_identity "$pid")"
-	current_parent="$(process_parent_id "$pid")"
 	current_group="$(process_group_id "$pid")"
 	current_command="$(process_command_identity "$pid")"
 	expected_group="${managed_snapshot_pgids[$index]}"
 	[[ -n "$current_start" && "$current_start" == "${managed_snapshot_starts[$index]}" ]] || return 1
 	[[ -n "$current_command" && "$current_command" == "${managed_snapshot_commands[$index]}" ]] || return 1
 	[[ "$current_group" == "$expected_group" ]] || return 1
+}
+
+# A child that has already been reparented to launchd no longer has live
+# ancestors to inspect. Its saved PID chain must still terminate at the
+# managed outer runner; the child's own start/command/group identity is the
+# only live-process proof required in that case.
+snapshot_saved_chain_reaches_root() {
+	local index="$1" current_index="$1" parent parent_index depth=0
+	[[ "${managed_snapshot_pids[0]:-}" == "$managed_child_pid" ]] || return 1
+	while [[ "$current_index" =~ ^[0-9]+$ && "$current_index" != "0" && "$depth" -lt 64 ]]; do
+		parent="${managed_snapshot_ppids[$current_index]}"
+		parent_index="$(snapshot_index_for_pid "$parent" || true)"
+		[[ "$parent_index" =~ ^[0-9]+$ ]] || return 1
+		current_index="$parent_index"
+		depth=$((depth + 1))
+	done
+	[[ "$current_index" == "0" ]]
+}
+
+# When the saved parent is still the current parent, verify its current
+# identity recursively. If an ancestor has already exited and the child is
+# now parented by launchd, use the saved chain above instead of requiring the
+# exited ancestor to remain alive.
+snapshot_current_chain_is_owned() {
+	local index="$1" pid current_parent expected_parent parent_index root_parent
+	local depth="${2:-0}"
+	[[ "$depth" -lt 64 ]] || return 1
+	pid="${managed_snapshot_pids[$index]}"
+	snapshot_basic_identity_is_owned "$index" || return 1
+	if [[ "$index" == "0" ]]; then
+		root_parent="$(process_parent_id "$pid")"
+		[[ "$root_parent" == "${managed_snapshot_ppids[$index]}" && "$root_parent" == "$$" ]]
+		return
+	fi
+	current_parent="$(process_parent_id "$pid")"
+	expected_parent="${managed_snapshot_ppids[$index]}"
+	if [[ "$current_parent" == "1" ]]; then
+		snapshot_saved_chain_reaches_root "$index"
+		return
+	fi
+	[[ "$current_parent" == "$expected_parent" ]] || return 1
+	parent_index="$(snapshot_index_for_pid "$expected_parent" || true)"
+	[[ "$parent_index" =~ ^[0-9]+$ ]] || return 1
+	snapshot_current_chain_is_owned "$parent_index" "$((depth + 1))"
+}
+
+snapshot_process_identity_is_owned() {
+	local index="$1" pid current_parent expected_parent
+	pid="${managed_snapshot_pids[$index]}"
+	snapshot_basic_identity_is_owned "$index" || return 1
+	current_parent="$(process_parent_id "$pid")"
 	expected_parent="${managed_snapshot_ppids[$index]}"
 	if [[ "$index" == "0" ]]; then
 		[[ "$current_parent" == "$expected_parent" && "$expected_parent" == "$$" ]]
 		return
 	fi
-	if [[ "$current_parent" == "$expected_parent" ]]; then
-		snapshot_parent_chain_is_owned "$index"
+	if [[ "$current_parent" == "1" ]]; then
+		# The saved ancestry is sufficient after a legitimate reparent; do not
+		# require an ancestor that has already exited to remain inspectable.
+		snapshot_saved_chain_reaches_root "$index"
 		return
 	fi
-	# A runner can be reparented to launchd after its owner exits. Its saved
-	# ancestry is still accepted only when the start identity is unchanged.
-	if [[ "$current_parent" == "1" ]]; then
-		snapshot_parent_chain_is_owned "$index"
+	if [[ "$current_parent" == "$expected_parent" ]]; then
+		snapshot_current_chain_is_owned "$index"
 		return
 	fi
 	return 1
@@ -233,7 +274,11 @@ terminate_managed_child() {
 	# Send one TERM to the outer runner only. Its runner owns the child session
 	# and must perform the inner TERM->grace->KILL/reap sequence itself.
 	collect_managed_descendants
-	kill -TERM "$managed_child_pid" 2>/dev/null || true
+	if kill -0 "$managed_child_pid" 2>/dev/null && snapshot_process_identity_is_owned 0; then
+		kill -TERM "$managed_child_pid" 2>/dev/null || true
+	else
+		echo "persist cleanup skipped TERM for an unverified or already-exited outer runner" >&2
+	fi
 	# inner same-state/boot runners each have a 1s grace plus their KILL/reap
 	# window. The outer runner therefore gets 4s, and this wrapper waits 6s
 	# before its own fallback KILL so the nested process groups can settle.
@@ -307,7 +352,19 @@ if [[ "${1:-}" == "--pid-reuse-negative" ]]; then
 		return "$exit_status"
 	}
 	trap cleanup_pid_reuse_fixture EXIT INT TERM
-	/bin/sh -c 'trap "" TERM INT; while true; do printf marker >>"$1"; sleep 0.05; done' _ "$reuse_marker" &
+	python3 - "$reuse_marker" <<'PY' &
+import signal
+import sys
+import time
+
+marker_path = sys.argv[1]
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+while True:
+	with open(marker_path, "a", encoding="utf-8") as marker:
+		marker.write("marker")
+		time.sleep(0.05)
+PY
 	reuse_child_pid=$!
 	for _attempt in $(seq 1 40); do
 		[[ -s "$reuse_marker" ]] && break
@@ -349,6 +406,7 @@ fi
 
 cleanup_persist_qa() {
 	local exit_status="$?"
+	local restore_failed=0
 	trap - EXIT
 	trap '' INT TERM
 	set +e
@@ -364,10 +422,14 @@ cleanup_persist_qa() {
   if [[ -n "$boot_log" && -e "$boot_log" ]]; then
     unlink "$boot_log"
   fi
-  if [[ "$persist_committed" != "1" && "$persist_backup_ready" == "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
-    restore_persist_evidence
-  fi
-	if [[ -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
+	if [[ "$persist_committed" != "1" && "$persist_backup_ready" == "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
+	    if ! restore_persist_evidence; then
+	      exit_status=125
+	      restore_failed=1
+	      echo "persist evidence restore failed; preserving recovery backup root: $persist_backup_root" >&2
+	    fi
+	fi
+	if [[ "$restore_failed" != "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
 		find "$persist_backup_root" -depth -delete
 	fi
 	release_title_exterior_evidence_lock

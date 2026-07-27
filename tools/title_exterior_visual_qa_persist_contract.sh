@@ -6,6 +6,9 @@ set -euo pipefail
 # retired live-after cp path, even when the old environment flag is present.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_visual_qa_persist_contract.XXXXXX)"
+if [[ -n "${TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE:-}" ]]; then
+  printf '%s\n' "$fixture_root" >"$TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE"
+fi
 fixture_tools="$fixture_root/tools"
 fixture_evidence="$fixture_root/docs/qa/evidence/title"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
@@ -36,44 +39,167 @@ tracked_paths+=(
 real_worktree="$fixture_root/real_worktree"
 real_persist_pid=""
 real_launcher_pid=""
-cleanup() {
-  if [[ -n "$real_persist_pid" ]] && kill -0 "$real_persist_pid" 2>/dev/null; then
-    kill -KILL "$real_persist_pid" 2>/dev/null || true
-    wait "$real_persist_pid" 2>/dev/null || true
+owned_pids=()
+owned_ppids=()
+owned_pgids=()
+owned_starts=()
+owned_commands=()
+owned_pid_files=()
+
+track_owned_pid_file() {
+  local path="$1" existing
+  [[ -n "$path" ]] || return 0
+  for existing in "${owned_pid_files[@]}"; do
+    [[ "$existing" != "$path" ]] || return 0
+  done
+  owned_pid_files+=("$path")
+}
+
+register_owned_pid() {
+  local pid="$1" ppid pgid start command existing
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  if [[ "${#owned_pids[@]}" -gt 0 ]]; then
+    for existing in "${owned_pids[@]}"; do
+      [[ "$existing" != "$pid" ]] || return 0
+    done
   fi
-  if [[ -n "$real_launcher_pid" ]] && kill -0 "$real_launcher_pid" 2>/dev/null; then
-    kill -KILL "$real_launcher_pid" 2>/dev/null || true
-    wait "$real_launcher_pid" 2>/dev/null || true
-  fi
-  if [[ -d "$real_worktree" ]]; then
-    git -C "$ROOT" worktree remove --force "$real_worktree" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "$spoof_owner_pid" ]] && kill -0 "$spoof_owner_pid" 2>/dev/null; then
-    kill -KILL "$spoof_owner_pid" 2>/dev/null || true
-    wait "$spoof_owner_pid" 2>/dev/null || true
-  fi
-  if [[ -n "${persist_pid:-}" ]] && kill -0 "$persist_pid" 2>/dev/null; then
-    kill -KILL "$persist_pid" 2>/dev/null || true
-  fi
-  if [[ -s "${child_pid_file:-}" ]]; then
-    child_pid="$(<"$child_pid_file")"
-    if [[ "$child_pid" =~ ^[0-9]+$ ]] && kill -0 "$child_pid" 2>/dev/null; then
-      kill -KILL "$child_pid" 2>/dev/null || true
+  ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  [[ "$ppid" =~ ^[0-9]+$ && "$pgid" =~ ^[0-9]+$ && -n "$start" && -n "$command" ]] || return 0
+  owned_pids+=("$pid")
+  owned_ppids+=("$ppid")
+  owned_pgids+=("$pgid")
+  owned_starts+=("$start")
+  owned_commands+=("$command")
+}
+
+register_owned_pid_file() {
+  local path="$1" pid
+  [[ -s "$path" ]] || return 0
+  pid="$(<"$path")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  register_owned_pid "$pid"
+}
+
+unregister_owned_pid() {
+  local sought="$1" index
+  local -a next_pids=() next_ppids=() next_pgids=() next_starts=() next_commands=()
+  for index in "${!owned_pids[@]}"; do
+    if [[ "${owned_pids[$index]}" == "$sought" ]]; then
+      continue
     fi
-  fi
-  if [[ -d "$fixture_root" ]]; then
-    find "$fixture_root" -depth -delete
-  fi
-  for lock_root in "$parallel_lock_root_a" "$parallel_lock_root_b"; do
-    if [[ -d "$lock_root" && ! -L "$lock_root" ]]; then
-      find "$lock_root" -depth -delete
+    next_pids+=("${owned_pids[$index]}")
+    next_ppids+=("${owned_ppids[$index]}")
+    next_pgids+=("${owned_pgids[$index]}")
+    next_starts+=("${owned_starts[$index]}")
+    next_commands+=("${owned_commands[$index]}")
+  done
+  owned_pids=("${next_pids[@]}")
+  owned_ppids=("${next_ppids[@]}")
+  owned_pgids=("${next_pgids[@]}")
+  owned_starts=("${next_starts[@]}")
+  owned_commands=("${next_commands[@]}")
+}
+
+owned_identity_matches() {
+  local index="$1" pid current_start current_command current_parent current_group
+  pid="${owned_pids[$index]}"
+  current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  current_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  [[ "$current_start" == "${owned_starts[$index]}" && "$current_command" == "${owned_commands[$index]}" ]] || return 1
+  [[ "$current_group" == "${owned_pgids[$index]}" ]] || return 1
+  [[ "$current_parent" == "${owned_ppids[$index]}" || "$current_parent" == "1" ]]
+}
+
+owned_processes_alive() {
+  local index pid
+  for index in "${!owned_pids[@]}"; do
+    pid="${owned_pids[$index]}"
+    if kill -0 "$pid" 2>/dev/null && owned_identity_matches "$index"; then
+      return 0
     fi
   done
+  return 1
+}
+
+cleanup_owned_processes() {
+  local index pid attempt
+  for ((index=${#owned_pids[@]} - 1; index >= 0; index--)); do
+    pid="${owned_pids[$index]}"
+    if kill -0 "$pid" 2>/dev/null && owned_identity_matches "$index"; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  for attempt in $(seq 1 80); do
+    owned_processes_alive || break
+    sleep 0.05
+  done
+  for ((index=${#owned_pids[@]} - 1; index >= 0; index--)); do
+    pid="${owned_pids[$index]}"
+    if kill -0 "$pid" 2>/dev/null && owned_identity_matches "$index"; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done
+  for attempt in $(seq 1 40); do
+    owned_processes_alive || break
+    sleep 0.05
+  done
+  for pid in "${owned_pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  if owned_processes_alive; then
+    echo "persist contract cleanup left a registered owned process" >&2
+    return 1
+  fi
+  owned_pids=()
+  owned_ppids=()
+  owned_pgids=()
+  owned_starts=()
+  owned_commands=()
+}
+
+cleanup() {
+  local exit_status="$?"
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  # Recover PID files written just before an outer TERM. Registration is
+  # identity-aware; no cleanup path may kill a PID by name or by stale number.
+  for pid_file in "${owned_pid_files[@]}"; do
+    register_owned_pid_file "$pid_file"
+  done
+  if ! cleanup_owned_processes; then
+    exit_status=125
+  fi
+  if [[ "$exit_status" != "125" && -d "$real_worktree" ]]; then
+    git -C "$ROOT" worktree remove --force "$real_worktree" >/dev/null 2>&1 || true
+  fi
+  if [[ "$exit_status" != "125" && -d "$fixture_root" ]]; then
+    find "$fixture_root" -depth -delete
+  elif [[ -d "$fixture_root" ]]; then
+    echo "persist contract cleanup retained fixture root for diagnosis: $fixture_root" >&2
+  fi
+  if [[ "$exit_status" != "125" ]]; then
+    for lock_root in "$parallel_lock_root_a" "$parallel_lock_root_b"; do
+      if [[ -d "$lock_root" && ! -L "$lock_root" ]]; then
+        find "$lock_root" -depth -delete
+      fi
+    done
+  fi
   if [[ "$stale_child_log_created" == "1" && -e "$stale_child_log" && ! -L "$stale_child_log" ]]; then
     unlink "$stale_child_log"
   fi
+  trap - INT TERM
+  exit "$exit_status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ ! -e "$stale_child_log" ]]; then
   printf 'stale literal fixture\n' >"$stale_child_log"
@@ -226,6 +352,69 @@ product.write_text("product-icon-shrink\n", encoding="utf-8")
 Path(os.environ["TSURI_PERSIST_CONTRACT_PRODUCT_MARKER"]).write_text("product-evidence\n", encoding="utf-8")
 FAKE_PRODUCT_EVIDENCE
 
+# Meta-fixture: this process is deliberately terminated while its own nested
+# wrapper/inner/leaf topology is live. Its registry must reap the descendants
+# before removing its fixture root. The normal contract invokes this branch in
+# a separate child so the main checkout and the other fixture roots remain
+# untouched.
+if [[ "${TSURI_PERSIST_CONTRACT_META_ONLY:-0}" == "1" ]]; then
+  meta_root_lock="$fixture_root/meta_lock"
+  meta_root_temp="$fixture_root/meta_temp"
+  meta_root_transactions="$fixture_root/meta_transactions"
+  meta_root_backups="$fixture_root/meta_backups"
+  meta_root_logs="$fixture_root/meta_logs"
+  mkdir -p "$meta_root_lock" "$meta_root_temp" "$meta_root_transactions" "$meta_root_backups" "$meta_root_logs"
+  meta_inner_pid_file="$fixture_root/meta_inner.pid"
+  meta_leaf_pid_file="$fixture_root/meta_leaf.pid"
+  meta_wrapper_pid_file="$fixture_root/meta_wrapper.pid"
+  track_owned_pid_file "$meta_inner_pid_file"
+  track_owned_pid_file "$meta_leaf_pid_file"
+  set +e
+  TSURI_PERSIST_CONTRACT_MODE=nested_hang \
+  TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
+  TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/meta_same_state.marker" \
+  TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/meta_live_after.marker" \
+  TSURI_PERSIST_CONTRACT_PRODUCT_MARKER="$fixture_root/meta_product.marker" \
+  TSURI_PERSIST_CONTRACT_PROCESSOR_MARKER="$fixture_root/meta_processor.marker" \
+  TSURI_PERSIST_CONTRACT_RUNNER="$fixture_tools/export_command_runner.py" \
+  TSURI_PERSIST_CONTRACT_LEAF="$fixture_tools/term_ignoring_leaf.sh" \
+  TSURI_PERSIST_CONTRACT_INNER_PID_FILE="$meta_inner_pid_file" \
+  TSURI_PERSIST_CONTRACT_LEAF_PID_FILE="$meta_leaf_pid_file" \
+  TSURI_PERSIST_CONTRACT_DELAYED_MARKER="$fixture_root/meta_delayed.marker" \
+  TSURI_PERSIST_CONTRACT_INNER_LOG="$fixture_root/meta_inner.log" \
+  TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$meta_root_logs" \
+  TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$meta_root_temp" \
+  TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT="$meta_root_transactions" \
+  TSURI_TITLE_EXTERIOR_BACKUP_PARENT="$meta_root_backups" \
+  TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$meta_root_lock/tsuri_title_exterior_evidence_publish.lock" \
+  TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$fixture_root/meta_lock.trace" \
+  TSURI_TITLE_VISUAL_QA_PERSIST=1 \
+    "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/meta_wrapper.log" 2>&1 &
+  meta_wrapper_pid=$!
+  register_owned_pid "$meta_wrapper_pid"
+  printf '%s\n' "$meta_wrapper_pid" >"$meta_wrapper_pid_file"
+  for _attempt in $(seq 1 300); do
+    register_owned_pid_file "$meta_inner_pid_file"
+    register_owned_pid_file "$meta_leaf_pid_file"
+    if [[ -s "$meta_inner_pid_file" && -s "$meta_leaf_pid_file" ]]; then
+      break
+    fi
+    sleep 0.05
+  done
+  [[ -s "$meta_inner_pid_file" && -s "$meta_leaf_pid_file" ]] || {
+    echo "meta nested topology did not start" >&2
+    exit 1
+  }
+  printf 'nested-topology-ready\n' >"${TSURI_PERSIST_CONTRACT_META_READY:?}"
+  while [[ -e "${TSURI_PERSIST_CONTRACT_META_GATE:?}" ]]; do
+    sleep 0.05
+  done
+  set -e
+  wait "$meta_wrapper_pid" 2>/dev/null || true
+  unregister_owned_pid "$meta_wrapper_pid"
+  exit 0
+fi
+
 export TSURI_PERSIST_CONTRACT_LOCK_HELPER="$fixture_tools/title_exterior_evidence_lock.sh"
 export TSURI_PERSIST_CONTRACT_REENTRY_MARKER="$fixture_root/lock_reentry.marker"
 
@@ -270,6 +459,48 @@ if cmp -s "$hashes_initial" "$hashes_before"; then
   echo "success fixture did not mutate the complete 35-target batch" >&2
   exit 1
 fi
+
+# A restore failure must retain the complete persist backup for manual
+# recovery. The fixture then restores its disposable evidence from that root
+# so subsequent process/lock cases still begin from the same hash baseline.
+restore_failure_backup_parent="$fixture_root/restore_failure_backups"
+mkdir -p "$restore_failure_backup_parent"
+set +e
+TSURI_PERSIST_CONTRACT_MODE=fail \
+TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
+TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/restore_failure_same_state.marker" \
+TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/restore_failure_live_after.marker" \
+TSURI_PERSIST_CONTRACT_PRODUCT_MARKER="$fixture_root/restore_failure_product.marker" \
+TSURI_PERSIST_CONTRACT_PROCESSOR_MARKER="$fixture_root/restore_failure_processor.marker" \
+TSURI_TITLE_EXTERIOR_BACKUP_PARENT="$restore_failure_backup_parent" \
+TSURI_TITLE_EXTERIOR_RESTORE_FAIL=1 \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/restore_failure.log" 2>&1
+restore_failure_status=$?
+set -e
+[[ "$restore_failure_status" == "125" ]] || {
+  echo "restore failure fixture expected rc125, got $restore_failure_status" >&2
+  exit 1
+}
+rg -q 'injected persist evidence restore failure' "$fixture_root/restore_failure.log"
+restore_failure_root="$(find "$restore_failure_backup_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_visual_qa_persist_backup.*' -print | sort | tail -1)"
+[[ -d "$restore_failure_root" ]] || { echo "restore failure did not retain backup root" >&2; exit 1; }
+[[ "$(find "$restore_failure_root" -maxdepth 1 -type f | wc -l | tr -d ' ')" == "35" ]] || {
+  echo "restore failure backup is incomplete" >&2
+  exit 1
+}
+rg -q 'preserving recovery backup root:' "$fixture_root/restore_failure.log"
+for target in "${tracked_paths[@]}"; do
+  cp "$restore_failure_root/${target##*/}" "$target"
+done
+find "$restore_failure_root" -depth -delete
+for target in "${tracked_paths[@]}"; do
+  shasum -a 256 "$target"
+done >"$hashes_after"
+cmp -s "$hashes_before" "$hashes_after"
+[[ -z "$(find "$restore_failure_backup_parent" -mindepth 1 -print -quit)" ]] || {
+  echo "restore failure fixture left a non-owned backup root" >&2
+  exit 1
+}
 
 # The fake same-state cases above do not create real transaction roots. This
 # fixture uses a clean detached worktree and the checked-in helper itself,
@@ -382,6 +613,7 @@ for real_iteration in 1 2 3; do
   real_pid_file="$fixture_root/real_persist_pid_${real_iteration}"
   real_status_file="$fixture_root/real_persist_status_${real_iteration}"
   rm -f "$real_pid_file" "$real_status_file"
+  track_owned_pid_file "$real_pid_file"
   set +e
   GODOT_BIN="$real_fake_godot" \
   TSURI_REAL_CAPTURE_SOURCE="$real_source_png" \
@@ -395,7 +627,9 @@ for real_iteration in 1 2 3; do
   TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE="$real_gate" \
   python3 "$real_launcher" "$real_worktree/tools/title_exterior_visual_qa_persist.sh" "$real_pid_file" "$real_status_file" "$fixture_root/real_wrapper_${real_iteration}.log" &
   real_launcher_pid=$!
+  register_owned_pid "$real_launcher_pid"
   for _attempt in $(seq 1 300); do
+    register_owned_pid_file "$real_pid_file"
     [[ -s "$real_marker" && -s "$real_pid_file" ]] && break
     sleep 0.05
   done
@@ -405,6 +639,7 @@ for real_iteration in 1 2 3; do
     exit 1
   }
   real_persist_pid="$(<"$real_pid_file")"
+  register_owned_pid "$real_persist_pid"
   [[ "$real_persist_pid" =~ ^[0-9]+$ ]] || { echo "real launcher did not report a wrapper PID" >&2; exit 1; }
   real_same_state_pid="$(<"$real_marker")"
   [[ "$real_same_state_pid" =~ ^[0-9]+$ ]] || { echo "real pause marker did not contain a PID" >&2; exit 1; }
@@ -454,6 +689,7 @@ for real_iteration in 1 2 3; do
   real_status=""
   [[ -s "$real_status_file" ]] && real_status="$(<"$real_status_file")"
   set -e
+  unregister_owned_pid "$real_persist_pid"
   real_persist_pid=""
   [[ "$real_exit_observed" == "1" ]] || { echo "real persist TERM fixture required forced cleanup" >&2; exit 1; }
   [[ "$real_status" == "143" ]] || { echo "real persist TERM fixture expected rc143, got $real_status" >&2; exit 1; }
@@ -469,6 +705,8 @@ for real_iteration in 1 2 3; do
     exit 1
   fi
   wait "$real_launcher_pid" 2>/dev/null || true
+  unregister_owned_pid "$real_launcher_pid"
+  real_launcher_pid=""
   [[ ! -e "$real_gate" ]] || unlink "$real_gate"
   for _attempt in $(seq 1 20); do
     [[ ! -e "$real_marker" ]] && break
@@ -512,6 +750,7 @@ cmp -s "$hashes_before" "$hashes_after"
 [[ ! -e "$failure_live_marker" ]] || { echo "failure invoked retired live-after path" >&2; exit 1; }
 
 child_pid_file="$fixture_root/child.pid"
+track_owned_pid_file "$child_pid_file"
 persist_pid=""
 hang_log="$fixture_root/hang.log"
 set +e
@@ -525,15 +764,19 @@ TSURI_PERSIST_CONTRACT_CHILD_PID="$child_pid_file" \
 TSURI_TITLE_VISUAL_QA_PERSIST=1 \
   "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$hang_log" 2>&1 &
 persist_pid=$!
+register_owned_pid "$persist_pid"
 for _attempt in $(seq 1 100); do
   [[ -s "$child_pid_file" ]] && break
   sleep 0.05
 done
 [[ -s "$child_pid_file" ]] || { echo "persist wrapper child did not start" >&2; exit 1; }
 child_pid="$(<"$child_pid_file")"
+register_owned_pid "$child_pid"
 kill -TERM "$persist_pid"
 wait "$persist_pid" || hang_status=$?
 set -e
+unregister_owned_pid "$persist_pid"
+unregister_owned_pid "$child_pid"
 persist_pid=""
 [[ "${hang_status:-0}" != "0" ]] || { echo "persist interruption unexpectedly succeeded" >&2; exit 1; }
 if [[ "$child_pid" =~ ^[0-9]+$ ]] && kill -0 "$child_pid" 2>/dev/null; then
@@ -596,6 +839,8 @@ cmp -s "$hashes_before" "$hashes_after"
 for nested_iteration in 1 2 3; do
   nested_inner_pid_file="$fixture_root/nested_${nested_iteration}.inner.pid"
   nested_leaf_pid_file="$fixture_root/nested_${nested_iteration}.leaf.pid"
+  track_owned_pid_file "$nested_inner_pid_file"
+  track_owned_pid_file "$nested_leaf_pid_file"
   nested_delayed_marker="$fixture_root/nested_${nested_iteration}.delayed.marker"
   nested_inner_log="$fixture_root/nested_${nested_iteration}.inner.log"
   nested_wrapper_log="$fixture_root/nested_${nested_iteration}.wrapper.log"
@@ -621,6 +866,7 @@ for nested_iteration in 1 2 3; do
   TSURI_TITLE_VISUAL_QA_PERSIST=1 \
     "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$nested_wrapper_log" 2>&1 &
   nested_wrapper_pid=$!
+  register_owned_pid "$nested_wrapper_pid"
   for _attempt in $(seq 1 200); do
     [[ -s "$nested_inner_pid_file" && -s "$nested_leaf_pid_file" ]] && break
     sleep 0.05
@@ -631,10 +877,15 @@ for nested_iteration in 1 2 3; do
   }
   nested_inner_pid="$(<"$nested_inner_pid_file")"
   nested_leaf_pid="$(<"$nested_leaf_pid_file")"
+  register_owned_pid "$nested_inner_pid"
+  register_owned_pid "$nested_leaf_pid"
   kill -TERM "$nested_wrapper_pid"
   nested_status=0
   wait "$nested_wrapper_pid" || nested_status=$?
   set -e
+  unregister_owned_pid "$nested_wrapper_pid"
+  unregister_owned_pid "$nested_inner_pid"
+  unregister_owned_pid "$nested_leaf_pid"
   [[ "$nested_status" != "0" ]] || { echo "nested TERM fixture unexpectedly succeeded" >&2; exit 1; }
   for nested_pid in "$nested_wrapper_pid" "$nested_inner_pid" "$nested_leaf_pid"; do
     if [[ "$nested_pid" =~ ^[0-9]+$ ]] && kill -0 "$nested_pid" 2>/dev/null; then
@@ -693,6 +944,7 @@ TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$parallel_root_a/logs" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD="$parallel_log_record_a" \
   "$parallel_root_a/tools/title_exterior_visual_qa_persist.sh" >"$parallel_root_a/wrapper.log" 2>&1 &
 parallel_persist_a=$!
+register_owned_pid "$parallel_persist_a"
 TSURI_PERSIST_CONTRACT_MODE=success \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$parallel_root_b/docs/qa/evidence/title" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$parallel_root_b/same_state.marker" \
@@ -706,11 +958,14 @@ TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$parallel_root_b/logs" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD="$parallel_log_record_b" \
   "$parallel_root_b/tools/title_exterior_visual_qa_persist.sh" >"$parallel_root_b/wrapper.log" 2>&1 &
 parallel_persist_b=$!
+register_owned_pid "$parallel_persist_b"
 parallel_status_a=0
 parallel_status_b=0
 wait "$parallel_persist_a" || parallel_status_a=$?
 wait "$parallel_persist_b" || parallel_status_b=$?
 set -e
+unregister_owned_pid "$parallel_persist_a"
+unregister_owned_pid "$parallel_persist_b"
 [[ "$parallel_status_a" == "0" && "$parallel_status_b" == "0" ]] || {
   echo "parallel separate-lock persist fixture failed: $parallel_status_a/$parallel_status_b" >&2
   exit 1
@@ -739,6 +994,7 @@ done
 # inherited owner. The re-entry fast path must reject that spoof immediately.
 /bin/sleep 30 &
 spoof_owner_pid=$!
+register_owned_pid "$spoof_owner_pid"
 /usr/bin/shlock -p "$spoof_owner_pid" -f "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
 printf 'spoof-token\n' >"${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token"
 if TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1 \
@@ -750,8 +1006,91 @@ if TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1 \
 fi
 kill -KILL "$spoof_owner_pid" 2>/dev/null || true
 wait "$spoof_owner_pid" 2>/dev/null || true
+unregister_owned_pid "$spoof_owner_pid"
 spoof_owner_pid=""
 unlink "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
 unlink "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token"
+
+# Terminate this contract itself while its nested supervisor fixture is live.
+# The child owns its exact root and PID files; no process-name or global /tmp
+# scan is used for cleanup.
+meta_root="$(mktemp -d /private/tmp/tsuri_title_exterior_visual_qa_persist_cleanup_meta.XXXXXX)"
+meta_ready="$meta_root/ready"
+meta_gate="$meta_root/gate"
+meta_fixture_file="$meta_root/fixture_root"
+: >"$meta_gate"
+set +e
+TSURI_PERSIST_CONTRACT_META_ONLY=1 \
+TSURI_PERSIST_CONTRACT_META_READY="$meta_ready" \
+TSURI_PERSIST_CONTRACT_META_GATE="$meta_gate" \
+TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE="$meta_fixture_file" \
+  "$0" >"$meta_root/contract.log" 2>&1 &
+meta_contract_pid=$!
+register_owned_pid "$meta_contract_pid"
+for _attempt in $(seq 1 300); do
+  [[ -s "$meta_ready" && -s "$meta_fixture_file" ]] && break
+  sleep 0.05
+done
+[[ -s "$meta_ready" && -s "$meta_fixture_file" ]] || {
+  echo "meta contract did not reach nested topology" >&2
+  exit 1
+}
+meta_fixture_root="$(<"$meta_fixture_file")"
+[[ -d "$meta_fixture_root" && ! -L "$meta_fixture_root" ]] || {
+  echo "meta contract fixture root is missing or symlinked" >&2
+  exit 1
+}
+meta_wrapper_pid="$(<"$meta_fixture_root/meta_wrapper.pid")"
+meta_inner_pid="$(<"$meta_fixture_root/meta_inner.pid")"
+meta_leaf_pid="$(<"$meta_fixture_root/meta_leaf.pid")"
+for meta_pid in "$meta_wrapper_pid" "$meta_inner_pid" "$meta_leaf_pid"; do
+  [[ "$meta_pid" =~ ^[0-9]+$ ]] && kill -0 "$meta_pid" 2>/dev/null || {
+    echo "meta nested PID was not alive before outer TERM: $meta_pid" >&2
+    exit 1
+  }
+done
+meta_contract_index=""
+for index in "${!owned_pids[@]}"; do
+  if [[ "${owned_pids[$index]}" == "$meta_contract_pid" ]]; then
+    meta_contract_index="$index"
+    break
+  fi
+done
+[[ -n "$meta_contract_index" ]] || { echo "meta contract PID was not registered" >&2; exit 1; }
+owned_identity_matches "$meta_contract_index" || {
+  echo "meta contract PID identity changed before TERM" >&2
+  exit 1
+}
+kill -TERM "$meta_contract_pid"
+meta_contract_status=0
+for _attempt in $(seq 1 300); do
+  kill -0 "$meta_contract_pid" 2>/dev/null || break
+  sleep 0.05
+done
+if kill -0 "$meta_contract_pid" 2>/dev/null && owned_identity_matches "$meta_contract_index"; then
+  kill -KILL "$meta_contract_pid" 2>/dev/null || true
+fi
+wait "$meta_contract_pid" || meta_contract_status=$?
+set -e
+unregister_owned_pid "$meta_contract_pid"
+[[ "$meta_contract_status" == "143" ]] || {
+  echo "meta contract expected rc143, got $meta_contract_status" >&2
+  exit 1
+}
+[[ ! -d "$meta_fixture_root" ]] || {
+  echo "meta contract left its fixture root: $meta_fixture_root" >&2
+  exit 1
+}
+for meta_pid in "$meta_wrapper_pid" "$meta_inner_pid" "$meta_leaf_pid"; do
+  if kill -0 "$meta_pid" 2>/dev/null; then
+    echo "meta contract left owned PID alive: $meta_pid" >&2
+    exit 1
+  fi
+done
+if [[ -e "$meta_root/contract.log" ]] && rg -q 'could not verify' "$meta_root/contract.log"; then
+  echo "meta contract reported identity cleanup failure" >&2
+  exit 1
+fi
+find "$meta_root" -depth -delete
 
 echo "title_exterior_visual_qa_persist_contract: deterministic delegation, no live cp, failure hash preservation pass"
