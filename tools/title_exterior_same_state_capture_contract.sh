@@ -108,13 +108,51 @@ rg -q '^capture_harness_path=tools/title_preview.gd$' "$positive_manifest"
 provenance_harness_blob="$(git -C "$provenance_worktree" hash-object -- "$provenance_worktree/tools/title_preview.gd")"
 rg -q "^capture_harness_blob=$provenance_harness_blob$" "$positive_manifest"
 rg -q '^capture_source=git archive baseline plus clean after commit tree/runtime; no prior evidence image reused$' "$positive_manifest"
-rg -q '^render_determinism=runtime raster is byte/pixel nondeterministic across repeated same-source captures; source/procedure/harness/mtime are fixed$' "$positive_manifest"
-rg -q '^fresh_capture_repeat_observation=fresh#1_vs_fresh#2; byte_identical=0/32; decoded_pixel_identical=0/32; mismatched_pixels=44738; max_channel_delta=53$' "$positive_manifest"
+rg -q '^render_determinism=runtime raster byte/pixel determinism is not guaranteed; source/procedure/harness/mtime are fixed and exact saved bytes are bound below$' "$positive_manifest"
 saved_png_hash_count="$(sed -n '/^saved_png_sha256_begin$/,/^saved_png_sha256_end$/p' "$positive_manifest" | rg -c '^[^=]+=[0-9a-f]{64}$')"
 [[ "$saved_png_hash_count" == "32" ]] || {
 	echo "positive provenance manifest has $saved_png_hash_count saved PNG hashes, expected 32" >&2
 	exit 1
 }
+python3 - "$positive_manifest" "$provenance_worktree/docs/qa/evidence/title" <<'PY'
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+manifest = Path(sys.argv[1])
+evidence_dir = Path(sys.argv[2])
+states = ("normal", "empty", "occupied", "3slot", "difficulty", "overwrite", "storage_blocked", "invalid_artifact")
+expected = {
+    f"2026-07-27_u04_{kind}_{state}.png"
+    for state in states
+    for kind in ("before", "after", "before_after", "shrink")
+}
+lines = manifest.read_text(encoding="utf-8").splitlines()
+try:
+    start = lines.index("saved_png_sha256_begin") + 1
+    end = lines.index("saved_png_sha256_end")
+except ValueError as exc:
+    raise SystemExit(f"missing saved PNG hash block: {exc}")
+entries = []
+for line in lines[start:end]:
+    name, separator, digest = line.partition("=")
+    if not separator or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SystemExit(f"invalid saved PNG hash line: {line}")
+    entries.append((name, digest))
+names = [name for name, _ in entries]
+if len(entries) != 32 or len(set(names)) != 32:
+    raise SystemExit("saved PNG hash block has duplicate or missing entries")
+if set(names) != expected:
+    raise SystemExit(f"saved PNG hash names differ: {sorted(set(names) ^ expected)}")
+for name, expected_digest in entries:
+    path = evidence_dir / name
+    if not path.is_file() or path.is_symlink():
+        raise SystemExit(f"saved PNG path missing or symlinked: {path}")
+    actual_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual_digest != expected_digest:
+        raise SystemExit(f"saved PNG hash mismatch for {name}: {expected_digest} != {actual_digest}")
+PY
 
 set +e
 GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
