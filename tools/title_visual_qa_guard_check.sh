@@ -21,6 +21,7 @@ python3 "$COMMAND_RUNNER" validate \
 RUN_ROOT=""
 RUN_ROOT_ID=""
 SYMLINK_PATH=""
+SYMLINK_PATH_ID=""
 ACTIVE_RUNNER_PID=""
 ACTIVE_RUNNER_START_IDENTITY=""
 ACTIVE_RUNNER_COMMAND=""
@@ -41,11 +42,16 @@ remove_owned_symlink() {
   if [[ ! -e "$target" && ! -L "$target" ]]; then
     return 0
   fi
-  if [[ ! -L "$target" ]]; then
+  if [[ -L "$target" ]]; then
+    rm -f -- "$target"
+    return 0
+  fi
+  if [[ -z "$SYMLINK_PATH_ID" || ! -d "$target" || "$(path_identity "$target")" != "$SYMLINK_PATH_ID" ]]; then
     echo "所有していないsymlink cleanup対象を拒否しました: $target" >&2
     return 1
   fi
-  rm -f -- "$target"
+  # mktemp直後に割り込みが来た場合だけ、まだ空のbootstrap directoryをrmdirする。
+  rmdir -- "$target"
 }
 
 remove_owned_root() {
@@ -204,6 +210,7 @@ export TSURI_TITLE_GUARD_RUN_ROOT="$RUN_ROOT"
 # safe_title_qa_homeは/private/tmp直下のrun専用basenameを要求するため、
 # symlink fixtureもmktempで一度所有してから、同じ所有パスをリンクへ置き換える。
 SYMLINK_PATH="$(mktemp -d "$PRIVATE_TMP/${RUN_PREFIX}_link.XXXXXX")"
+SYMLINK_PATH_ID="$(path_identity "$SYMLINK_PATH")"
 rmdir -- "$SYMLINK_PATH"
 ln -s -- "$RUN_ROOT" "$SYMLINK_PATH"
 

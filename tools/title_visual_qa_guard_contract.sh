@@ -51,7 +51,7 @@ register_test_pid() {
   ACTIVE_TEST_PROCESS_GROUPS+=("$(process_group_id "$process_id")")
   [[ -n "${ACTIVE_TEST_START_IDENTITIES[$index]}" ]]
   [[ -n "${ACTIVE_TEST_COMMANDS[$index]}" ]]
-  [[ "${ACTIVE_TEST_PARENT_PIDS[$index]}" == "$$" ]]
+  [[ -n "${ACTIVE_TEST_PARENT_PIDS[$index]}" ]]
   [[ -n "${ACTIVE_TEST_PROCESS_GROUPS[$index]}" ]]
 }
 
@@ -357,9 +357,15 @@ for _attempt in {1..100}; do
 done
 if kill -0 "$hang_child_pid" 2>/dev/null; then
   echo "TERM後もfake descendant processが残っています: $hang_child_pid" >&2
-  kill -KILL "$hang_child_pid" 2>/dev/null || true
+  clear_test_pids
+  if ! register_test_pid "$hang_child_pid"; then
+    echo "残存fake descendantのidentityを記録できないためsignalを拒否しました。" >&2
+    exit 1
+  fi
+  terminate_test_pids || true
   exit 1
 fi
+clear_test_pids
 sleep 0.2
 [[ ! -e "$HANG_MARKER" ]]
 assert_no_run_paths "$HANG_PREFIX"
