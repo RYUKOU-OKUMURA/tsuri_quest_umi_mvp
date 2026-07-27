@@ -39,3 +39,9 @@ Date: 2026-07-27
 - 高リスク状態: occupied / difficulty / overwrite / storage_blocked / invalid_artifact。freeze対象の3slotもbefore/after比較へ含め、モーダル矩形、focus、save安全契約は不動
 - 比較: 生成候補→統一処理後product→現行titleのbefore/after、原寸と縮小（320×180相当）。現行に明確に勝たない候補は製品へ配線しない
 - 権利記録: U-04 rejected old icon decision record、replacement rights attestation、`docs/31_asset_ledger.md`、licensing README/indexを同一sliceで更新する
+
+## 配布境界と同一状態証拠
+
+- `assets/icon.svg` と `assets/icon.svg.import` は歴史・不採用記録のためrepoへ保持するが、macOS/iOS presetの`exclude_filter`で製品配布から除外する。`.godot/imported/icon.svg-*`を含む旧resourceがrelease manifest/PCKへ入っていないことを`tools/export_artifact_contract.py`で検査し、新製品icon marker、ICNS、Info.plistの`CFBundleShortVersionString`/`CFBundleVersion`=1.0.0も同時に確認する。
+- before/afterはbaseline commit `7d3f159e70bcfea4f94d54871afe7c140c766007`をgit archiveした現行UI（QA harnessだけ同一化）と、現行worktreeを同じdeterministic fixtureで実行する。8状態（normal / empty / occupied / 3slot / difficulty / overwrite / storage_blocked / invalid_artifact）についてslot内容・選択状態・UI・表示時刻を一致させ、原寸・比較・縮小を`docs/qa/evidence/title/2026-07-27_u04_same_state_capture_manifest.txt`と同ディレクトリへ保存する。freeze対象の3slot/occupiedを比較から除外しない。
+- save fixtureの表示時刻は`TSURI_TITLE_PREVIEW_DETERMINISTIC_MTIME=1`で2026-07-27 09:00:00へ固定する。source→productの拡大率・実寸は本ブリーフ上部の寸法記録、processorのcheck/self-test、採用product本体で確認し、同一bytesのevidence重複コピーは作らない。

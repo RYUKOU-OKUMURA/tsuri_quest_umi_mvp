@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GODOT_BIN="${GODOT_BIN:-/Applications/Godot.app/Contents/MacOS/Godot}"
 COMMAND_RUNNER="$ROOT_DIR/tools/export_command_runner.py"
 BUNDLE_MANIFEST_HELPER="$ROOT_DIR/tools/app_bundle_manifest.py"
+ARTIFACT_CONTRACT="$ROOT_DIR/tools/export_artifact_contract.py"
 PRESET="macOS Universal"
 BUILD_ROOT="${TSURI_EXPORT_BUILD_ROOT:-/tmp/tsuri_quest_umi_export_spike}"
 DEBUG_APP="$BUILD_ROOT/debug/tsuri_quest_umi.app"
@@ -98,6 +99,8 @@ RELEASE_APP_MANIFEST="$LOG_DIR/release_app_bundle_manifest.jsonl"
 [[ -x "$GODOT_BIN" ]] || fail "Godot not found: $GODOT_BIN"
 [[ -f "$COMMAND_RUNNER" ]] || fail "export command runner not found: $COMMAND_RUNNER"
 [[ -f "$BUNDLE_MANIFEST_HELPER" ]] || fail "app bundle manifest helper not found: $BUNDLE_MANIFEST_HELPER"
+[[ -f "$ARTIFACT_CONTRACT" ]] || fail "export artifact contract helper not found: $ARTIFACT_CONTRACT"
+python3 "$ARTIFACT_CONTRACT" --self-test || fail "export artifact contract self-test failed"
 python3 "$COMMAND_RUNNER" validate \
 	"setup=$SETUP_TIMEOUT_SECONDS" \
 	"export=$BUILD_TIMEOUT_SECONDS" \
@@ -252,6 +255,12 @@ DEBUG_PCK="$(single_pck_path "$DEBUG_APP")"
 RELEASE_PCK="$(single_pck_path "$RELEASE_APP")"
 DEBUG_PCK_SHA256="$(shasum -a 256 "$DEBUG_PCK" | awk '{print $1}')"
 RELEASE_PCK_SHA256="$(shasum -a 256 "$RELEASE_PCK" | awk '{print $1}')"
+python3 "$ARTIFACT_CONTRACT" \
+	--manifest "$RELEASE_PACK_MANIFEST" \
+	--pck "$RELEASE_PCK" \
+	--app "$DEBUG_APP" \
+	--app "$RELEASE_APP" \
+	|| fail "release artifact contract failed"
 python3 "$BUNDLE_MANIFEST_HELPER" --app "$DEBUG_APP" --output "$DEBUG_APP_MANIFEST"
 python3 "$BUNDLE_MANIFEST_HELPER" --app "$RELEASE_APP" --output "$RELEASE_APP_MANIFEST"
 DEBUG_APP_MANIFEST_COUNT="$(wc -l < "$DEBUG_APP_MANIFEST" | tr -d '[:space:]')"

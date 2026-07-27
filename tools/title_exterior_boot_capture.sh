@@ -35,17 +35,27 @@ if [[ "$boot_parent" != "/private/tmp" ]]; then
   echo "boot capture HOME parent is not /private/tmp: $boot_parent" >&2
   exit 2
 fi
+boot_suffix="${boot_suffix#.}"
 if [[ ! "$boot_suffix" =~ ^[A-Za-z0-9._-]+$ ]]; then
   echo "boot capture HOME suffix contains unsupported characters: $boot_suffix" >&2
   exit 2
 fi
 GODOT_HOME="$boot_parent/$boot_base"
 suffix="$boot_suffix"
-output="/tmp/tsuri_title_exterior_boot_splash.$suffix.png"
+default_output="/tmp/tsuri_title_exterior_boot_splash.$suffix.png"
+output="${TSURI_BOOT_CAPTURE_OUTPUT:-$default_output}"
+output_parent="$(dirname "$output")"
+output_base="$(basename "$output")"
+output_parent="$(cd "$output_parent" && pwd -P)"
+if [[ "$output_parent" != "/private/tmp" ]] || [[ "$output_base" != "tsuri_title_exterior_boot_splash.${suffix}.png" ]]; then
+  echo "boot capture output must be this run's /private/tmp output: $output" >&2
+  exit 2
+fi
 log="/tmp/tsuri_title_exterior_boot_capture.$suffix.log"
 helper_dir="$(mktemp -d "/tmp/tsuri_title_exterior_window_helper.${suffix}.XXXXXX")"
 frame_dir="$(mktemp -d "/tmp/tsuri_title_exterior_boot_frames.${suffix}.XXXXXX")"
 godot_pid=""
+capture_succeeded=0
 cleanup_boot_capture() {
   if [[ -n "$godot_pid" ]]; then
     if kill -0 "$godot_pid" 2>/dev/null; then
@@ -64,11 +74,13 @@ cleanup_boot_capture() {
     godot_pid=""
   fi
   rm -rf "$helper_dir" "$frame_dir" "$GODOT_HOME"
-  if [[ -e "$output" ]]; then
-    unlink "$output"
-  fi
-  if [[ -e "$log" ]]; then
-    unlink "$log"
+  if [[ "$capture_succeeded" != "1" ]]; then
+    if [[ -e "$output" ]]; then
+      unlink "$output"
+    fi
+    if [[ -e "$log" ]]; then
+      unlink "$log"
+    fi
   fi
 }
 trap cleanup_boot_capture EXIT
@@ -115,7 +127,7 @@ if [[ "$captured_count" == 0 ]]; then
   echo "real boot splash window capture failed" >&2
   exit 1
 fi
-python3 - "$ROOT/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png" "$ROOT/assets/product/tsuri_quest_product_splash.png" "$frame_dir" <<'PY'
+python3 - "$output" "$ROOT/assets/product/tsuri_quest_product_splash.png" "$frame_dir" <<'PY'
 from pathlib import Path
 import sys
 from PIL import Image, ImageChops
@@ -161,3 +173,4 @@ normalized.save(target, format="PNG", optimize=False, compress_level=9)
 print(f"title_exterior_boot_capture: content match mean difference={score:.2f} samples={len(frame_paths)} best={best_frame.name}")
 print(f"title_exterior_boot_capture: wrote {target}")
 PY
+capture_succeeded=1

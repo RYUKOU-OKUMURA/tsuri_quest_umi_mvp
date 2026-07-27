@@ -162,7 +162,19 @@ func _write_preview_save(path: String, data: Dictionary) -> bool:
 	file.store_string(JSON.stringify(data, "\t"))
 	var write_error := file.get_error()
 	file.close()
-	return write_error == OK
+	if write_error != OK:
+		return false
+	if OS.get_environment("TSURI_TITLE_PREVIEW_DETERMINISTIC_MTIME") == "1":
+		var absolute_path := ProjectSettings.globalize_path(path).simplify_path()
+		if not is_mutation_root_allowed(absolute_path, "1") or _mutation_root_is_symlink(absolute_path):
+			return false
+		var touch_output: Array[String] = []
+		return OS.execute(
+			"/usr/bin/touch",
+			PackedStringArray(["-t", "202607270900.00", absolute_path]),
+			touch_output
+		) == 0
+	return true
 
 
 func _remove_preview_save(path: String) -> void:

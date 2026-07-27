@@ -1,0 +1,6 @@
+baseline_ref=7d3f159e70bcfea4f94d54871afe7c140c766007
+after_head=2c7f9f95e3b81dab7639f2273d9613fba653fbaf
+fixture=TSURI_TITLE_PREVIEW_DETERMINISTIC_MTIME=1; mtime=2026-07-27 09:00:00
+states=normal,empty,occupied,3slot,difficulty,overwrite,storage_blocked,invalid_artifact
+capture_source=git archive baseline plus current working-tree runtime; no prior evidence image reused
+import_guard=export_command_runner.py run --timeout-seconds 60 --term-grace-seconds 1 --headless --editor --import --quit; failure replays baseline_import.log/after_import.log and reaps process group
