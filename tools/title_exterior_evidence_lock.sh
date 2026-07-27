@@ -10,6 +10,10 @@ TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
 TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE="${TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token"
+TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE=""
 
 trace_title_exterior_evidence_lock() {
 	if [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE:-}" ]]; then
@@ -61,6 +65,26 @@ lock_matches_owner() {
 	lock_owner_is_process_ancestor "$lock_owner_pid"
 }
 
+snapshot_title_exterior_evidence_lock() {
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID="${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN="${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN:-}"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE="$(stat -f '%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" 2>/dev/null || true)"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE="$(stat -f '%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" 2>/dev/null || true)"
+	[[ -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" && -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" ]] || return 1
+	[[ -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" && -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" ]] || return 1
+}
+
+lock_matches_snapshot() {
+	local current_inode current_token_inode
+	lock_matches_owner || return 1
+	[[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" ]] || return 1
+	[[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN:-}" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" ]] || return 1
+	current_inode="$(stat -f '%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" 2>/dev/null || true)"
+	current_token_inode="$(stat -f '%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" 2>/dev/null || true)"
+	[[ "$current_inode" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" ]] || return 1
+	[[ "$current_token_inode" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" ]] || return 1
+}
+
 acquire_title_exterior_evidence_lock() {
 	local attempts=0 token_tmp
 	validate_title_exterior_evidence_lock_path
@@ -77,6 +101,14 @@ acquire_title_exterior_evidence_lock() {
 	done
 	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$$"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$$-$(date +%s)-${RANDOM:-0}"
+	# A standalone helper may arrive with stale inherited lock variables from a
+	# caller that previously owned this path.  Once shlock has granted this
+	# process the lock, publish-time checks must use the new local owner/token.
+	# Do not overwrite these variables on the valid inherited-owner fast path
+	# above: descendants must continue to authenticate the parent owner.
+	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
 	token_tmp="$(mktemp "${TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE}.XXXXXX")"
 	printf '%s\n' "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" >"$token_tmp"
 	mv -f "$token_tmp" "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"

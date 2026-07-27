@@ -6,6 +6,8 @@ from __future__ import annotations
 import sys
 import os
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 from PIL import Image, ImageChops
@@ -45,6 +47,55 @@ def _assert_inherited_lock_owner() -> None:
     raise RuntimeError("inherited evidence lock owner is not an ancestor")
 
 
+def _lock_snapshot() -> dict[str, object] | None:
+    owner_pid = os.environ.get("TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID", "")
+    held = os.environ.get("TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD", "0")
+    if not owner_pid and held != "1":
+        return None
+    _assert_inherited_lock_owner()
+    lock_path = Path(os.environ.get(
+        "TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR",
+        "/private/tmp/tsuri_title_exterior_evidence_publish.lock",
+    ))
+    token_path = Path(f"{lock_path}.owner_token")
+    return {
+        "lock_path": lock_path,
+        "token_path": token_path,
+        "owner_pid": owner_pid,
+        "token": os.environ.get("TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN", ""),
+        "inode": lock_path.stat().st_ino,
+        "token_inode": token_path.stat().st_ino,
+    }
+
+
+def _assert_lock_snapshot(snapshot: dict[str, object] | None) -> None:
+    if snapshot is None:
+        return
+    _assert_inherited_lock_owner()
+    lock_path = snapshot["lock_path"]
+    token_path = snapshot["token_path"]
+    if lock_path.stat().st_ino != snapshot["inode"] or token_path.stat().st_ino != snapshot["token_inode"]:
+        raise RuntimeError("inherited evidence lock identity changed before product publish")
+
+
+def _pause_before_replace() -> None:
+    marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_MARKER", "")
+    if not marker_name:
+        return
+    marker = Path(marker_name)
+    gate = Path(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_GATE", ""))
+    parent = marker.parent.resolve()
+    if not str(parent).startswith("/private/tmp/tsuri_title_") or marker.exists() or marker.is_symlink() or not gate.is_file() or gate.is_symlink():
+        raise RuntimeError("product publish pause files are invalid")
+    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    for _ in range(600):
+        if not gate.exists() and not gate.is_symlink():
+            return
+        time.sleep(0.05)
+    raise RuntimeError("product publish pause gate timed out")
+
+
 def _mean_difference(left: Image.Image, right: Image.Image) -> float:
     diff = ImageChops.difference(left.convert("RGB"), right.convert("RGB"))
     histogram = diff.histogram()
@@ -57,7 +108,7 @@ def main() -> int:
     if len(sys.argv) != 2:
         print("usage: build_title_exterior_product_evidence.py <evidence-dir>", file=sys.stderr)
         return 2
-    _assert_inherited_lock_owner()
+    lock_snapshot = _lock_snapshot()
     evidence_dir = Path(sys.argv[1]).resolve()
     evidence_dir.mkdir(parents=True, exist_ok=True)
     with Image.open(ICON) as opened_icon:
@@ -72,8 +123,26 @@ def main() -> int:
         small = icon.resize((size, size), Image.Resampling.LANCZOS)
         shrink.paste(small, (x, (160 - size) // 2))
         x += size + 28
-    _assert_inherited_lock_owner()
-    shrink.save(evidence_dir / "2026-07-27_u04_product_icon_shrink.png", format="PNG", optimize=False, compress_level=9)
+    product_target = evidence_dir / "2026-07-27_u04_product_icon_shrink.png"
+    temp_fd, temp_name = tempfile.mkstemp(prefix=".title_exterior_product_shrink.", suffix=".png", dir=evidence_dir)
+    os.close(temp_fd)
+    preserve_temp = False
+    try:
+        shrink.save(temp_name, format="PNG", optimize=False, compress_level=9)
+        _assert_lock_snapshot(lock_snapshot)
+        _pause_before_replace()
+        _assert_lock_snapshot(lock_snapshot)
+        os.replace(temp_name, product_target)
+        temp_name = ""
+    except RuntimeError as error:
+        preserve_temp = "lock" in str(error) or "product publish pause" in str(error)
+        raise
+    finally:
+        if temp_name and not preserve_temp:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
 
     boot_capture = evidence_dir / "2026-07-27_u04_boot_splash_runtime.png"
     if not boot_capture.is_file():

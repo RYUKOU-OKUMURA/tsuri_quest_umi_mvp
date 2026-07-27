@@ -93,11 +93,19 @@ rollback_transaction() {
 	if [[ -z "$transaction_root" || ! -d "$transaction_root/backup" ]]; then
 		return 0
 	fi
+	if ! lock_matches_snapshot; then
+		echo "same-state rollback refused: evidence lock owner/token/inode changed; preserving recovery transaction root: $transaction_root" >&2
+		return 1
+	fi
 	if [[ "${TSURI_TITLE_EXTERIOR_ROLLBACK_FAIL:-0}" == "1" ]]; then
 		echo "injected same-state rollback failure" >&2
 		return 1
 	fi
 	for target in "${transaction_targets[@]}"; do
+		lock_matches_snapshot || {
+			echo "same-state rollback refused before target restore: $target" >&2
+			return 1
+		}
 		target_base="${target##*/}"
 		restore_tmp="$(mktemp "${target%/*}/.u04_same_state_restore.XXXXXX")" || return 1
 		cp "$transaction_root/backup/$target_base" "$restore_tmp" || return 1
@@ -142,6 +150,10 @@ trap 'exit 1' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
 acquire_title_exterior_evidence_lock
+snapshot_title_exterior_evidence_lock || {
+	echo "same-state capture could not snapshot evidence lock identity" >&2
+	exit 125
+}
 
 assert_clean_after_source() {
 	local status head tree harness_blob
@@ -165,8 +177,8 @@ assert_clean_after_source() {
 }
 
 assert_publish_lock_owner() {
-	if ! lock_matches_owner; then
-		echo "same-state publish refused: inherited evidence lock owner/token is no longer valid" >&2
+	if ! lock_matches_snapshot; then
+		echo "same-state publish refused: evidence lock owner/token/inode is no longer valid" >&2
 		return 1
 	fi
 }

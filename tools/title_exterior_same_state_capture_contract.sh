@@ -250,6 +250,66 @@ cmp -s "$late_before_hashes" "$fixture_root/late_after_hashes.txt"
 	exit 1
 }
 
+# True rollback race: the old child has a transaction/backup, the parent lock
+# is released, and a new owner publishes every canonical target before the old
+# child is allowed to clean up. The old cleanup must retain recovery data
+# rather than clobbering the new owner's batch.
+conflict_pause_marker="$fixture_root/conflict_pause_marker"
+conflict_pause_gate="$fixture_root/conflict_pause_gate"
+: >"$conflict_pause_gate"
+conflict_before_new_owner="$fixture_root/conflict_new_owner_hashes.txt"
+acquire_title_exterior_evidence_lock
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+set +e
+TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish \
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
+TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$conflict_pause_marker" \
+TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE="$conflict_pause_gate" \
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/conflict_old_writer.log" 2>&1 &
+conflict_old_pid=$!
+for _attempt in $(seq 1 300); do
+	[[ -e "$conflict_pause_marker" ]] && break
+	sleep 0.05
+done
+[[ -e "$conflict_pause_marker" ]] || { echo "stale rollback fixture did not reach publish pause" >&2; kill -KILL "$conflict_old_pid" 2>/dev/null || true; wait "$conflict_old_pid" 2>/dev/null || true; exit 1; }
+release_title_exterior_evidence_lock
+conflict_new_owner_log="$fixture_root/conflict_new_owner.log"
+(
+	unexport TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+	source "$ROOT/tools/title_exterior_evidence_lock.sh"
+	acquire_title_exterior_evidence_lock
+	for target in "${tracked_paths[@]}"; do
+		printf 'new-owner-publish\n' >"$target"
+	done
+	for target in "${tracked_paths[@]}"; do
+		shasum -a 256 "$target"
+	done >"$conflict_before_new_owner"
+	release_title_exterior_evidence_lock
+) >"$conflict_new_owner_log" 2>&1
+unlink "$conflict_pause_gate"
+conflict_old_status=0
+wait "$conflict_old_pid" || conflict_old_status=$?
+set -e
+[[ "$conflict_old_status" == "125" ]] || { echo "stale rollback fixture expected rc125, got $conflict_old_status" >&2; cat "$fixture_root/conflict_old_writer.log" >&2; exit 1; }
+rg -q 'rollback refused|owner/token/inode changed' "$fixture_root/conflict_old_writer.log"
+for target in "${tracked_paths[@]}"; do
+	rg -q '^new-owner-publish$' "$target" || { echo "stale rollback clobbered new-owner target: $target" >&2; exit 1; }
+done
+cmp -s "$conflict_before_new_owner" <(for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done)
+conflict_recovery_root="$(rg -o '/private/tmp/[^ ]+' "$fixture_root/conflict_old_writer.log" | tail -1 || true)"
+[[ -n "$conflict_recovery_root" && -d "$conflict_recovery_root/backup" ]] || {
+	echo "stale rollback fixture did not retain recovery backup" >&2
+	cat "$fixture_root/conflict_old_writer.log" >&2
+	exit 1
+}
+[[ "$(find "$conflict_recovery_root/backup" -maxdepth 1 -type f | wc -l | tr -d ' ')" == "33" ]] || {
+	echo "stale rollback recovery backup is incomplete" >&2
+	exit 1
+}
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "stale rollback fixture left lock residue" >&2; exit 1; }
+
 # Positive provenance fixture: run the real helper in a clean temporary
 # worktree, then inspect the manifest it actually emitted.
 provenance_fake_godot="$fixture_root/provenance_fake_godot"

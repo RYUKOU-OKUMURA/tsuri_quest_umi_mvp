@@ -741,6 +741,38 @@ trap cleanup_persist_qa EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Contract-only path: exercise the real persist cleanup trap when a live child
+# has an unverifiable identity.  The recovery artifacts are supplied by the
+# fixture so the production cleanup must retain them and release only its own
+# lock; it must not silently restore or delete canonical evidence.
+if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "identity_mismatch_cleanup" ]]; then
+	identity_cleanup_home="${TSURI_PERSIST_CONTRACT_BOOT_HOME:?}"
+	boot_home="$identity_cleanup_home"
+	boot_output="${TSURI_PERSIST_CONTRACT_BOOT_OUTPUT:?}"
+	boot_log="${TSURI_PERSIST_CONTRACT_BOOT_LOG:?}"
+	persist_backup_root="${TSURI_PERSIST_CONTRACT_BACKUP_ROOT:?}"
+	[[ -d "$boot_home" && ! -L "$boot_home" && -d "$persist_backup_root" && ! -L "$persist_backup_root" ]] || exit 125
+	printf 'boot output retained\n' >"$boot_output"
+	printf 'boot log retained\n' >"$boot_log"
+	printf 'backup retained\n' >"$persist_backup_root/marker"
+	persist_backup_ready=1
+	acquire_title_exterior_evidence_lock
+	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+	managed_direct_root_fixture=1
+	managed_child_log="${TSURI_PERSIST_CONTRACT_CHILD_LOG:?}"
+	printf 'child diagnostic retained\n' >"$managed_child_log"
+	/bin/sleep 60 &
+	managed_child_pid=$!
+	printf '%s\n' "$managed_child_pid" >"${TSURI_PERSIST_CONTRACT_CHILD_PID:?}"
+	collect_managed_descendants
+	[[ "${#managed_snapshot_pids[@]}" -ge 1 ]] || exit 125
+	managed_snapshot_starts[0]='forced-unverified-start-identity'
+	export TSURI_TITLE_EXTERIOR_TEST_FORCE_IDENTITY_MISMATCH=1
+	exit 1
+fi
+
 if [[ "$#" -ne 0 ]]; then
   echo "title_exterior_visual_qa_persist.sh は引数を受け付けません。決定的8状態batchを使用します。" >&2
   exit 2

@@ -3,17 +3,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
+publish_lock_guarded=0
+publish_lock_failed=0
+publish_tmp=""
 
 assert_inherited_lock_owner() {
-  if [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" || "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" == "1" ]]; then
-    lock_matches_owner || {
-      echo "boot publish refused: inherited evidence lock owner/token is no longer valid" >&2
-      return 1
-    }
-  fi
+	if [[ "$publish_lock_guarded" == "1" ]] && ! lock_matches_snapshot; then
+		publish_lock_failed=1
+		echo "boot publish refused: evidence lock owner/token/inode is no longer valid" >&2
+		return 1
+	fi
 }
 
-assert_inherited_lock_owner
+assert_inherited_lock_owner || exit 125
 
 if [[ "$#" -ne 2 ]]; then
   echo "usage: title_exterior_boot_publish.sh <run-output> <tracked-target>" >&2
@@ -38,16 +40,36 @@ target_parent="$(cd "$target_parent" && pwd -P)"
 }
 [[ -f "$source_path" && ! -L "$source_path" ]] || { echo "source is not a regular file" >&2; exit 1; }
 [[ ! -L "$target_path" ]] || { echo "target symlink is forbidden" >&2; exit 1; }
-assert_inherited_lock_owner
+assert_inherited_lock_owner || exit 125
+if [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" || "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" == "1" ]]; then
+	snapshot_title_exterior_evidence_lock || { echo "boot publish could not snapshot inherited evidence lock" >&2; exit 125; }
+	publish_lock_guarded=1
+fi
 publish_tmp="$(mktemp "$target_parent/.title_exterior_boot_publish.XXXXXX")"
 cleanup_publish() {
-  if [[ -e "$publish_tmp" ]]; then
-    unlink "$publish_tmp"
-  fi
+	if [[ "$publish_lock_failed" != "1" && -e "$publish_tmp" ]]; then
+		unlink "$publish_tmp"
+	elif [[ "$publish_lock_failed" == "1" && -e "$publish_tmp" ]]; then
+		echo "boot publish retained temporary output for recovery: $publish_tmp" >&2
+	fi
 }
 trap cleanup_publish EXIT
 cp "$source_path" "$publish_tmp"
-assert_inherited_lock_owner
+assert_inherited_lock_owner || exit 125
+if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_MARKER:-}" ]]; then
+	marker="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_MARKER}"
+	gate="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_GATE:-}"
+	marker_parent="$(cd "$(dirname "$marker")" && pwd -P)"
+	case "$marker_parent" in /private/tmp/tsuri_title_*) ;; *) echo "boot publish pause marker outside private tmp" >&2; exit 125;; esac
+	[[ ! -e "$marker" && ! -L "$marker" && -f "$gate" && ! -L "$gate" ]] || { echo "boot publish pause files invalid" >&2; exit 125; }
+	( set -o noclobber; : >"$marker" ) || { echo "boot publish pause marker could not be created" >&2; exit 125; }
+	for _attempt in $(seq 1 600); do
+		[[ ! -e "$gate" && ! -L "$gate" ]] && break
+		sleep 0.05
+	done
+	[[ ! -e "$gate" && ! -L "$gate" ]] || { echo "boot publish pause gate timed out" >&2; exit 125; }
+	assert_inherited_lock_owner || exit 125
+fi
 mv -f "$publish_tmp" "$target_path"
 publish_tmp=""
 trap - EXIT
