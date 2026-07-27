@@ -4,10 +4,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GUARD="$ROOT/tools/title_visual_qa_guard_check.sh"
 PRIVATE_TMP="/private/tmp"
-CONTRACT_ROOT="$(mktemp -d "$PRIVATE_TMP/tsuri_title_guard_contract.XXXXXX")"
-FAKE_GODOT="$CONTRACT_ROOT/fake_godot"
-EVENT_LOG="$CONTRACT_ROOT/fake-events.log"
+CONTRACT_ROOT=""
+FAKE_GODOT=""
+EVENT_LOG=""
 CONTRACT_ROOT_ID=""
+CONTRACT_INITIALIZATION_IN_PROGRESS=1
+PENDING_CONTRACT_SIGNAL=""
+REGISTRY_COMMIT_IN_PROGRESS=0
+REGISTRY_BARRIER_DIR="${TSURI_TITLE_GUARD_CONTRACT_REGISTRY_BARRIER_DIR:-}"
+REGISTRY_BARRIER_PARENT_ID=""
+REGISTRY_BARRIER_ID=""
+UNTRACKED_TEST_PID=""
 HANG_PID_PATH=""
 HANG_SWAP_TARGET=""
 HANG_SWAP_TARGET_ID=""
@@ -16,6 +23,7 @@ ACTIVE_TEST_START_IDENTITIES=()
 ACTIVE_TEST_COMMANDS=()
 ACTIVE_TEST_PARENT_PIDS=()
 ACTIVE_TEST_PROCESS_GROUPS=()
+CONTRACT_REAP_WAIT_ATTEMPTS=800
 
 path_identity() {
   local target="$1"
@@ -31,7 +39,14 @@ process_start_identity() {
 }
 
 process_command() {
-  ps -ww -p "$1" -o command= | sed 's/^[[:space:]]*//'
+  local raw_command suffix
+  raw_command="$(ps -ww -p "$1" -o command= | sed 's/^[[:space:]]*//')"
+  if [[ "$raw_command" == *"$ROOT/tools/export_command_runner.py "* ]]; then
+    suffix="${raw_command#*"$ROOT/tools/export_command_runner.py"}"
+    printf 'tools/export_command_runner.py%s\n' "$suffix"
+  else
+    printf '%s\n' "$raw_command"
+  fi
 }
 
 process_parent_pid() {
@@ -77,27 +92,359 @@ finally:
 PY
 }
 
+registry_barrier_validate() {
+  if [[ -z "$REGISTRY_BARRIER_DIR" ]]; then
+    return 1
+  fi
+  if ! IFS='|' read -r REGISTRY_BARRIER_PARENT_ID REGISTRY_BARRIER_ID < <(python3 - "$PRIVATE_TMP" "$REGISTRY_BARRIER_DIR" <<'PY'
+import os
+import sys
+
+private_tmp, barrier_path = sys.argv[1:]
+if not os.path.isabs(barrier_path):
+    raise SystemExit("registry barrier must be absolute")
+parent_path, barrier_name = os.path.split(barrier_path.rstrip("/"))
+parent_name = os.path.basename(parent_path)
+if not parent_name.startswith("tsuri_title_guard_contract.") or not barrier_name.startswith("registry_commit_barrier."):
+    raise SystemExit("registry barrier scope mismatch")
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+private_fd = os.open(private_tmp, flags)
+try:
+    parent_fd = os.open(parent_name, flags, dir_fd=private_fd)
+    try:
+        parent_stat = os.fstat(parent_fd)
+        if parent_stat.st_uid != os.getuid():
+            raise SystemExit("registry barrier parent owner mismatch")
+        barrier_fd = os.open(barrier_name, flags, dir_fd=parent_fd)
+        try:
+            barrier_stat = os.fstat(barrier_fd)
+            if barrier_stat.st_uid != os.getuid():
+                raise SystemExit("registry barrier owner mismatch")
+            print(f"{parent_stat.st_dev}:{parent_stat.st_ino}|{barrier_stat.st_dev}:{barrier_stat.st_ino}")
+        finally:
+            os.close(barrier_fd)
+    finally:
+        os.close(parent_fd)
+finally:
+    os.close(private_fd)
+PY
+  ); then
+    return 125
+  fi
+  if [[ -z "$REGISTRY_BARRIER_PARENT_ID" || -z "$REGISTRY_BARRIER_ID" ]]; then
+    return 125
+  fi
+}
+
+registry_barrier_create_entry() {
+  local entry_name="$1"
+  if ! registry_barrier_validate; then
+    return 125
+  fi
+  python3 - "$PRIVATE_TMP" "$REGISTRY_BARRIER_DIR" "$REGISTRY_BARRIER_PARENT_ID" "$REGISTRY_BARRIER_ID" "$entry_name" <<'PY'
+import os
+import stat
+import sys
+
+private_tmp, barrier_path, parent_identity, barrier_identity, entry_name = sys.argv[1:]
+if "/" in entry_name or entry_name in ("", ".", ".."):
+    raise SystemExit("invalid registry barrier entry")
+parent_path, barrier_name = os.path.split(barrier_path.rstrip("/"))
+parent_name = os.path.basename(parent_path)
+expected_parent = tuple(int(part) for part in parent_identity.split(":", 1))
+expected_barrier = tuple(int(part) for part in barrier_identity.split(":", 1))
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+private_fd = os.open(private_tmp, flags)
+try:
+    parent_fd = os.open(parent_name, flags, dir_fd=private_fd)
+    try:
+        parent_stat = os.fstat(parent_fd)
+        if (parent_stat.st_dev, parent_stat.st_ino) != expected_parent:
+            raise SystemExit("registry barrier parent identity changed")
+        barrier_fd = os.open(barrier_name, flags, dir_fd=parent_fd)
+        try:
+            barrier_stat = os.fstat(barrier_fd)
+            if (barrier_stat.st_dev, barrier_stat.st_ino) != expected_barrier:
+                raise SystemExit("registry barrier identity changed")
+            entry_fd = os.open(entry_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=barrier_fd)
+            try:
+                entry_stat = os.fstat(entry_fd)
+                if entry_stat.st_uid != os.getuid() or not stat.S_ISREG(entry_stat.st_mode):
+                    raise SystemExit("registry barrier entry owner/type mismatch")
+                print(f"{entry_stat.st_dev}:{entry_stat.st_ino}")
+            finally:
+                os.close(entry_fd)
+        finally:
+            os.close(barrier_fd)
+    finally:
+        os.close(parent_fd)
+finally:
+    os.close(private_fd)
+PY
+}
+
+registry_barrier_entry_exists() {
+  local entry_name="$1"
+  if ! registry_barrier_validate; then
+    return 125
+  fi
+  python3 - "$PRIVATE_TMP" "$REGISTRY_BARRIER_DIR" "$REGISTRY_BARRIER_PARENT_ID" "$REGISTRY_BARRIER_ID" "$entry_name" <<'PY'
+import os
+import stat
+import sys
+
+private_tmp, barrier_path, parent_identity, barrier_identity, entry_name = sys.argv[1:]
+if "/" in entry_name or entry_name in ("", ".", ".."):
+    raise SystemExit("invalid registry barrier entry")
+parent_path, barrier_name = os.path.split(barrier_path.rstrip("/"))
+parent_name = os.path.basename(parent_path)
+expected_parent = tuple(int(part) for part in parent_identity.split(":", 1))
+expected_barrier = tuple(int(part) for part in barrier_identity.split(":", 1))
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+private_fd = os.open(private_tmp, flags)
+try:
+    parent_fd = os.open(parent_name, flags, dir_fd=private_fd)
+    try:
+        parent_stat = os.fstat(parent_fd)
+        if (parent_stat.st_dev, parent_stat.st_ino) != expected_parent:
+            raise SystemExit("registry barrier parent identity changed")
+        barrier_fd = os.open(barrier_name, flags, dir_fd=parent_fd)
+        try:
+            barrier_stat = os.fstat(barrier_fd)
+            if (barrier_stat.st_dev, barrier_stat.st_ino) != expected_barrier:
+                raise SystemExit("registry barrier identity changed")
+            entry_stat = os.stat(entry_name, dir_fd=barrier_fd, follow_symlinks=False)
+            if entry_stat.st_uid != os.getuid() or not stat.S_ISREG(entry_stat.st_mode):
+                raise SystemExit("registry barrier entry owner/type mismatch")
+        finally:
+            os.close(barrier_fd)
+    finally:
+        os.close(parent_fd)
+finally:
+    os.close(private_fd)
+PY
+}
+
+registry_commit_barrier_wait() {
+  if [[ -z "$REGISTRY_BARRIER_DIR" ]]; then
+    return 0
+  fi
+  if ! registry_barrier_create_entry registry.ready >/dev/null; then
+    return 125
+  fi
+  while ! registry_barrier_entry_exists registry.release >/dev/null 2>&1; do
+    sleep 0.02
+  done
+  return 0
+}
+
 register_test_pid() {
   local process_id="$1"
-  local index="${#ACTIVE_TEST_PIDS[@]}"
+  local start_identity command parent_pid process_group pending_code existing_index
+  local settled_start settled_command settled_parent settled_group
+  for existing_index in "${!ACTIVE_TEST_PIDS[@]}"; do
+    if [[ "${ACTIVE_TEST_PIDS[$existing_index]}" == "$process_id" ]]; then
+      if ! test_pid_matches "$existing_index"; then
+        return 125
+      fi
+      return 0
+    fi
+  done
+  REGISTRY_COMMIT_IN_PROGRESS=1
+  start_identity="$(process_start_identity "$process_id" 2>/dev/null || true)"
+  command="$(process_command "$process_id" 2>/dev/null || true)"
+  parent_pid="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+  process_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+  sleep 0.02
+  settled_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
+  settled_command="$(process_command "$process_id" 2>/dev/null || true)"
+  settled_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+  settled_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+  if [[ -n "$settled_start" && -n "$settled_command" && "$settled_parent" == "$parent_pid" && "$settled_group" == "$process_group" && "$settled_start" == "$start_identity" ]]; then
+    start_identity="$settled_start"
+    command="$settled_command"
+    parent_pid="$settled_parent"
+    process_group="$settled_group"
+  else
+    start_identity=""
+    command=""
+    parent_pid=""
+    process_group=""
+  fi
+  if [[ -z "$start_identity" || -z "$command" || -z "$parent_pid" || -z "$process_group" ]]; then
+    UNTRACKED_TEST_PID="$process_id"
+    REGISTRY_COMMIT_IN_PROGRESS=0
+    if [[ -n "$PENDING_CONTRACT_SIGNAL" ]]; then
+      pending_code="$PENDING_CONTRACT_SIGNAL"
+      PENDING_CONTRACT_SIGNAL=""
+      handle_contract_signal "$pending_code"
+    fi
+    return 1
+  fi
+  if ! registry_commit_barrier_wait; then
+    UNTRACKED_TEST_PID="$process_id"
+    REGISTRY_COMMIT_IN_PROGRESS=0
+    return 125
+  fi
   ACTIVE_TEST_PIDS+=("$process_id")
-  ACTIVE_TEST_START_IDENTITIES+=("$(process_start_identity "$process_id")")
-  ACTIVE_TEST_COMMANDS+=("$(process_command "$process_id")")
-  ACTIVE_TEST_PARENT_PIDS+=("$(process_parent_pid "$process_id")")
-  ACTIVE_TEST_PROCESS_GROUPS+=("$(process_group_id "$process_id")")
-  [[ -n "${ACTIVE_TEST_START_IDENTITIES[$index]}" ]]
-  [[ -n "${ACTIVE_TEST_COMMANDS[$index]}" ]]
-  [[ -n "${ACTIVE_TEST_PARENT_PIDS[$index]}" ]]
-  [[ -n "${ACTIVE_TEST_PROCESS_GROUPS[$index]}" ]]
+  ACTIVE_TEST_START_IDENTITIES+=("$start_identity")
+  ACTIVE_TEST_COMMANDS+=("$command")
+  ACTIVE_TEST_PARENT_PIDS+=("$parent_pid")
+  ACTIVE_TEST_PROCESS_GROUPS+=("$process_group")
+  REGISTRY_COMMIT_IN_PROGRESS=0
+  if [[ -n "$PENDING_CONTRACT_SIGNAL" ]]; then
+    pending_code="$PENDING_CONTRACT_SIGNAL"
+    PENDING_CONTRACT_SIGNAL=""
+    handle_contract_signal "$pending_code"
+  fi
+  return 0
 }
 
 test_pid_matches() {
   local index="$1"
+  local count="${#ACTIVE_TEST_PIDS[@]}"
+  if [[ ! "$index" =~ ^[0-9]+$ || "$index" -ge "$count" ]]; then
+    return 1
+  fi
   local process_id="${ACTIVE_TEST_PIDS[$index]}"
-  [[ "$(process_start_identity "$process_id")" == "${ACTIVE_TEST_START_IDENTITIES[$index]}" ]]
-  [[ "$(process_command "$process_id")" == "${ACTIVE_TEST_COMMANDS[$index]}" ]]
-  [[ "$(process_parent_pid "$process_id")" == "${ACTIVE_TEST_PARENT_PIDS[$index]}" ]]
-  [[ "$(process_group_id "$process_id")" == "${ACTIVE_TEST_PROCESS_GROUPS[$index]}" ]]
+  local current_parent current_state
+  if [[ -z "$process_id" ]]; then
+    return 1
+  fi
+  if [[ "$(process_start_identity "$process_id")" != "${ACTIVE_TEST_START_IDENTITIES[$index]}" ]]; then
+    return 1
+  fi
+  current_state="$(process_state "$process_id" 2>/dev/null || true)"
+  if [[ "$current_state" == Z* ]]; then
+    current_parent="$(process_parent_pid "$process_id")"
+    if [[ "$current_parent" != "${ACTIVE_TEST_PARENT_PIDS[$index]}" ]]; then
+      if [[ "$current_parent" != "1" ]] || kill -0 "${ACTIVE_TEST_PARENT_PIDS[$index]}" 2>/dev/null; then
+        return 1
+      fi
+    fi
+    if [[ "$(process_group_id "$process_id")" != "${ACTIVE_TEST_PROCESS_GROUPS[$index]}" ]]; then
+      return 1
+    fi
+    return 0
+  fi
+  if [[ "$(process_command "$process_id")" != "${ACTIVE_TEST_COMMANDS[$index]}" ]]; then
+    return 1
+  fi
+  current_parent="$(process_parent_pid "$process_id")"
+  if [[ "$current_parent" != "${ACTIVE_TEST_PARENT_PIDS[$index]}" ]]; then
+    if [[ "$current_parent" != "1" ]] || kill -0 "${ACTIVE_TEST_PARENT_PIDS[$index]}" 2>/dev/null; then
+      return 1
+    fi
+  fi
+  if [[ "$(process_group_id "$process_id")" != "${ACTIVE_TEST_PROCESS_GROUPS[$index]}" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+refresh_test_pid_command() {
+  local index="$1"
+  local count="${#ACTIVE_TEST_PIDS[@]}"
+  if [[ ! "$index" =~ ^[0-9]+$ || "$index" -ge "$count" ]]; then
+    return 1
+  fi
+  local process_id="${ACTIVE_TEST_PIDS[$index]}"
+  local start_identity parent_pid process_group command
+  if [[ -z "$process_id" ]]; then
+    return 1
+  fi
+  start_identity="$(process_start_identity "$process_id" 2>/dev/null || true)"
+  parent_pid="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+  process_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+  command="$(process_command "$process_id" 2>/dev/null || true)"
+  if [[ "$start_identity" != "${ACTIVE_TEST_START_IDENTITIES[$index]}" || \
+    "$parent_pid" != "${ACTIVE_TEST_PARENT_PIDS[$index]}" || \
+    "$process_group" != "${ACTIVE_TEST_PROCESS_GROUPS[$index]}" || \
+    -z "$command" ]]; then
+    return 125
+  fi
+  ACTIVE_TEST_COMMANDS[$index]="$command"
+  return 0
+}
+
+find_child_pid() {
+  local parent_pid="$1"
+  local command_fragment="$2"
+  ps -ww -Ao pid=,ppid=,command= | awk -v parent="$parent_pid" -v fragment="$command_fragment" '$2 == parent && index($0, fragment) > 0 && first == "" {first=$1} END {if (first != "") print first}'
+}
+
+register_tree_pid() {
+  local process_id="$1"
+  local expected_parent="$2"
+  local label="$3"
+  local actual_parent
+  if [[ -z "$process_id" || -z "$expected_parent" ]]; then
+    echo "${label}のPID/expected parentが空です。" >&2
+    return 1
+  fi
+  actual_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+  if [[ "$actual_parent" != "$expected_parent" ]]; then
+    echo "${label}のPPIDが変化しました: pid=$process_id expected=$expected_parent actual=$actual_parent" >&2
+    return 125
+  fi
+  if ! register_test_pid "$process_id"; then
+    echo "${label}のidentityをregistryへ登録できませんでした: $process_id" >&2
+    return 125
+  fi
+}
+
+register_guard_tree() {
+  local guard_pid="$1"
+  local pid_path="$2"
+  local runner_pid fake_pid leaf_pid
+  runner_pid="$(find_child_pid "$guard_pid" 'export_command_runner.py run')"
+  if [[ -z "$runner_pid" ]]; then
+    echo "guard直下のrunnerをregistryへ登録できませんでした。" >&2
+    return 1
+  fi
+  if ! register_tree_pid "$runner_pid" "$guard_pid" runner; then
+    return 125
+  fi
+  fake_pid="$(find_child_pid "$runner_pid" "$FAKE_GODOT")"
+  if [[ -z "$fake_pid" ]]; then
+    echo "runner直下のfake Godotをregistryへ登録できませんでした。" >&2
+    return 1
+  fi
+  if ! register_tree_pid "$fake_pid" "$runner_pid" fake; then
+    return 125
+  fi
+  leaf_pid="$(cat "$pid_path" 2>/dev/null || true)"
+  if [[ -z "$leaf_pid" ]]; then
+    echo "fake leaf PIDが空です。" >&2
+    return 1
+  fi
+  if ! register_tree_pid "$leaf_pid" "$fake_pid" leaf; then
+    return 125
+  fi
+  return 0
+}
+
+registry_has_live_processes() {
+  local index process_id
+  if ! registry_is_consistent; then
+    return 125
+  fi
+  for index in "${!ACTIVE_TEST_PIDS[@]}"; do
+    process_id="${ACTIVE_TEST_PIDS[$index]}"
+    if kill -0 "$process_id" 2>/dev/null; then
+      if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
+        if ! test_pid_matches "$index"; then
+          return 125
+        fi
+        continue
+      fi
+      if ! test_pid_matches "$index"; then
+        return 125
+      fi
+      return 0
+    fi
+  done
+  return 1
 }
 
 clear_test_pids() {
@@ -106,11 +453,31 @@ clear_test_pids() {
   ACTIVE_TEST_COMMANDS=()
   ACTIVE_TEST_PARENT_PIDS=()
   ACTIVE_TEST_PROCESS_GROUPS=()
+  UNTRACKED_TEST_PID=""
+}
+
+registry_is_consistent() {
+  local count="${#ACTIVE_TEST_PIDS[@]}"
+  if [[ "${#ACTIVE_TEST_START_IDENTITIES[@]}" -ne "$count" || \
+    "${#ACTIVE_TEST_COMMANDS[@]}" -ne "$count" || \
+    "${#ACTIVE_TEST_PARENT_PIDS[@]}" -ne "$count" || \
+    "${#ACTIVE_TEST_PROCESS_GROUPS[@]}" -ne "$count" ]]; then
+    return 1
+  fi
+  return 0
 }
 
 terminate_test_pids() {
   local status=0
   local index process_id attempt
+  if [[ -n "$UNTRACKED_TEST_PID" ]]; then
+    echo "contract PID registryにidentity未確認processがあるためsignal/cleanupを拒否しました: $UNTRACKED_TEST_PID" >&2
+    return 125
+  fi
+  if ! registry_is_consistent; then
+    echo "contract PID registryのidentity配列が不整合なためcleanupを拒否しました。" >&2
+    return 125
+  fi
   for index in "${!ACTIVE_TEST_PIDS[@]}"; do
     process_id="${ACTIVE_TEST_PIDS[$index]}"
     if kill -0 "$process_id" 2>/dev/null; then
@@ -119,10 +486,18 @@ terminate_test_pids() {
         status=125
         continue
       fi
-      kill -TERM "$process_id" 2>/dev/null || true
+      if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
+        continue
+      fi
+      local process_group="${ACTIVE_TEST_PROCESS_GROUPS[$index]}"
+      if [[ "$process_group" == "$process_id" ]]; then
+        kill -TERM -- -"$process_group" 2>/dev/null || true
+      else
+        kill -TERM "$process_id" 2>/dev/null || true
+      fi
       local identity_changed=0
       local process_gone=0
-      for attempt in {1..50}; do
+      for (( attempt = 0; attempt < CONTRACT_REAP_WAIT_ATTEMPTS; attempt += 1 )); do
         if ! kill -0 "$process_id" 2>/dev/null; then
           process_gone=1
           break
@@ -149,7 +524,11 @@ terminate_test_pids() {
       done
       if [[ "$identity_changed" == "0" && "$process_gone" == "0" ]] && kill -0 "$process_id" 2>/dev/null; then
         if test_pid_matches "$index"; then
-          kill -KILL "$process_id" 2>/dev/null || true
+          if [[ "$process_group" == "$process_id" ]]; then
+            kill -KILL -- -"$process_group" 2>/dev/null || true
+          else
+            kill -KILL "$process_id" 2>/dev/null || true
+          fi
         else
           status=125
         fi
@@ -230,6 +609,18 @@ PY
 
 handle_contract_signal() {
   local exit_code="$1"
+  if [[ "$CONTRACT_INITIALIZATION_IN_PROGRESS" == "1" ]]; then
+    if [[ -z "$PENDING_CONTRACT_SIGNAL" ]]; then
+      PENDING_CONTRACT_SIGNAL="$exit_code"
+    fi
+    return 0
+  fi
+  if [[ "$REGISTRY_COMMIT_IN_PROGRESS" == "1" ]]; then
+    if [[ -z "$PENDING_CONTRACT_SIGNAL" ]]; then
+      PENDING_CONTRACT_SIGNAL="$exit_code"
+    fi
+    return 0
+  fi
   trap '' HUP INT TERM
   local cleanup_status=0
   terminate_test_pids || cleanup_status=$?
@@ -267,7 +658,16 @@ trap cleanup_contract EXIT
 trap 'handle_contract_signal 129' HUP
 trap 'handle_contract_signal 130' INT
 trap 'handle_contract_signal 143' TERM
+CONTRACT_ROOT="$(mktemp -d "$PRIVATE_TMP/tsuri_title_guard_contract.XXXXXX")"
 CONTRACT_ROOT_ID="$(path_identity "$CONTRACT_ROOT")"
+FAKE_GODOT="$CONTRACT_ROOT/fake_godot"
+EVENT_LOG="$CONTRACT_ROOT/fake-events.log"
+CONTRACT_INITIALIZATION_IN_PROGRESS=0
+if [[ -n "$PENDING_CONTRACT_SIGNAL" ]]; then
+  pending_contract_signal="$PENDING_CONTRACT_SIGNAL"
+  PENDING_CONTRACT_SIGNAL=""
+  handle_contract_signal "$pending_contract_signal"
+fi
 
 SIGNAL_LAUNCHER="$CONTRACT_ROOT/signal_launcher"
 cat >"$SIGNAL_LAUNCHER" <<'SIGNAL_LAUNCHER'
@@ -287,14 +687,38 @@ cat >"$FAKE_GODOT" <<'FAKE_GODOT'
 set -euo pipefail
 
 project_root="${TSURI_TITLE_GUARD_RUN_ROOT}/project"
-[[ ! -L "$project_root" && -f "$project_root/project.godot" ]]
-[[ "$*" == *"--path $project_root"* ]]
+if [[ -L "$project_root" || ! -f "$project_root/project.godot" ]]; then
+  echo "fake Godotのproject rootが不正です。" >&2
+  exit 2
+fi
+if [[ "$*" != *"--path $project_root"* ]]; then
+  echo "fake Godotの--pathがrun projectを指していません。" >&2
+  exit 2
+fi
 printf '%s|%s|%s\n' "${HOME:-}" "${TSURI_TITLE_PREVIEW_OUT:-}" "$*" >>"$TSURI_TITLE_GUARD_FAKE_EVENT_LOG"
+
+if [[ -n "${TSURI_TITLE_GUARD_FAKE_DELAY:-}" ]]; then
+  sleep "$TSURI_TITLE_GUARD_FAKE_DELAY"
+fi
 
 if [[ "${TSURI_TITLE_GUARD_FAKE_HANG:-0}" == "1" ]]; then
   if [[ "${TSURI_TITLE_GUARD_FAKE_SWAP_ROOT:-0}" == "1" && ! -e "${TSURI_TITLE_GUARD_FAKE_SWAP_MARKER}" ]]; then
     mv -- "$TSURI_TITLE_GUARD_RUN_ROOT" "$TSURI_TITLE_GUARD_FAKE_SWAP_TARGET"
-    ln -s -- "$TSURI_TITLE_GUARD_FAKE_SWAP_TARGET" "$TSURI_TITLE_GUARD_RUN_ROOT"
+    case "${TSURI_TITLE_GUARD_FAKE_SWAP_KIND:-symlink}" in
+      symlink)
+        ln -s -- "$TSURI_TITLE_GUARD_FAKE_SWAP_TARGET" "$TSURI_TITLE_GUARD_RUN_ROOT"
+        ;;
+      regular)
+        printf '%s\n' 'owned-regular-root-replacement' >"$TSURI_TITLE_GUARD_RUN_ROOT"
+        ;;
+      directory)
+        mkdir -- "$TSURI_TITLE_GUARD_RUN_ROOT"
+        ;;
+      *)
+        echo "fake root swap kindが不正です。" >&2
+        exit 2
+        ;;
+    esac
     : >"$TSURI_TITLE_GUARD_FAKE_SWAP_MARKER"
   fi
   python3 - "${TSURI_TITLE_GUARD_FAKE_PID_PATH}" "${TSURI_TITLE_GUARD_FAKE_MARKER}" <<'PY' &
@@ -373,6 +797,60 @@ assert_no_generated_pngs() {
   assert_no_generated_pngs_in "$CONTRACT_ROOT"
 }
 
+assert_no_current_run_roots() {
+  local matches
+  matches="$(find "$PRIVATE_TMP" -maxdepth 1 \( \
+    -name "tsuri_title_guard_contract_*${TOKEN}.*" -o \
+    -name "tsuri_title_guard_contract_*${TOKEN}_link.*" \
+  \) -print)"
+  if [[ -n "$matches" ]]; then
+    echo "current contract tokenのrun root/linkが残っています。" >&2
+    printf '%s\n' "$matches" >&2
+    return 1
+  fi
+  return 0
+}
+
+assert_no_current_run_processes() {
+  local pid ppid pgid state command
+  while read -r pid ppid pgid state command; do
+    if [[ -z "$pid" || "$pid" == "$$" ]]; then
+      continue
+    fi
+    if [[ "$command" == *"/private/tmp/tsuri_title_guard_contract_"* && "$command" == *"$TOKEN"* ]]; then
+      echo "current contract tokenのowned processが残っています: $pid $command" >&2
+      return 1
+    fi
+  done < <(ps -ww -Ao pid=,ppid=,pgid=,state=,command=)
+  return 0
+}
+
+assert_no_guard_contract_roots_or_processes() {
+  local roots pid ppid pgid state command
+  roots="$(find "$PRIVATE_TMP" -maxdepth 1 \( \
+    -name 'tsuri_title_guard_contract_*' -o -name 'tsuri_title_guard_contract.*' \
+  \) -print | while IFS= read -r root_path; do
+    if [[ "$root_path" != "$CONTRACT_ROOT" ]]; then
+      printf '%s\n' "$root_path"
+    fi
+  done)"
+  if [[ -n "$roots" ]]; then
+    echo "guard contract prefixのroot/linkが共有/private tmpに残っています。" >&2
+    printf '%s\n' "$roots" >&2
+    return 1
+  fi
+  while read -r pid ppid pgid state command; do
+    if [[ -z "$pid" || "$pid" == "$$" ]]; then
+      continue
+    fi
+    if [[ "$command" == *"/private/tmp/tsuri_title_guard_contract_"* || "$command" == *"/private/tmp/tsuri_title_guard_contract."* ]]; then
+      echo "guard contract prefixのowned processが残っています: $pid $command" >&2
+      return 1
+    fi
+  done < <(ps -ww -Ao pid=,ppid=,pgid=,state=,command=)
+  return 0
+}
+
 remove_owned_swap_target() {
   local target="$1"
   local expected_identity="$2"
@@ -381,16 +859,19 @@ remove_owned_swap_target() {
   fi
   if [[ -L "$target" ]]; then
     echo "退避run rootのsymlink差し替えを検出したため削除を拒否しました: $target" >&2
-    return 1
+    return 125
   fi
   if [[ ! -d "$target" || "$(path_identity "$target")" != "$expected_identity" ]]; then
     echo "退避run rootのidentity差し替えを検出したため削除を拒否しました: $target" >&2
-    return 1
+    return 125
   fi
   local parent canonical_parent
   parent="$(dirname "$target")"
   canonical_parent="$(cd "$parent" && pwd -P)"
-  [[ "$canonical_parent" == "$CONTRACT_ROOT" ]]
+  if [[ "$canonical_parent" != "$CONTRACT_ROOT" ]]; then
+    echo "退避run rootの実parentがcontract rootではありません: $target" >&2
+    return 125
+  fi
   python3 - "$canonical_parent" "$(basename "$target")" "$expected_identity" <<'PY'
 import os
 import stat
@@ -447,18 +928,146 @@ run_identity_mismatch_case() {
   sleep 30 &
   local child_pid=$!
   register_test_pid "$child_pid"
+  local saved_pid="${ACTIVE_TEST_PIDS[0]}"
+  local saved_start="${ACTIVE_TEST_START_IDENTITIES[0]}"
   local saved_command="${ACTIVE_TEST_COMMANDS[0]}"
-  ACTIVE_TEST_COMMANDS[0]="intentional-identity-mismatch"
-  local mismatch_status=0
-  terminate_test_pids || mismatch_status=$?
-  [[ "$mismatch_status" -eq 125 ]]
-  [[ -d "$CONTRACT_ROOT" ]]
-  ACTIVE_TEST_COMMANDS[0]="$saved_command"
-  terminate_test_pids
+  local saved_parent="${ACTIVE_TEST_PARENT_PIDS[0]}"
+  local saved_group="${ACTIVE_TEST_PROCESS_GROUPS[0]}"
+  local field mismatch_status marker
+  for field in pid start command parent group; do
+    case "$field" in
+      pid) ACTIVE_TEST_PIDS[0]="$$" ;;
+      start) ACTIVE_TEST_START_IDENTITIES[0]="identity-negative-start" ;;
+      command) ACTIVE_TEST_COMMANDS[0]="identity-negative-command" ;;
+      parent)
+        ACTIVE_TEST_PARENT_PIDS[0]="identity-negative-parent"
+        ;;
+      group)
+        ACTIVE_TEST_PROCESS_GROUPS[0]="identity-negative-group"
+        ;;
+    esac
+    mismatch_status=0
+    if terminate_test_pids; then
+      mismatch_status=0
+    else
+      mismatch_status=$?
+    fi
+    ACTIVE_TEST_PIDS[0]="$saved_pid"
+    ACTIVE_TEST_START_IDENTITIES[0]="$saved_start"
+    ACTIVE_TEST_COMMANDS[0]="$saved_command"
+    ACTIVE_TEST_PARENT_PIDS[0]="$saved_parent"
+    ACTIVE_TEST_PROCESS_GROUPS[0]="$saved_group"
+    if [[ "$mismatch_status" -ne 125 ]]; then
+      terminate_test_pids || true
+      echo "identity mismatch self-testがrc125を返しませんでした: $field status=$mismatch_status" >&2
+      exit 1
+    fi
+    if ! kill -0 "$child_pid" 2>/dev/null; then
+      terminate_test_pids || true
+      echo "identity mismatch self-testが対象processへsignalを送信しました: $field" >&2
+      exit 1
+    fi
+    marker="$CONTRACT_ROOT/identity-negative-${field}.marker"
+    printf '%s\n' "$field" >"$marker"
+  done
+  if ! terminate_test_pids; then
+    echo "identity mismatch self-testの対象process cleanupに失敗しました。" >&2
+    exit 1
+  fi
   if kill -0 "$child_pid" 2>/dev/null; then
     echo "identity mismatch fixtureのchildが残っています: $child_pid" >&2
     exit 1
   fi
+  for field in pid start command parent group; do
+    marker="$CONTRACT_ROOT/identity-negative-${field}.marker"
+    if [[ ! -f "$marker" || -L "$marker" || "$(<"$marker")" != "$field" ]]; then
+      echo "identity mismatch self-test markerが不足しています: $field" >&2
+      exit 1
+    fi
+  done
+}
+
+run_active_runner_identity_negative_case() {
+  local field="$1"
+  local prefix="tsuri_title_guard_contract_active_identity_${field}_${TOKEN}"
+  local hook_dir
+  hook_dir="$(create_hook_dir)"
+  local barrier_ready="$hook_dir/identity.ready"
+  local barrier_release="$hook_dir/identity.release"
+  local marker="$hook_dir/identity-${field}.marker"
+  local log_path="$CONTRACT_ROOT/${prefix}.log"
+  local status=0
+  local guard_pid runner_pid
+  env -u TSURI_GODOT_HOME \
+    GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
+    TSURI_TITLE_GUARD_FAKE_DELAY=0.5 \
+    TSURI_TITLE_GUARD_TEST_MODE=contract TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" \
+    TSURI_TITLE_GUARD_TEST_BARRIER_KIND=identity \
+    TSURI_TITLE_GUARD_TEST_IDENTITY_NEGATIVE_FIELD="$field" \
+    "$GUARD" >"$log_path" 2>&1 &
+  guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then
+    cat "$log_path" >&2 || true
+    echo "active runner identity negativeのguard登録に失敗しました: $field" >&2
+    exit 125
+  fi
+  for _attempt in {1..200}; do
+    if [[ -f "$barrier_ready" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "active runner identity handshake barrierがありません: $field" >&2
+    exit 1
+  fi
+  runner_pid="$(find_child_pid "$guard_pid" 'export_command_runner.py run')"
+  if [[ -z "$runner_pid" || "$(process_parent_pid "$runner_pid" 2>/dev/null || true)" != "$guard_pid" ]] || ! kill -0 "$runner_pid" 2>/dev/null; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "active runner identity handshakeでlive runnerを観測できませんでした: $field" >&2
+    exit 1
+  fi
+  if ! register_test_pid "$runner_pid" || ! test_pid_matches 1; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "active runner identity handshakeのrunner identity登録に失敗しました: $field" >&2
+    exit 125
+  fi
+  if ! create_hook_entry "$hook_dir" identity.release; then
+    terminate_test_pids || true
+    echo "active runner identity handshakeのrelease作成に失敗しました: $field" >&2
+    exit 125
+  fi
+  if wait "$guard_pid"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    cat "$log_path" >&2 || true
+    if [[ "$status" -eq 125 ]]; then
+      echo "active runner identity negative self-testがcleanup failureになりました: $field" >&2
+      exit 125
+    fi
+    echo "active runner identity negative self-testが失敗しました: $field status=$status" >&2
+    exit 1
+  fi
+  if [[ ! -f "$marker" || -L "$marker" ]]; then
+    echo "active runner identity negative self-test markerが不正です: $field" >&2
+    exit 1
+  fi
+  if ! terminate_test_pids; then
+    echo "active runner identity negativeの対象process cleanupに失敗しました: $field" >&2
+    exit 125
+  fi
+  assert_no_run_paths "$prefix"
+  /bin/rm -f -- "$marker"
+  /bin/rm -f -- "$barrier_ready" "$barrier_release"
+  rmdir -- "$hook_dir"
 }
 
 run_hook_negative_case() {
@@ -501,15 +1110,24 @@ run_hook_negative_case() {
   assert_no_run_paths "$prefix"
   case "$kind" in
     regular)
-      [[ -f "$target" && "$(<"$target")" == 'preserve-regular' ]]
+      if [[ ! -f "$target" || "$(<"$target")" != 'preserve-regular' ]]; then
+        echo "regular hook targetが変更されました。" >&2
+        exit 1
+      fi
       rm -f -- "$target"
       ;;
     symlink)
-      [[ -L "$target" && "$(<"$outside")" == 'preserve-target' ]]
+      if [[ ! -L "$target" || "$(<"$outside")" != 'preserve-target' ]]; then
+        echo "symlink hook targetまたは参照先が変更されました。" >&2
+        exit 1
+      fi
       rm -f -- "$target" "$outside"
       ;;
     traversal)
-      [[ -d "$hook_dir" ]]
+      if [[ ! -d "$hook_dir" || -L "$hook_dir" ]]; then
+        echo "traversal hook directoryが変更されました。" >&2
+        exit 1
+      fi
       rmdir -- "$hook_dir"
       ;;
   esac
@@ -528,10 +1146,172 @@ run_success_case() {
     echo "通常成功contractが失敗しました: $prefix" >&2
     exit 1
   fi
-  grep -q 'title visual QA HOME guard check passed.' "$log_path"
+  if ! grep -q 'title visual QA HOME guard check passed.' "$log_path"; then
+    cat "$log_path" >&2
+    echo "通常成功contractのpass markerがありません: $prefix" >&2
+    exit 1
+  fi
   assert_no_run_paths "$prefix"
   assert_no_generated_pngs
 }
+
+run_root_created_before_id_case() {
+  local signal_name="$1"
+  local expected_status="$2"
+  local prefix="tsuri_title_guard_contract_root_before_id_${signal_name}_${TOKEN}"
+  local hook_dir
+  hook_dir="$(create_hook_dir)"
+  local barrier_ready="$hook_dir/root_created_before_id.ready"
+  local barrier_release="$hook_dir/root_created_before_id.release"
+  local signal_marker="$hook_dir/signal.marker"
+  local log_path="$CONTRACT_ROOT/${prefix}.log"
+  env -u TSURI_GODOT_HOME \
+    GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
+    TSURI_TITLE_GUARD_TEST_MODE=contract \
+    TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" \
+    TSURI_TITLE_GUARD_TEST_BARRIER_KIND=root_created_before_id \
+    "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
+  local guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then
+    echo "root-created-before-ID guardのidentity登録に失敗しました。" >&2
+    exit 1
+  fi
+  for _attempt in {1..200}; do
+    if [[ -f "$barrier_ready" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "root-created-before-ID barrier readyがありません。" >&2
+    exit 1
+  fi
+  kill -s "$signal_name" "$guard_pid"
+  kill -s "$signal_name" "$guard_pid" 2>/dev/null || true
+  kill -s "$signal_name" "$guard_pid" 2>/dev/null || true
+  for _attempt in {1..200}; do
+    if [[ -f "$signal_marker" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$signal_marker" || -L "$signal_marker" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "root-created-before-ID signal markerがありません。" >&2
+    exit 1
+  fi
+  create_hook_entry "$hook_dir" root_created_before_id.release
+  local signal_status=0
+  if wait "$guard_pid"; then
+    signal_status=0
+  else
+    signal_status=$?
+  fi
+  if [[ "$signal_status" -ne "$expected_status" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "root-created-before-ID ${signal_name}の終了コードが不正です: $signal_status" >&2
+    exit 1
+  fi
+  if ! terminate_test_pids; then
+    echo "root-created-before-ID ${signal_name}のregistry cleanupに失敗しました。" >&2
+    exit 125
+  fi
+  assert_no_run_paths "$prefix"
+  assert_no_generated_pngs
+}
+
+run_registry_commit_signal_case() {
+  local barrier_dir
+  barrier_dir="$(mktemp -d "$CONTRACT_ROOT/registry_commit_barrier.XXXXXX")"
+  local log_path="$CONTRACT_ROOT/registry-commit-signal.log"
+  local child_pid status=0
+  env TSURI_TITLE_GUARD_CONTRACT_REGISTRY_BARRIER_DIR="$barrier_dir" \
+    "$ROOT/tools/title_visual_qa_guard_contract.sh" >"$log_path" 2>&1 &
+  child_pid=$!
+  if ! register_test_pid "$child_pid"; then
+    cat "$log_path" >&2 || true
+    echo "registry-mid-commit childのidentity登録に失敗しました。" >&2
+    exit 125
+  fi
+  for _attempt in {1..200}; do
+    if [[ -f "$barrier_dir/registry.ready" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$barrier_dir/registry.ready" || -L "$barrier_dir/registry.ready" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "registry-mid-commit barrier readyがありません。" >&2
+    exit 1
+  fi
+  if ! test_pid_matches 0; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "registry-mid-commit childのsignal前identityが変化しました。" >&2
+    exit 125
+  fi
+  if wait "$child_pid"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ "$status" -ne 143 ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "registry-mid-commit TERMの終了コードが不正です: $status" >&2
+    if [[ "$status" -eq 125 ]]; then
+      exit 125
+    fi
+    exit 1
+  fi
+  if [[ ! -f "$barrier_dir/registry.release" || -L "$barrier_dir/registry.release" ]]; then
+    cat "$log_path" >&2 || true
+    echo "registry-mid-commit releaseがありません。" >&2
+    exit 1
+  fi
+  if ! terminate_test_pids; then
+    echo "registry-mid-commit child cleanupに失敗しました。" >&2
+    exit 125
+  fi
+  if [[ -L "$barrier_dir/registry.ready" || -L "$barrier_dir/registry.release" ]]; then
+    echo "registry-mid-commit markerがsymlinkへ差し替えられました。" >&2
+    exit 125
+  fi
+  /bin/rm -f -- "$barrier_dir/registry.ready" "$barrier_dir/registry.release"
+  if ! rmdir -- "$barrier_dir"; then
+    echo "registry-mid-commit barrier root cleanupに失敗しました。" >&2
+    exit 1
+  fi
+}
+
+if [[ -n "$REGISTRY_BARRIER_DIR" ]]; then
+  sleep 30 &
+  registry_barrier_child_pid=$!
+  (
+    for _attempt in {1..400}; do
+      if [[ -f "$REGISTRY_BARRIER_DIR/registry.ready" ]]; then
+        break
+      fi
+      sleep 0.02
+    done
+    if [[ ! -f "$REGISTRY_BARRIER_DIR/registry.ready" || -L "$REGISTRY_BARRIER_DIR/registry.ready" ]]; then
+      exit 1
+    fi
+    kill -TERM "$$"
+    registry_barrier_create_entry registry.release >/dev/null
+  ) &
+  registry_barrier_signal_helper=$!
+  register_test_pid "$registry_barrier_child_pid"
+  wait "$registry_barrier_signal_helper" || true
+  echo "registry-mid-commit signal barrierを通過しました。" >&2
+  exit 1
+fi
 
 TOKEN="$(basename "$CONTRACT_ROOT" | tr -cd '[:alnum:]')"
 NORMAL_PREFIX="tsuri_title_guard_contract_normal_${TOKEN}"
@@ -541,10 +1321,22 @@ HANG_PREFIX="tsuri_title_guard_contract_hang_${TOKEN}"
 
 # 通常成功: run固有root内のPNG/logが成功後に全て回収される。
 run_identity_mismatch_case
+for identity_field in pid start command parent group; do
+  run_active_runner_identity_negative_case "$identity_field"
+done
 run_hook_negative_case regular
 run_hook_negative_case symlink
 run_hook_negative_case traversal
 run_success_case "$NORMAL_PREFIX"
+for root_signal in HUP INT TERM; do
+  case "$root_signal" in
+    HUP) root_signal_status=129 ;;
+    INT) root_signal_status=130 ;;
+    TERM) root_signal_status=143 ;;
+  esac
+  run_root_created_before_id_case "$root_signal" "$root_signal_status"
+done
+run_registry_commit_signal_case
 
 # 2並列: fake GodotのHOME/output観測値が各prefixに分離される。
 parallel_one_log="$CONTRACT_ROOT/parallel-one.log"
@@ -579,8 +1371,14 @@ if [[ "$parallel_one_status" -ne 0 || "$parallel_two_status" -ne 0 ]]; then
   exit 1
 fi
 clear_test_pids
-grep -q "$PARALLEL_ONE_PREFIX" "$EVENT_LOG"
-grep -q "$PARALLEL_TWO_PREFIX" "$EVENT_LOG"
+if ! grep -q "$PARALLEL_ONE_PREFIX" "$EVENT_LOG"; then
+  echo "parallel oneのeventがありません。" >&2
+  exit 1
+fi
+if ! grep -q "$PARALLEL_TWO_PREFIX" "$EVENT_LOG"; then
+  echo "parallel twoのeventがありません。" >&2
+  exit 1
+fi
 if grep -Fq -- "--path $ROOT" "$EVENT_LOG"; then
   echo "parallel Godot fixtureが共有project rootを使用しました。" >&2
   exit 1
@@ -591,26 +1389,47 @@ assert_parallel_events() {
   local other_prefix="$2"
   local line home output command run_root seen=0 output_seen=0
   while IFS= read -r line; do
-    [[ "$line" == *"$prefix."* ]] || continue
+    if [[ "$line" != *"$prefix."* ]]; then
+      continue
+    fi
     IFS='|' read -r home output command <<<"$line"
-    [[ "$home" != *"$other_prefix"* && "$output" != *"$other_prefix"* && "$command" != *"$other_prefix"* ]]
+    if [[ "$home" == *"$other_prefix"* || "$output" == *"$other_prefix"* || "$command" == *"$other_prefix"* ]]; then
+      echo "parallel eventが他prefixを参照しました: $line" >&2
+      return 1
+    fi
     run_root=""
-    for home_suffix in /import_home /smoke_home /direct_home /nested_home; do
+    for home_suffix in /import_home /smoke_home /direct_home /nested_home /direct_symlink_home; do
       if [[ "$home" == *"$home_suffix" ]]; then
         run_root="${home%$home_suffix}"
         break
       fi
     done
-    [[ "$run_root" == /private/tmp/${prefix}.* ]]
-    [[ "$home" == "$run_root/"* ]]
-    [[ "$command" == *"--path $run_root/project"* ]]
+    if [[ "$run_root" != /private/tmp/${prefix}.* ]]; then
+      echo "parallel HOMEからrun rootを復元できません: $line" >&2
+      return 1
+    fi
+    if [[ "$home" != "$run_root/"* ]]; then
+      echo "parallel HOMEがrun root外です: $line" >&2
+      return 1
+    fi
+    if [[ "$command" != *"--path $run_root/project"* ]]; then
+      echo "parallel --pathがrun root/projectではありません: $line" >&2
+      return 1
+    fi
     if [[ -n "$output" ]]; then
-      [[ "$output" == "$run_root/"* ]]
+      if [[ "$output" != "$run_root/"* ]]; then
+        echo "parallel outputがrun root外です: $line" >&2
+        return 1
+      fi
       output_seen=1
     fi
     seen=1
   done <"$EVENT_LOG"
-  [[ "$seen" -eq 1 && "$output_seen" -eq 1 ]]
+  if [[ "$seen" -ne 1 || "$output_seen" -ne 1 ]]; then
+    echo "parallel eventの観測値が不足しています: $prefix" >&2
+    return 1
+  fi
+  return 0
 }
 
 assert_parallel_events "$PARALLEL_ONE_PREFIX" "$PARALLEL_TWO_PREFIX"
@@ -627,9 +1446,11 @@ run_signal_case() {
   local pid_path="$CONTRACT_ROOT/${prefix}.pid"
   local marker="$CONTRACT_ROOT/${prefix}.marker"
   local log_path="$CONTRACT_ROOT/${prefix}.log"
+  local residual_process=0
   env -u TSURI_GODOT_HOME \
     GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
-    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=0.1 \
+    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 \
+    TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 \
     TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" \
     TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" TSURI_TITLE_GUARD_FAKE_MARKER="$marker" \
     TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
@@ -651,8 +1472,18 @@ run_signal_case() {
     echo "${signal_name} hang fixtureの準備に失敗しました。" >&2
     exit 1
   fi
+  if ! refresh_test_pid_command 0; then
+    echo "${signal_name} guardのlauncher exec後identity再照合に失敗しました。" >&2
+    exit 125
+  fi
   if ! test_pid_matches 0; then
     echo "${signal_name} guardのsignal前identity再照合に失敗しました。" >&2
+    exit 1
+  fi
+  if ! register_guard_tree "$guard_pid" "$pid_path"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "${signal_name} guard/runner/fake/leaf全treeのsignal前registry登録に失敗しました。" >&2
     exit 1
   fi
   kill -s "$signal_name" "$guard_pid"
@@ -664,26 +1495,40 @@ run_signal_case() {
   else
     signal_status=$?
   fi
-  clear_test_pids
   if [[ "$signal_status" -ne "$expected_status" ]]; then
     cat "$log_path" >&2
+    local residual_cleanup_status=0
+    terminate_test_pids || residual_cleanup_status=$?
+    if [[ "$residual_cleanup_status" -ne 0 ]]; then
+      echo "${signal_name}全tree cleanupに失敗したためregistry/rootを保持します。" >&2
+      exit 125
+    fi
     echo "${signal_name}の終了コードが不正です: $signal_status" >&2
     exit 1
   fi
-  local child_pid="$(cat "$pid_path")"
-  if kill -0 "$child_pid" 2>/dev/null; then
-    if ! register_test_pid "$child_pid"; then
-      echo "${signal_name}残存descendantのidentityを記録できません。" >&2
-      exit 1
+  local registry_live_status=0
+  if registry_has_live_processes; then
+    residual_process=1
+  else
+    registry_live_status=$?
+    if [[ "$registry_live_status" -eq 125 ]]; then
+      echo "${signal_name}後の全tree registry identity照合に失敗しました。" >&2
+      terminate_test_pids || true
+      exit 125
     fi
-    if ! terminate_test_pids; then
-      echo "${signal_name}残存descendantのcleanupに失敗しました。" >&2
-      exit 1
-    fi
-    echo "${signal_name}終了後もfake descendantが残ったため、回収後もfixtureを失敗扱いにします: $child_pid" >&2
+  fi
+  if ! terminate_test_pids; then
+    echo "${signal_name}後のguard/runner/fake/leaf全tree cleanupに失敗しました。" >&2
+    exit 125
+  fi
+  if [[ "$residual_process" == "1" ]]; then
+    echo "${signal_name}終了後もfake/runner descendantが残ったため、回収後もfixtureを失敗扱いにします。" >&2
     exit 1
   fi
-  [[ ! -e "$marker" ]]
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    echo "${signal_name}終了後にfake markerが残っています。" >&2
+    exit 1
+  fi
   assert_no_run_paths "$prefix"
   assert_no_generated_pngs
 }
@@ -714,7 +1559,8 @@ run_pending_signal_case() {
     TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir"
     TSURI_TITLE_GUARD_TEST_BARRIER_KIND="$boundary"
     TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5
-    TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=0.1
+    TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2
+    TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1
   )
   if [[ "$boundary" == "spawn" ]]; then
     launch_env+=(
@@ -723,6 +1569,8 @@ run_pending_signal_case() {
       TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path"
       TSURI_TITLE_GUARD_FAKE_MARKER="$orphan_marker"
     )
+  else
+    launch_env+=(TSURI_TITLE_GUARD_FAKE_DELAY=0.5)
   fi
   "${launch_env[@]}" "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
   local guard_pid=$!
@@ -733,7 +1581,15 @@ run_pending_signal_case() {
     fi
     sleep 0.02
   done
-  [[ -f "$barrier_ready" ]]
+  if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then
+    cat "$log_path" >&2 || true
+    echo "${boundary}境界のbarrier readyが作成されませんでした。" >&2
+    exit 1
+  fi
+  if ! refresh_test_pid_command 0; then
+    echo "${boundary}境界のlauncher exec後identity再照合に失敗しました。" >&2
+    exit 125
+  fi
   if [[ "$boundary" == "spawn" ]]; then
     for _attempt in {1..200}; do
       runner_pid="$(ps -ww -Ao pid=,ppid=,command= | awk -v parent="$guard_pid" '$2 == parent && $0 ~ /export_command_runner.py run/ && first == "" {first=$1} END {if (first != "") print first}')"
@@ -742,7 +1598,11 @@ run_pending_signal_case() {
       fi
       sleep 0.02
     done
-    [[ -n "$runner_pid" ]]
+    if [[ -z "$runner_pid" ]]; then
+      cat "$log_path" >&2 || true
+      echo "spawn境界でrunner PIDを観測できませんでした。" >&2
+      exit 1
+    fi
     register_test_pid "$runner_pid"
     runner_registered=1
     if ! test_pid_matches 1; then
@@ -780,6 +1640,26 @@ run_pending_signal_case() {
     exit 1
   fi
   create_hook_entry "$hook_dir" "$boundary.release"
+  if [[ "$boundary" == "spawn" ]]; then
+    for _attempt in {1..300}; do
+      if [[ -f "$CONTRACT_ROOT/$prefix.ready" && -s "$pid_path" ]]; then
+        break
+      fi
+      sleep 0.02
+    done
+    if [[ ! -f "$CONTRACT_ROOT/$prefix.ready" || ! -s "$pid_path" ]]; then
+      cat "$log_path" >&2 || true
+      terminate_test_pids || true
+      echo "spawn境界release後にfake/leafの準備が完了しませんでした。" >&2
+      exit 1
+    fi
+    if ! register_guard_tree "$guard_pid" "$pid_path"; then
+      cat "$log_path" >&2 || true
+      terminate_test_pids || true
+      echo "spawn境界release後のguard/runner/fake/leaf全tree登録に失敗しました。" >&2
+      exit 1
+    fi
+  fi
   local signal_status=0
   if wait "$guard_pid"; then
     signal_status=0
@@ -789,40 +1669,33 @@ run_pending_signal_case() {
   if [[ "$signal_status" -ne "$expected_status" ]]; then
     cat "$log_path" >&2 || true
     local residual_cleanup_status=0
-    if [[ "$runner_registered" == "1" && -n "$runner_pid" ]] && kill -0 "$runner_pid" 2>/dev/null; then
-      terminate_test_pids || residual_cleanup_status=$?
-    fi
+    terminate_test_pids || residual_cleanup_status=$?
     if [[ "$residual_cleanup_status" -ne 0 ]]; then
       echo "${boundary}境界${signal_name}のrunner identity cleanupに失敗したためregistry/rootを保持します。" >&2
       exit 125
     fi
-    clear_test_pids
     echo "${boundary}境界${signal_name}の終了コードが不正です: $signal_status" >&2
     exit 1
   fi
-  if [[ "$runner_registered" == "1" && -n "$runner_pid" ]] && kill -0 "$runner_pid" 2>/dev/null; then
-    if ! test_pid_matches 1; then
-      echo "spawn境界後のrunner identityが変化したため回収を拒否しました。" >&2
-      terminate_test_pids || true
-      exit 1
-    fi
-    if ! terminate_test_pids; then
-      echo "spawn境界後もrunnerが残りcleanupに失敗しました。" >&2
-      exit 1
-    fi
+  local registry_live_status=0
+  if registry_has_live_processes; then
     residual_process=1
-  fi
-  clear_test_pids
-  if [[ -s "$pid_path" ]]; then
-    local child_pid
-    child_pid="$(cat "$pid_path")"
-    if kill -0 "$child_pid" 2>/dev/null; then
-      register_test_pid "$child_pid"
-      terminate_test_pids || exit 1
-      residual_process=1
+  else
+    registry_live_status=$?
+    if [[ "$registry_live_status" -eq 125 ]]; then
+      echo "${boundary}境界${signal_name}後のregistry identity照合に失敗しました。" >&2
+      terminate_test_pids || true
+      exit 125
     fi
   fi
-  [[ ! -e "$orphan_marker" ]]
+  if ! terminate_test_pids; then
+    echo "${boundary}境界${signal_name}後のguard/runner/fake/leaf全tree cleanupに失敗しました。" >&2
+    exit 125
+  fi
+  if [[ -e "$orphan_marker" || -L "$orphan_marker" ]]; then
+    echo "${boundary}境界${signal_name}後にorphan markerが残っています。" >&2
+    exit 1
+  fi
   assert_no_run_paths "$prefix"
   assert_no_generated_pngs
   if [[ "$residual_process" == "1" ]]; then
@@ -844,6 +1717,7 @@ for pending_signal in HUP INT TERM; do
   esac
   run_pending_signal_case init "tsuri_title_guard_contract_pending_init_${pending_signal}_${TOKEN}" "$pending_signal" "$pending_status"
   run_pending_signal_case spawn "tsuri_title_guard_contract_pending_spawn_${pending_signal}_${TOKEN}" "$pending_signal" "$pending_status"
+  run_pending_signal_case after_wait "tsuri_title_guard_contract_pending_after_wait_${pending_signal}_${TOKEN}" "$pending_signal" "$pending_status"
 done
 
 run_clean_term_case() {
@@ -868,9 +1742,23 @@ run_clean_term_case() {
     fi
     sleep 0.02
   done
-  [[ -f "$ready" && -s "$pid_path" ]]
+  if [[ ! -f "$ready" || ! -s "$pid_path" || -L "$ready" || -L "$pid_path" ]]; then
+    cat "$log_path" >&2 || true
+    echo "clean TERM fixtureの準備が完了しませんでした。" >&2
+    exit 1
+  fi
+  if ! refresh_test_pid_command 0; then
+    echo "clean TERM guardのlauncher exec後identity再照合に失敗しました。" >&2
+    exit 125
+  fi
   if ! test_pid_matches 0; then
     echo "clean TERM guardのidentity照合に失敗しました。" >&2
+    exit 1
+  fi
+  if ! register_guard_tree "$guard_pid" "$pid_path"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "clean TERM guard/runner/fake/leaf全treeのsignal前registry登録に失敗しました。" >&2
     exit 1
   fi
   kill -TERM "$guard_pid"
@@ -880,9 +1768,9 @@ run_clean_term_case() {
   else
     signal_status=$?
   fi
-  clear_test_pids
   if [[ "$signal_status" -ne 143 ]]; then
     cat "$log_path" >&2 || true
+    terminate_test_pids || true
     echo "clean TERMの終了コードが不正です: $signal_status" >&2
     exit 1
   fi
@@ -891,26 +1779,219 @@ run_clean_term_case() {
     echo "clean TERMがprocess group cleanup失敗になりました。" >&2
     exit 1
   fi
-  local child_pid
-  child_pid="$(cat "$pid_path")"
-  for _attempt in {1..200}; do
-    if ! kill -0 "$child_pid" 2>/dev/null; then
-      break
+  local clean_residual_process=0
+  local clean_registry_status=0
+  if registry_has_live_processes; then
+    clean_residual_process=1
+  else
+    clean_registry_status=$?
+    if [[ "$clean_registry_status" -eq 125 ]]; then
+      terminate_test_pids || true
+      echo "clean TERM後の全tree registry identity照合に失敗しました。" >&2
+      exit 125
     fi
-    sleep 0.02
-  done
-  if kill -0 "$child_pid" 2>/dev/null; then
-    register_test_pid "$child_pid"
-    terminate_test_pids || true
-    echo "clean TERM後もfake descendant processが残っています: $child_pid" >&2
+  fi
+  if ! terminate_test_pids; then
+    echo "clean TERM後のguard/runner/fake/leaf全tree cleanupに失敗しました。" >&2
+    exit 125
+  fi
+  if [[ "$clean_residual_process" == "1" ]]; then
+    echo "clean TERM後もfake/runner descendantが残ったためfixtureを失敗扱いにします。" >&2
     exit 1
   fi
-  [[ ! -e "$marker" ]]
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    echo "clean TERM後にfake markerが残っています。" >&2
+    exit 1
+  fi
   assert_no_run_paths "$prefix"
   assert_no_generated_pngs
 }
 
 run_clean_term_case
+
+run_root_swap_replacement_case() {
+  local kind="$1"
+  local prefix="tsuri_title_guard_contract_root_swap_${kind}_${TOKEN}"
+  local ready="$CONTRACT_ROOT/${prefix}.ready"
+  local pid_path="$CONTRACT_ROOT/${prefix}.pid"
+  local marker="$CONTRACT_ROOT/${prefix}.marker"
+  local swap_marker="$CONTRACT_ROOT/${prefix}.swap.marker"
+  local swap_target="$CONTRACT_ROOT/${prefix}.original"
+  local log_path="$CONTRACT_ROOT/${prefix}.log"
+  env -u TSURI_GODOT_HOME \
+    GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 \
+    TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 \
+    TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" \
+    TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" TSURI_TITLE_GUARD_FAKE_MARKER="$marker" \
+    TSURI_TITLE_GUARD_FAKE_SWAP_ROOT=1 TSURI_TITLE_GUARD_FAKE_SWAP_KIND="$kind" \
+    TSURI_TITLE_GUARD_FAKE_SWAP_MARKER="$swap_marker" TSURI_TITLE_GUARD_FAKE_SWAP_TARGET="$swap_target" \
+    TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
+    "$GUARD" >"$log_path" 2>&1 &
+  local guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then
+    echo "root swap ${kind} guardのidentity登録に失敗しました。" >&2
+    exit 125
+  fi
+  for _attempt in {1..200}; do
+    if [[ -f "$ready" && -s "$pid_path" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$ready" || ! -s "$pid_path" || -L "$ready" || -L "$pid_path" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "root swap ${kind} fixtureの準備に失敗しました。" >&2
+    exit 1
+  fi
+  if ! refresh_test_pid_command 0 || ! test_pid_matches 0 || ! register_guard_tree "$guard_pid" "$pid_path"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "root swap ${kind}のsignal前tree registryに失敗しました。" >&2
+    exit 125
+  fi
+  kill -TERM "$guard_pid"
+  kill -TERM "$guard_pid" 2>/dev/null || true
+  kill -TERM "$guard_pid" 2>/dev/null || true
+  local status=0
+  if wait "$guard_pid"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ "$status" -ne 125 ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "root swap ${kind}の終了コードがrc125ではありません: $status" >&2
+    exit 1
+  fi
+  case "$kind" in
+    regular)
+      if ! grep -q '所有していないrun rootのcleanup対象を拒否しました' "$log_path"; then
+        cat "$log_path" >&2 || true
+        echo "regular root swapの専用診断がありません。" >&2
+        exit 1
+      fi
+      ;;
+    directory)
+      if ! grep -q 'run rootのinode差し替えを検出' "$log_path"; then
+        cat "$log_path" >&2 || true
+        echo "directory root swapの専用診断がありません。" >&2
+        exit 1
+      fi
+      ;;
+  esac
+  local residual=0 registry_status=0
+  if registry_has_live_processes; then
+    residual=1
+  else
+    registry_status=$?
+    if [[ "$registry_status" -eq 125 ]]; then
+      terminate_test_pids || true
+      echo "root swap ${kind}後のregistry identity照合に失敗しました。" >&2
+      exit 125
+    fi
+  fi
+  if ! terminate_test_pids; then
+    echo "root swap ${kind}後のowned process cleanupに失敗しました。" >&2
+    exit 125
+  fi
+  if [[ "$residual" == "1" ]]; then
+    echo "root swap ${kind}後もowned processが残っています。" >&2
+    exit 1
+  fi
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    echo "root swap ${kind}後にleaf markerが残っています。" >&2
+    exit 1
+  fi
+  local replacement=""
+  for candidate in "$PRIVATE_TMP"/"${prefix}".*; do
+    if [[ -e "$candidate" || -L "$candidate" ]]; then
+      if [[ -n "$replacement" ]]; then
+        echo "root swap ${kind}で複数のreplacement pathが残っています。" >&2
+        exit 1
+      fi
+      replacement="$candidate"
+    fi
+  done
+  if [[ -z "$replacement" ]]; then
+    echo "root swap ${kind}のreplacement pathが残っていません。" >&2
+    exit 1
+  fi
+  case "$kind" in
+    regular)
+      if [[ ! -f "$replacement" || -L "$replacement" || "$(<"$replacement")" != 'owned-regular-root-replacement' ]]; then
+        echo "regular root replacementが不変ではありません。" >&2
+        exit 1
+      fi
+      local regular_identity
+      regular_identity="$(path_identity "$replacement")"
+      python3 - "$PRIVATE_TMP" "$(basename "$replacement")" "$regular_identity" <<'PY'
+import os
+import stat
+import sys
+
+parent_path, entry_name, expected_identity = sys.argv[1:]
+expected = tuple(int(part) for part in expected_identity.split(":", 1))
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+parent_fd = os.open(parent_path, flags)
+try:
+    entry_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+    if (entry_stat.st_dev, entry_stat.st_ino) != expected or entry_stat.st_uid != os.getuid() or not stat.S_ISREG(entry_stat.st_mode):
+        raise SystemExit("regular replacement identity/type mismatch")
+    os.unlink(entry_name, dir_fd=parent_fd)
+finally:
+    os.close(parent_fd)
+PY
+      ;;
+    directory)
+      if [[ ! -d "$replacement" || -L "$replacement" ]]; then
+        echo "directory root replacementが不変ではありません。" >&2
+        exit 1
+      fi
+      local directory_identity
+      directory_identity="$(path_identity "$replacement")"
+      python3 - "$PRIVATE_TMP" "$(basename "$replacement")" "$directory_identity" <<'PY'
+import os
+import sys
+
+parent_path, entry_name, expected_identity = sys.argv[1:]
+expected = tuple(int(part) for part in expected_identity.split(":", 1))
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+parent_fd = os.open(parent_path, flags)
+try:
+    entry_fd = os.open(entry_name, flags, dir_fd=parent_fd)
+    try:
+        entry_stat = os.fstat(entry_fd)
+        if (entry_stat.st_dev, entry_stat.st_ino) != expected or entry_stat.st_uid != os.getuid():
+            raise SystemExit("directory replacement identity/owner mismatch")
+        if os.listdir(entry_fd):
+            raise SystemExit("directory replacement is not empty")
+    finally:
+        os.close(entry_fd)
+    os.rmdir(entry_name, dir_fd=parent_fd)
+finally:
+    os.close(parent_fd)
+PY
+      ;;
+  esac
+  if [[ ! -d "$swap_target" || -L "$swap_target" ]]; then
+    echo "root swap ${kind}のoriginal targetが不変ではありません。" >&2
+    exit 1
+  fi
+  local swap_target_id
+  swap_target_id="$(path_identity "$swap_target")"
+  assert_no_generated_pngs_in "$swap_target"
+  if ! remove_owned_swap_target "$swap_target" "$swap_target_id"; then
+    exit 125
+  fi
+  assert_no_run_paths "$prefix"
+  assert_no_generated_pngs
+}
+
+run_root_swap_replacement_case regular
+run_root_swap_replacement_case directory
 
 # 外部TERM: import中のTERM無視fakeとそのdescendantをrunner経由で回収する。
 HANG_READY="$CONTRACT_ROOT/hang-ready"
@@ -944,9 +2025,19 @@ if [[ ! -f "$HANG_READY" || ! -s "$HANG_PID_PATH" ]]; then
   echo "意図的hang fixtureの準備に失敗しました。" >&2
   exit 1
 fi
+if ! refresh_test_pid_command 0; then
+  echo "hang guardのlauncher exec後identity再照合に失敗しました。" >&2
+  exit 125
+fi
 hang_index=0
 if ! test_pid_matches "$hang_index"; then
   echo "hang guardの起動identityを再確認できません。" >&2
+  exit 1
+fi
+if ! register_guard_tree "$hang_guard_pid" "$HANG_PID_PATH"; then
+  cat "$hang_log" >&2 || true
+  terminate_test_pids || true
+  echo "hang guard/runner/fake/leaf全treeのTERM前registry登録に失敗しました。" >&2
   exit 1
 fi
 kill -TERM "$hang_guard_pid"
@@ -970,27 +2061,36 @@ if [[ "$hang_status" -ne 125 ]]; then
   echo "root差し替え時の終了コードがrc125ではありません: $hang_status" >&2
   exit 1
 fi
-grep -q 'run root差し替えを検出' "$hang_log"
-hang_child_pid="$(cat "$HANG_PID_PATH")"
-for _attempt in {1..100}; do
-  if ! kill -0 "$hang_child_pid" 2>/dev/null; then
-    break
-  fi
-  sleep 0.02
-done
-if kill -0 "$hang_child_pid" 2>/dev/null; then
-  echo "TERM後もfake descendant processが残っています: $hang_child_pid" >&2
-  clear_test_pids
-  if ! register_test_pid "$hang_child_pid"; then
-    echo "残存fake descendantのidentityを記録できないためsignalを拒否しました。" >&2
-    exit 1
-  fi
-  terminate_test_pids || true
+if ! grep -q 'run root差し替えを検出' "$hang_log"; then
+  cat "$hang_log" >&2
+  echo "root差し替え診断がありません。" >&2
   exit 1
 fi
-clear_test_pids
+hang_residual_process=0
+hang_registry_status=0
+if registry_has_live_processes; then
+  hang_residual_process=1
+else
+  hang_registry_status=$?
+  if [[ "$hang_registry_status" -eq 125 ]]; then
+    terminate_test_pids || true
+    echo "root差し替えTERM後の全tree registry identity照合に失敗しました。" >&2
+    exit 125
+  fi
+fi
+if ! terminate_test_pids; then
+  echo "root差し替えTERM後のguard/runner/fake/leaf全tree cleanupに失敗しました。" >&2
+  exit 125
+fi
+if [[ "$hang_residual_process" == "1" ]]; then
+  echo "root差し替えTERM後もfake/runner descendantが残ったためfixtureを失敗扱いにします。" >&2
+  exit 1
+fi
 sleep 0.2
-[[ ! -e "$HANG_MARKER" ]]
+if [[ -e "$HANG_MARKER" || -L "$HANG_MARKER" ]]; then
+  echo "root差し替えTERM後にorphan markerが残っています。" >&2
+  exit 1
+fi
 assert_no_generated_pngs
 HANG_RUN_ROOT=""
 for candidate in "$PRIVATE_TMP"/"${HANG_PREFIX}".*; do
@@ -1002,8 +2102,14 @@ for candidate in "$PRIVATE_TMP"/"${HANG_PREFIX}".*; do
     HANG_RUN_ROOT="$candidate"
   fi
 done
-[[ -n "$HANG_RUN_ROOT" ]]
-[[ "$(readlink "$HANG_RUN_ROOT")" == "$HANG_SWAP_TARGET" ]]
+if [[ -z "$HANG_RUN_ROOT" ]]; then
+  echo "root差し替えsymlinkが残っていません。" >&2
+  exit 1
+fi
+if [[ "$(readlink "$HANG_RUN_ROOT")" != "$HANG_SWAP_TARGET" ]]; then
+  echo "root差し替えsymlinkのtargetが不正です。" >&2
+  exit 1
+fi
 if [[ ! -d "$HANG_SWAP_TARGET" ]]; then
   echo "root差し替えfixtureの安全側残置が確認できません。" >&2
   exit 1
@@ -1013,7 +2119,10 @@ assert_no_generated_pngs_in "$HANG_SWAP_TARGET"
 if ! remove_owned_swap_target "$HANG_SWAP_TARGET" "$HANG_SWAP_TARGET_ID"; then
   exit 1
 fi
-[[ ! -e "$HANG_SWAP_TARGET" ]]
+if [[ -e "$HANG_SWAP_TARGET" || -L "$HANG_SWAP_TARGET" ]]; then
+  echo "root差し替えtargetがcleanup後も残っています。" >&2
+  exit 1
+fi
 if [[ ! -L "$HANG_RUN_ROOT" || "$(readlink "$HANG_RUN_ROOT")" != "$HANG_SWAP_TARGET" ]]; then
   echo "root差し替えsymlinkのidentity/targetが変化したためcleanupを拒否しました。" >&2
   exit 1
@@ -1021,5 +2130,11 @@ fi
 /bin/unlink "$HANG_RUN_ROOT"
 assert_no_run_paths "$HANG_PREFIX"
 assert_no_pngs
+if ! assert_no_current_run_roots || ! assert_no_current_run_processes; then
+  exit 1
+fi
+if ! assert_no_guard_contract_roots_or_processes; then
+  exit 1
+fi
 
 echo "title_visual_qa_guard_contract: passed"

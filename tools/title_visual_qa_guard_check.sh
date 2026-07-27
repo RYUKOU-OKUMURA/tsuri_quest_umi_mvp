@@ -12,6 +12,7 @@ REAP_MARGIN_SECONDS="${TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS:-1}"
 TEST_MODE="${TSURI_TITLE_GUARD_TEST_MODE:-}"
 TEST_HOOK_DIR="${TSURI_TITLE_GUARD_TEST_HOOK_DIR:-}"
 TEST_BARRIER_KIND="${TSURI_TITLE_GUARD_TEST_BARRIER_KIND:-none}"
+TEST_IDENTITY_NEGATIVE_FIELD="${TSURI_TITLE_GUARD_TEST_IDENTITY_NEGATIVE_FIELD:-}"
 
 if [[ "$RUN_PREFIX" != tsuri_title_* || "$RUN_PREFIX" == *[!A-Za-z0-9_-]* ]]; then
   echo "TSURI_TITLE_GUARD_RUN_PREFIXはtsuri_title_で始まる英数字・_・-だけを受け付けます。" >&2
@@ -29,7 +30,10 @@ seconds = float(sys.argv[1]) + float(sys.argv[2])
 print(max(1, math.ceil(seconds / 0.02)))
 PY
 )"
-[[ -d "$PRIVATE_TMP" && ! -L "$PRIVATE_TMP" ]]
+if [[ ! -d "$PRIVATE_TMP" || -L "$PRIVATE_TMP" ]]; then
+  echo "/private/tmpが安全なdirectoryではありません。" >&2
+  exit 2
+fi
 
 RUN_ROOT=""
 RUN_ROOT_ID=""
@@ -42,7 +46,15 @@ ACTIVE_RUNNER_START_IDENTITY=""
 ACTIVE_RUNNER_COMMAND=""
 ACTIVE_RUNNER_PARENT_PID=""
 ACTIVE_RUNNER_PROCESS_GROUP=""
+ACTIVE_RUNNER_DESCENDANT_PIDS=()
+ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES=()
+ACTIVE_RUNNER_DESCENDANT_COMMANDS=()
+ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS=()
+ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS=()
 RUNNER_SPAWN_IN_PROGRESS=0
+RUNNER_WAIT_IN_PROGRESS=0
+RUNNER_WAIT_COMPLETED=0
+RUNNER_WAIT_COMPLETED_STATUS=0
 PENDING_GUARD_SIGNAL=""
 PENDING_GUARD_EXIT_CODE=""
 GUARD_INITIALIZATION_IN_PROGRESS=1
@@ -51,9 +63,12 @@ TEST_HOOK_DIR_ID=""
 TEST_HOOK_PARENT_ID=""
 TEST_HOOK_PARENT_NAME=""
 TEST_HOOK_NAME=""
+TEST_HOOK_VALIDATED=0
 TEST_BARRIER_READY_ID=""
 TEST_BARRIER_RELEASE_ID=""
 TEST_SIGNAL_MARKER_ID=""
+TEST_IDENTITY_NEGATIVE_DONE=0
+TEST_IDENTITY_BARRIER_DONE=0
 
 path_identity() {
   local target="$1"
@@ -139,18 +154,18 @@ remove_owned_root() {
   fi
   if [[ ! -d "$target" ]]; then
     echo "所有していないrun rootのcleanup対象を拒否しました: $target" >&2
-    return 1
+    return 125
   fi
   local parent actual_identity
   parent="$(dirname "$target")"
   if [[ "$parent" != "$PRIVATE_TMP" ]]; then
     echo "run rootの実parentが/private/tmpではありません: $target" >&2
-    return 1
+    return 125
   fi
   actual_identity="$(path_identity "$target")"
   if [[ "$actual_identity" != "$expected_identity" ]]; then
     echo "run rootのinode差し替えを検出したためcleanupを拒否しました: $target" >&2
-    return 1
+    return 125
   fi
   python3 - "$PRIVATE_TMP" "$(basename "$target")" "$expected_identity" <<'PY'
 import os
@@ -206,11 +221,44 @@ PY
 
 terminate_active_runner() {
   local process_id="${1:-}"
-  [[ -n "$process_id" ]] || return 0
+  local forced_kill=0
+  local wait_status=0
+  if [[ -z "$process_id" ]]; then
+    if ! terminate_active_runner_descendants; then
+      RUNNER_CLEANUP_FAILED=1
+      return 125
+    fi
+    return 0
+  fi
   if [[ "$process_id" != "$ACTIVE_RUNNER_PID" ]]; then
     echo "active runnerのPID照合に失敗したためsignalを拒否しました: $process_id" >&2
     RUNNER_CLEANUP_FAILED=1
     return 125
+  fi
+  if [[ "$RUNNER_WAIT_COMPLETED" == "1" && "$process_id" == "$ACTIVE_RUNNER_PID" ]]; then
+    wait_status="$RUNNER_WAIT_COMPLETED_STATUS"
+    if kill -0 "$process_id" 2>/dev/null; then
+      if ! active_runner_matches "$process_id"; then
+        echo "wait完了記録後にactive runnerのidentityが変化したため再waitを拒否しました: $process_id" >&2
+        RUNNER_CLEANUP_FAILED=1
+        return 125
+      fi
+      # waitがsignalで中断されただけなら、completedを信用せず、所有者であるこのguardが一度だけ回収する。
+      RUNNER_WAIT_COMPLETED=0
+    else
+      if ! terminate_active_runner_descendants; then
+        RUNNER_CLEANUP_FAILED=1
+        return 125
+      fi
+      clear_active_runner
+      case "$wait_status" in
+        0|129|130|143) return 0 ;;
+        *)
+          RUNNER_CLEANUP_FAILED=1
+          return 125
+          ;;
+      esac
+    fi
   fi
   if kill -0 "$process_id" 2>/dev/null; then
     if ! active_runner_matches "$process_id"; then
@@ -218,10 +266,13 @@ terminate_active_runner() {
       RUNNER_CLEANUP_FAILED=1
       return 125
     fi
+    if ! discover_all_active_runner_descendants; then
+      RUNNER_CLEANUP_FAILED=1
+      return 125
+    fi
     kill -TERM "$process_id" 2>/dev/null || true
     local attempt=0
     local identity_changed=0
-    local forced_kill=0
     local process_gone=0
     while (( attempt < REAP_WAIT_ATTEMPTS )); do
       if ! kill -0 "$process_id" 2>/dev/null; then
@@ -260,11 +311,14 @@ terminate_active_runner() {
       forced_kill=1
     fi
   fi
-  local wait_status=0
   if wait "$process_id" 2>/dev/null; then
     wait_status=0
   else
     wait_status=$?
+  fi
+  if ! terminate_active_runner_descendants; then
+    RUNNER_CLEANUP_FAILED=1
+    return 125
   fi
   clear_active_runner
   case "$wait_status" in
@@ -289,12 +343,317 @@ clear_active_runner() {
   ACTIVE_RUNNER_PROCESS_GROUP=""
 }
 
+clear_active_runner_descendants() {
+  ACTIVE_RUNNER_DESCENDANT_PIDS=()
+  ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES=()
+  ACTIVE_RUNNER_DESCENDANT_COMMANDS=()
+  ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS=()
+  ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS=()
+}
+
+active_runner_descendant_index() {
+  local process_id="$1"
+  local index
+  for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
+    if [[ "${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}" == "$process_id" ]]; then
+      printf '%s\n' "$index"
+      return 0
+    fi
+  done
+  return 1
+}
+
+active_runner_descendant_matches() {
+  local index="$1"
+  local process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]:-}"
+  local current_parent current_state
+  if [[ -z "$process_id" ]]; then
+    return 1
+  fi
+  if [[ "$(process_start_identity "$process_id" 2>/dev/null || true)" != "${ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES[$index]:-}" ]]; then
+    return 1
+  fi
+  current_state="$(process_state "$process_id" 2>/dev/null || true)"
+  if [[ "$current_state" != Z* && "$(process_command "$process_id" 2>/dev/null || true)" != "${ACTIVE_RUNNER_DESCENDANT_COMMANDS[$index]:-}" ]]; then
+    return 1
+  fi
+  current_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+  if [[ "$current_parent" != "${ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS[$index]:-}" ]]; then
+    if [[ "$current_parent" != "1" ]]; then
+      return 1
+    fi
+    local parent_live_status=0
+    active_runner_descendant_parent_live "${ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS[$index]}" || parent_live_status=$?
+    if [[ "$parent_live_status" -eq 0 ]]; then
+      return 1
+    fi
+    if [[ "$parent_live_status" -eq 125 ]]; then
+      return 125
+    fi
+  fi
+  if [[ "$(process_group_id "$process_id" 2>/dev/null || true)" != "${ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS[$index]:-}" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+active_runner_descendant_parent_live() {
+  local parent_pid="$1"
+  local index
+  if ! kill -0 "$parent_pid" 2>/dev/null; then
+    return 1
+  fi
+  if [[ "$(process_state "$parent_pid" 2>/dev/null || true)" == Z* ]]; then
+    return 1
+  fi
+  if [[ "$parent_pid" == "$ACTIVE_RUNNER_PID" ]]; then
+    if ! active_runner_matches "$parent_pid"; then
+      return 125
+    fi
+    return 0
+  fi
+  for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
+    if [[ "${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}" == "$parent_pid" ]]; then
+      if ! active_runner_descendant_matches "$index"; then
+        return 125
+      fi
+      return 0
+    fi
+  done
+  return 125
+}
+
+record_active_runner_descendant() {
+  local process_id="$1"
+  local expected_parent="$2"
+  local start_identity command parent_pid process_group process_state_value existing_index
+  if [[ -z "$process_id" || -z "$expected_parent" ]]; then
+    return 1
+  fi
+  process_state_value="$(process_state "$process_id" 2>/dev/null || true)"
+  if [[ "$process_state_value" == Z* ]]; then
+    return 0
+  fi
+  start_identity="$(process_start_identity "$process_id" 2>/dev/null || true)"
+  command="$(process_command "$process_id" 2>/dev/null || true)"
+  if [[ -z "$process_state_value" && -z "$start_identity" && -z "$command" ]]; then
+    return 0
+  fi
+  if existing_index="$(active_runner_descendant_index "$process_id" 2>/dev/null)"; then
+    if [[ -z "$start_identity" || -z "$command" ]] || ! kill -0 "$process_id" 2>/dev/null; then
+      return 0
+    fi
+    if ! active_runner_descendant_matches "$existing_index"; then
+      return 125
+    fi
+    return 0
+  fi
+  parent_pid="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+  process_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+  if [[ -z "$start_identity" || -z "$command" || -z "$process_group" ]]; then
+    if ! kill -0 "$process_id" 2>/dev/null; then
+      return 0
+    fi
+    if [[ -z "$process_state_value" ]]; then
+      return 0
+    fi
+    return 125
+  fi
+  if ! kill -0 "$process_id" 2>/dev/null; then
+    return 0
+  fi
+  if [[ "$parent_pid" != "$expected_parent" ]]; then
+    local current_start current_command current_state current_attempt
+    current_start=""
+    current_command=""
+    current_state=""
+    for (( current_attempt = 0; current_attempt < 3; current_attempt += 1 )); do
+      current_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
+      current_command="$(process_command "$process_id" 2>/dev/null || true)"
+      current_state="$(process_state "$process_id" 2>/dev/null || true)"
+      if [[ -n "$current_start" || -n "$current_command" || -n "$current_state" ]]; then
+        break
+      fi
+      sleep 0.01
+    done
+    if [[ -z "$current_start" && -z "$current_command" && -z "$current_state" ]]; then
+      return 0
+    fi
+    if [[ -z "$parent_pid" && "$current_state" == Z* ]]; then
+      return 0
+    fi
+    if ! kill -0 "$process_id" 2>/dev/null; then
+      return 0
+    fi
+    if [[ "$parent_pid" == "1" ]]; then
+      local parent_live_status=0
+      active_runner_descendant_parent_live "$expected_parent" || parent_live_status=$?
+      if [[ "$parent_live_status" -eq 1 ]]; then
+        ACTIVE_RUNNER_DESCENDANT_PIDS+=("$process_id")
+        ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES+=("$start_identity")
+        ACTIVE_RUNNER_DESCENDANT_COMMANDS+=("$command")
+        ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS+=("$expected_parent")
+        ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS+=("$process_group")
+        return 0
+      fi
+    fi
+    return 125
+  fi
+  ACTIVE_RUNNER_DESCENDANT_PIDS+=("$process_id")
+  ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES+=("$start_identity")
+  ACTIVE_RUNNER_DESCENDANT_COMMANDS+=("$command")
+  ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS+=("$parent_pid")
+  ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS+=("$process_group")
+  return 0
+}
+
+discover_active_runner_descendants() {
+  local parent_pid="$1"
+  local children child_pid child_command index
+  if [[ -z "$parent_pid" ]]; then
+    return 0
+  fi
+  children="$(ps -ww -Ao pid=,ppid=,command= | awk -v parent="$parent_pid" '$2 == parent {print $1 "|" substr($0, index($0, $3))}' || true)"
+  while IFS='|' read -r child_pid child_command; do
+    if [[ -z "$child_pid" || -z "$child_command" ]]; then
+      continue
+    fi
+    case "$child_command" in
+      sleep\ *|*/sleep\ *)
+        continue
+        ;;
+    esac
+    if ! record_active_runner_descendant "$child_pid" "$parent_pid"; then
+      echo "runner descendantのidentity照合に失敗しました: child=$child_pid expected_parent=$parent_pid current_parent=$(process_parent_pid "$child_pid" 2>/dev/null || true) start=$(process_start_identity "$child_pid" 2>/dev/null || true) command=$(process_command "$child_pid" 2>/dev/null || true) pgid=$(process_group_id "$child_pid" 2>/dev/null || true)" >&2
+      return 125
+    fi
+  done <<<"$children"
+  return 0
+}
+
+discover_all_active_runner_descendants() {
+  local attempt index parent_pid stable_passes=0
+  for (( attempt = 0; attempt < 50; attempt += 1 )); do
+    if ! discover_active_runner_descendants "$ACTIVE_RUNNER_PID"; then
+      return 125
+    fi
+    for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
+      parent_pid="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
+      if ! discover_active_runner_descendants "$parent_pid"; then
+        return 125
+      fi
+    done
+    if ! kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
+      return 0
+    fi
+    if (( ${#ACTIVE_RUNNER_DESCENDANT_PIDS[@]} > 0 )); then
+      ((stable_passes += 1))
+      if (( stable_passes >= 3 )); then
+        return 0
+      fi
+    else
+      stable_passes=0
+    fi
+    sleep 0.02
+  done
+  return 0
+}
+
+terminate_active_runner_descendants() {
+  local index process_id process_group attempt remaining=0
+  if ! discover_all_active_runner_descendants; then
+    return 125
+  fi
+  for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
+    process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
+    if kill -0 "$process_id" 2>/dev/null; then
+      if ! active_runner_descendant_matches "$index"; then
+        echo "runner descendantのstart identity/command/PPID/PGID照合に失敗したためsignalを拒否しました: $process_id" >&2
+        return 125
+      fi
+      if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
+        continue
+      fi
+      process_group="${ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS[$index]}"
+      if [[ "$process_group" == "$process_id" ]]; then
+        kill -TERM -- -"$process_group" 2>/dev/null || true
+      else
+        kill -TERM "$process_id" 2>/dev/null || true
+      fi
+    fi
+  done
+  for (( attempt = 0; attempt < REAP_WAIT_ATTEMPTS; attempt += 1 )); do
+    remaining=0
+    for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
+      process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
+      if kill -0 "$process_id" 2>/dev/null; then
+        if ! active_runner_descendant_matches "$index"; then
+          echo "runner descendant cleanup中にidentityが変化したため追加signalを拒否しました: $process_id" >&2
+          return 125
+        fi
+        if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
+          continue
+        fi
+        remaining=1
+      fi
+    done
+    if [[ "$remaining" == "0" ]]; then
+      clear_active_runner_descendants
+      return 0
+    fi
+    sleep 0.02
+  done
+  for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
+    process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
+    if kill -0 "$process_id" 2>/dev/null; then
+      if ! active_runner_descendant_matches "$index"; then
+        return 125
+      fi
+      process_group="${ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS[$index]}"
+      if [[ "$process_group" == "$process_id" ]]; then
+        kill -KILL -- -"$process_group" 2>/dev/null || true
+      else
+        kill -KILL "$process_id" 2>/dev/null || true
+      fi
+    fi
+  done
+  for (( attempt = 0; attempt < REAP_WAIT_ATTEMPTS; attempt += 1 )); do
+    remaining=0
+    for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
+      process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
+      if kill -0 "$process_id" 2>/dev/null; then
+        if ! active_runner_descendant_matches "$index"; then
+          return 125
+        fi
+        if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
+          continue
+        fi
+        remaining=1
+      fi
+    done
+    if [[ "$remaining" == "0" ]]; then
+      clear_active_runner_descendants
+      return 0
+    fi
+    sleep 0.02
+  done
+  echo "runner descendant/process group cleanupが設定grace+reap margin後も完了しませんでした。" >&2
+  return 125
+}
+
 process_start_identity() {
   ps -ww -p "$1" -o lstart= | sed 's/^[[:space:]]*//'
 }
 
 process_command() {
-  ps -ww -p "$1" -o command= | sed 's/^[[:space:]]*//'
+  local raw_command suffix
+  raw_command="$(ps -ww -p "$1" -o command= | sed 's/^[[:space:]]*//')"
+  if [[ "$raw_command" == *"$ROOT/tools/export_command_runner.py "* ]]; then
+    suffix="${raw_command#*"$ROOT/tools/export_command_runner.py"}"
+    printf 'tools/export_command_runner.py%s\n' "$suffix"
+  else
+    printf '%s\n' "$raw_command"
+  fi
 }
 
 process_parent_pid() {
@@ -316,7 +675,7 @@ test_hook_validate() {
     fi
     return 0
   fi
-  if [[ "$TEST_MODE" != "contract" || ( "$TEST_BARRIER_KIND" != "init" && "$TEST_BARRIER_KIND" != "spawn" && "$TEST_BARRIER_KIND" != "none" ) ]]; then
+  if [[ "$TEST_MODE" != "contract" || ( "$TEST_BARRIER_KIND" != "init" && "$TEST_BARRIER_KIND" != "spawn" && "$TEST_BARRIER_KIND" != "identity" && "$TEST_BARRIER_KIND" != "after_wait" && "$TEST_BARRIER_KIND" != "root_created_before_id" && "$TEST_BARRIER_KIND" != "none" ) ]]; then
     return 1
   fi
   if [[ -z "$TEST_HOOK_DIR" || ! -d "$TEST_HOOK_DIR" || -L "$TEST_HOOK_DIR" ]]; then
@@ -441,7 +800,10 @@ try:
             directory_stat = os.fstat(directory_fd)
             if (directory_stat.st_dev, directory_stat.st_ino) != (expected_hook_dev, expected_hook_ino):
                 raise SystemExit("hook directory identity changed")
-            entry_stat = os.stat(entry_name, dir_fd=directory_fd, follow_symlinks=False)
+            try:
+                entry_stat = os.stat(entry_name, dir_fd=directory_fd, follow_symlinks=False)
+            except (FileNotFoundError, NotADirectoryError, OSError):
+                raise SystemExit(1)
             if not stat.S_ISREG(entry_stat.st_mode) or entry_stat.st_uid != os.getuid():
                 raise SystemExit("hook entry owner/type mismatch")
             entry_identity = f"{entry_stat.st_dev}:{entry_stat.st_ino}"
@@ -462,6 +824,9 @@ test_barrier_wait() {
   if [[ "$TEST_MODE" == "" || "$TEST_BARRIER_KIND" == "none" || "$TEST_BARRIER_KIND" != "$actual_kind" ]]; then
     return 0
   fi
+  if [[ "$actual_kind" == "identity" && "$TEST_IDENTITY_BARRIER_DONE" == "1" ]]; then
+    return 0
+  fi
   local ready_name="${actual_kind}.ready"
   local release_name="${actual_kind}.release"
   if ! TEST_BARRIER_READY_ID="$(test_hook_create_entry "$ready_name")"; then
@@ -476,37 +841,151 @@ test_barrier_wait() {
   if ! test_hook_entry_identity "$ready_name" "$TEST_BARRIER_READY_ID" >/dev/null; then
     return 125
   fi
+  if [[ "$actual_kind" == "identity" ]]; then
+    TEST_IDENTITY_BARRIER_DONE=1
+  fi
 }
 
 record_active_runner() {
   local attempt=0
   local start_identity command parent_pid process_group
+  local settled_start settled_command settled_parent settled_group
   while (( attempt < 50 )); do
+    if ! kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null || [[ "$(process_state "$ACTIVE_RUNNER_PID" 2>/dev/null || true)" == Z* ]]; then
+      return 2
+    fi
     start_identity="$(process_start_identity "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
     command="$(process_command "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
     parent_pid="$(process_parent_pid "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
     process_group="$(process_group_id "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
     if [[ -n "$start_identity" && -n "$command" && "$parent_pid" == "$$" && -n "$process_group" ]]; then
-      ACTIVE_RUNNER_START_IDENTITY="$start_identity"
-      ACTIVE_RUNNER_COMMAND="$command"
-      ACTIVE_RUNNER_PARENT_PID="$parent_pid"
-      ACTIVE_RUNNER_PROCESS_GROUP="$process_group"
+      sleep 0.02
+      settled_start="$(process_start_identity "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
+      settled_command="$(process_command "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
+      settled_parent="$(process_parent_pid "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
+      settled_group="$(process_group_id "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
+      if [[ -z "$settled_start" || -z "$settled_command" || "$settled_parent" != "$$" || -z "$settled_group" || "$settled_start" != "$start_identity" || "$settled_group" != "$process_group" ]]; then
+        if ! kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null || [[ "$(process_state "$ACTIVE_RUNNER_PID" 2>/dev/null || true)" == Z* ]]; then
+          return 2
+        fi
+        sleep 0.02
+        ((attempt += 1))
+        continue
+      fi
+      ACTIVE_RUNNER_START_IDENTITY="$settled_start"
+      ACTIVE_RUNNER_COMMAND="$settled_command"
+      ACTIVE_RUNNER_PARENT_PID="$settled_parent"
+      ACTIVE_RUNNER_PROCESS_GROUP="$settled_group"
+      if [[ "$TEST_MODE" == "contract" && -n "$TEST_IDENTITY_NEGATIVE_FIELD" && "$TEST_IDENTITY_NEGATIVE_DONE" == "0" ]]; then
+        if ! test_active_runner_identity_negative "$TEST_IDENTITY_NEGATIVE_FIELD"; then
+          echo "active runner identity negative self-testが失敗しました: $TEST_IDENTITY_NEGATIVE_FIELD" >&2
+          return 1
+        fi
+        TEST_IDENTITY_NEGATIVE_DONE=1
+      fi
       return 0
     fi
     sleep 0.02
     ((attempt += 1))
   done
+  if ! kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null || [[ "$(process_state "$ACTIVE_RUNNER_PID" 2>/dev/null || true)" == Z* ]]; then
+    return 2
+  fi
   echo "active runnerの起動identity取得が期限内に完了しませんでした: pid=$ACTIVE_RUNNER_PID start=$(process_start_identity "$ACTIVE_RUNNER_PID" 2>/dev/null || true) command=$(process_command "$ACTIVE_RUNNER_PID" 2>/dev/null || true) ppid=$(process_parent_pid "$ACTIVE_RUNNER_PID" 2>/dev/null || true) self=$$ pgid=$(process_group_id "$ACTIVE_RUNNER_PID" 2>/dev/null || true)" >&2
   return 1
 }
 
 active_runner_matches() {
   local process_id="$1"
-  [[ -n "$process_id" && "$process_id" == "$ACTIVE_RUNNER_PID" ]]
-  [[ "$(process_start_identity "$process_id")" == "$ACTIVE_RUNNER_START_IDENTITY" ]]
-  [[ "$(process_command "$process_id")" == "$ACTIVE_RUNNER_COMMAND" ]]
-  [[ "$(process_parent_pid "$process_id")" == "$ACTIVE_RUNNER_PARENT_PID" ]]
-  [[ "$(process_group_id "$process_id")" == "$ACTIVE_RUNNER_PROCESS_GROUP" ]]
+  if [[ -z "$process_id" || "$process_id" != "$ACTIVE_RUNNER_PID" ]]; then
+    return 1
+  fi
+  if [[ "$(process_start_identity "$process_id")" != "$ACTIVE_RUNNER_START_IDENTITY" ]]; then
+    return 1
+  fi
+  if [[ "$(process_command "$process_id")" != "$ACTIVE_RUNNER_COMMAND" ]]; then
+    return 1
+  fi
+  if [[ "$(process_parent_pid "$process_id")" != "$ACTIVE_RUNNER_PARENT_PID" ]]; then
+    return 1
+  fi
+  if [[ "$(process_group_id "$process_id")" != "$ACTIVE_RUNNER_PROCESS_GROUP" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+active_runner_zombie_matches() {
+  local process_id="$1"
+  if [[ -z "$process_id" || "$process_id" != "$ACTIVE_RUNNER_PID" ]]; then
+    return 1
+  fi
+  if [[ "$(process_state "$process_id" 2>/dev/null || true)" != Z* ]]; then
+    return 1
+  fi
+  if [[ "$(process_start_identity "$process_id" 2>/dev/null || true)" != "$ACTIVE_RUNNER_START_IDENTITY" ]]; then
+    return 1
+  fi
+  if [[ "$(process_parent_pid "$process_id" 2>/dev/null || true)" != "$ACTIVE_RUNNER_PARENT_PID" ]]; then
+    return 1
+  fi
+  if [[ "$(process_group_id "$process_id" 2>/dev/null || true)" != "$ACTIVE_RUNNER_PROCESS_GROUP" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+test_active_runner_identity_negative() {
+  local field="$1"
+  local saved_start="$ACTIVE_RUNNER_START_IDENTITY"
+  local saved_command="$ACTIVE_RUNNER_COMMAND"
+  local saved_parent="$ACTIVE_RUNNER_PARENT_PID"
+  local saved_group="$ACTIVE_RUNNER_PROCESS_GROUP"
+  local mismatch_status=0
+  case "$field" in
+    pid)
+      terminate_active_runner "$$" || mismatch_status=$?
+      ;;
+    start)
+      ACTIVE_RUNNER_START_IDENTITY="identity-negative-start"
+      terminate_active_runner "$ACTIVE_RUNNER_PID" || mismatch_status=$?
+      ;;
+    command)
+      ACTIVE_RUNNER_COMMAND="identity-negative-command"
+      terminate_active_runner "$ACTIVE_RUNNER_PID" || mismatch_status=$?
+      ;;
+    parent)
+      ACTIVE_RUNNER_PARENT_PID="identity-negative-parent"
+      terminate_active_runner "$ACTIVE_RUNNER_PID" || mismatch_status=$?
+      ;;
+    group)
+      ACTIVE_RUNNER_PROCESS_GROUP="identity-negative-group"
+      terminate_active_runner "$ACTIVE_RUNNER_PID" || mismatch_status=$?
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  if [[ "$mismatch_status" -ne 125 ]]; then
+    ACTIVE_RUNNER_START_IDENTITY="$saved_start"
+    ACTIVE_RUNNER_COMMAND="$saved_command"
+    ACTIVE_RUNNER_PARENT_PID="$saved_parent"
+    ACTIVE_RUNNER_PROCESS_GROUP="$saved_group"
+    return 1
+  fi
+  ACTIVE_RUNNER_START_IDENTITY="$saved_start"
+  ACTIVE_RUNNER_COMMAND="$saved_command"
+  ACTIVE_RUNNER_PARENT_PID="$saved_parent"
+  ACTIVE_RUNNER_PROCESS_GROUP="$saved_group"
+  if ! kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null || ! active_runner_matches "$ACTIVE_RUNNER_PID"; then
+    RUNNER_CLEANUP_FAILED=0
+    return 1
+  fi
+  RUNNER_CLEANUP_FAILED=0
+  if ! TEST_SIGNAL_MARKER_ID="$(test_hook_create_entry "identity-${field}.marker")"; then
+    return 1
+  fi
+  return 0
 }
 
 cleanup_guard() {
@@ -522,6 +1001,14 @@ cleanup_guard() {
       status=125
       runner_cleanup_ok=0
       echo "active runnerを確認できないためrun root cleanupを保留します。" >&2
+    fi
+  elif (( ${#ACTIVE_RUNNER_DESCENDANT_PIDS[@]} > 0 )); then
+    local descendant_status=0
+    terminate_active_runner "" || descendant_status=$?
+    if [[ "$descendant_status" -ne 0 ]]; then
+      status=125
+      runner_cleanup_ok=0
+      echo "active runner descendantを確認できないためrun root cleanupを保留します。" >&2
     fi
   fi
   if [[ -n "$SYMLINK_PATH" ]]; then
@@ -580,6 +1067,51 @@ handle_guard_signal() {
     fi
     return 0
   fi
+  if [[ "$RUNNER_WAIT_IN_PROGRESS" == "1" ]]; then
+    if [[ -z "$PENDING_GUARD_SIGNAL" ]]; then
+      PENDING_GUARD_SIGNAL="$signal_name"
+      PENDING_GUARD_EXIT_CODE="$exit_code"
+    fi
+    return 0
+  fi
+  if [[ "$RUNNER_WAIT_COMPLETED" == "1" ]]; then
+    local completed_status="$RUNNER_WAIT_COMPLETED_STATUS"
+    if [[ "$RUNNER_CLEANUP_FAILED" == "1" || "$completed_status" -eq 125 || "$completed_status" -eq 137 || "$completed_status" -eq 127 ]]; then
+      exit 125
+    fi
+    if [[ -n "$ACTIVE_RUNNER_PID" ]] && kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
+      if active_runner_zombie_matches "$ACTIVE_RUNNER_PID"; then
+        local completed_zombie_status=0
+        set +e
+        wait "$ACTIVE_RUNNER_PID"
+        completed_zombie_status=$?
+        set -e
+        if [[ "$completed_zombie_status" -eq 127 ]]; then
+          RUNNER_CLEANUP_FAILED=1
+          exit 125
+        fi
+        if ! terminate_active_runner_descendants; then
+          RUNNER_CLEANUP_FAILED=1
+          exit 125
+        fi
+        clear_active_runner
+      elif ! active_runner_matches "$ACTIVE_RUNNER_PID"; then
+        RUNNER_CLEANUP_FAILED=1
+        exit 125
+      fi
+      RUNNER_WAIT_COMPLETED=0
+      local completed_runner_status=0
+      terminate_active_runner "$ACTIVE_RUNNER_PID" || completed_runner_status=$?
+      if [[ "$completed_runner_status" -ne 0 ]]; then
+        RUNNER_CLEANUP_FAILED=1
+        exit 125
+      fi
+    elif ! terminate_active_runner ""; then
+      RUNNER_CLEANUP_FAILED=1
+      exit 125
+    fi
+    exit "$exit_code"
+  fi
   local runner_status=0
   terminate_active_runner "$ACTIVE_RUNNER_PID" || runner_status=$?
   if [[ "$runner_status" -ne 0 ]]; then
@@ -596,6 +1128,18 @@ trap 'handle_guard_signal INT 130' INT
 trap 'handle_guard_signal TERM 143' TERM
 
 RUN_ROOT="$(mktemp -d "$PRIVATE_TMP/${RUN_PREFIX}.XXXXXX")"
+if [[ "$TEST_MODE" == "contract" && "$TEST_BARRIER_KIND" == "root_created_before_id" ]]; then
+  if ! test_hook_validate; then
+    echo "root-created-before-ID contract test hookのscope/owner/事前状態が不正です。" >&2
+    exit 2
+  fi
+  TEST_HOOK_VALIDATED=1
+  if ! test_barrier_wait root_created_before_id; then
+    echo "root-created-before-ID境界のtest barrier cleanupが不成立です。" >&2
+    RUNNER_CLEANUP_FAILED=1
+    exit 125
+  fi
+fi
 RUN_ROOT_ID="$(path_identity "$RUN_ROOT")"
 mkdir -p "$RUN_ROOT/logs" "$RUN_ROOT/outputs" "$RUN_ROOT/tmp"
 export TSURI_TITLE_GUARD_RUN_ROOT="$RUN_ROOT"
@@ -609,9 +1153,11 @@ ln -s -- "$RUN_ROOT" "$SYMLINK_PATH"
 SYMLINK_PATH_ID="$(path_lstat_identity "$SYMLINK_PATH")"
 SYMLINK_PATH_TARGET="$RUN_ROOT"
 
-if ! test_hook_validate; then
-  echo "contract test hookのscope/owner/事前状態が不正です。" >&2
-  exit 2
+if [[ "$TEST_HOOK_VALIDATED" != "1" ]]; then
+  if ! test_hook_validate; then
+    echo "contract test hookのscope/owner/事前状態が不正です。" >&2
+    exit 2
+  fi
 fi
 if ! test_barrier_wait init; then
   echo "初期化境界のtest barrier cleanupが不成立です。" >&2
@@ -670,6 +1216,10 @@ run_bounded() {
   local label="$1"
   local log_path="$2"
   shift 2
+  RUNNER_WAIT_IN_PROGRESS=0
+  RUNNER_WAIT_COMPLETED=0
+  RUNNER_WAIT_COMPLETED_STATUS=0
+  clear_active_runner_descendants
   RUNNER_SPAWN_IN_PROGRESS=1
   python3 "$COMMAND_RUNNER" run \
     --timeout-seconds "$COMMAND_TIMEOUT_SECONDS" \
@@ -682,29 +1232,44 @@ run_bounded() {
     echo "runner spawn境界のtest barrier cleanupが不成立です。" >&2
     return 125
   fi
-  if ! record_active_runner; then
+  if ! test_barrier_wait identity; then
     RUNNER_SPAWN_IN_PROGRESS=0
-    echo "active runnerの起動identityを取得できませんでした。" >&2
-    local identity_status=125
-    if wait "$ACTIVE_RUNNER_PID"; then
-      identity_status=125
-    else
-      identity_status=$?
-    fi
-    clear_active_runner
-    if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
-      local pending_exit_code="$PENDING_GUARD_EXIT_CODE"
-      PENDING_GUARD_SIGNAL=""
-      PENDING_GUARD_EXIT_CODE=""
-      if [[ "$identity_status" -eq "$pending_exit_code" ]]; then
-        exit "$pending_exit_code"
-      fi
-      RUNNER_CLEANUP_FAILED=1
-      echo "pending signalを処理できるactive runner identityがないためrc=125でcleanupを保留します。" >&2
-      exit 125
-    fi
     RUNNER_CLEANUP_FAILED=1
-    return "$identity_status"
+    echo "runner identity handshake境界のtest barrier cleanupが不成立です。" >&2
+    return 125
+  fi
+  local record_status=0
+  record_active_runner || record_status=$?
+  if [[ "$record_status" -ne 0 ]]; then
+    RUNNER_SPAWN_IN_PROGRESS=0
+    if [[ "$record_status" -eq 2 ]]; then
+      local short_lived_status=0
+      set +e
+      wait "$ACTIVE_RUNNER_PID"
+      short_lived_status=$?
+      set -e
+      clear_active_runner
+      if [[ "$short_lived_status" -eq 125 || "$short_lived_status" -eq 137 || "$short_lived_status" -eq 127 ]]; then
+        RUNNER_CLEANUP_FAILED=1
+        return 125
+      fi
+      if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
+        local short_lived_pending_code="$PENDING_GUARD_EXIT_CODE"
+        PENDING_GUARD_SIGNAL=""
+        PENDING_GUARD_EXIT_CODE=""
+        exit "$short_lived_pending_code"
+      fi
+      return "$short_lived_status"
+    fi
+    echo "active runnerの起動identityを取得できませんでした。" >&2
+    RUNNER_CLEANUP_FAILED=1
+    return 125
+  fi
+  if ! discover_all_active_runner_descendants; then
+    RUNNER_SPAWN_IN_PROGRESS=0
+    RUNNER_CLEANUP_FAILED=1
+    echo "runner identity handshake後のdescendant registry登録に失敗しました。" >&2
+    return 125
   fi
   RUNNER_SPAWN_IN_PROGRESS=0
   if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
@@ -715,17 +1280,83 @@ run_bounded() {
     handle_guard_signal "$pending_signal" "$pending_exit_code"
   fi
   local status=0
+  RUNNER_WAIT_IN_PROGRESS=1
+  RUNNER_WAIT_COMPLETED=0
   if wait "$ACTIVE_RUNNER_PID"; then
     status=0
   else
     status=$?
   fi
-  clear_active_runner
+  if kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
+    if active_runner_zombie_matches "$ACTIVE_RUNNER_PID"; then
+      local zombie_wait_status=0
+      set +e
+      wait "$ACTIVE_RUNNER_PID"
+      zombie_wait_status=$?
+      set -e
+      if [[ "$zombie_wait_status" -eq 127 ]]; then
+        RUNNER_CLEANUP_FAILED=1
+        RUNNER_WAIT_IN_PROGRESS=0
+        echo "zombie化したactive runnerを一度だけreapできませんでした。" >&2
+        return 125
+      fi
+      status="$zombie_wait_status"
+      if ! terminate_active_runner_descendants; then
+        RUNNER_CLEANUP_FAILED=1
+        RUNNER_WAIT_IN_PROGRESS=0
+        echo "zombie化runner後のdescendant cleanupに失敗しました。" >&2
+        return 125
+      fi
+      clear_active_runner
+    elif ! active_runner_matches "$ACTIVE_RUNNER_PID"; then
+      RUNNER_CLEANUP_FAILED=1
+      RUNNER_WAIT_IN_PROGRESS=0
+      echo "runner wait後もactive runnerが生存しておりidentityが一致しません(status=$status)。" >&2
+      return 125
+    fi
+    RUNNER_WAIT_COMPLETED=0
+    local interrupted_runner_status=0
+    terminate_active_runner "$ACTIVE_RUNNER_PID" || interrupted_runner_status=$?
+    RUNNER_WAIT_IN_PROGRESS=0
+    if [[ "$interrupted_runner_status" -ne 0 ]]; then
+      RUNNER_CLEANUP_FAILED=1
+      echo "signalで中断されたrunner waitの再回収に失敗しました(status=$interrupted_runner_status)。" >&2
+      return 125
+    fi
+    if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
+      local interrupted_pending_code="$PENDING_GUARD_EXIT_CODE"
+      PENDING_GUARD_SIGNAL=""
+      PENDING_GUARD_EXIT_CODE=""
+      exit "$interrupted_pending_code"
+    fi
+    status=143
+  fi
+  RUNNER_WAIT_COMPLETED_STATUS="$status"
+  RUNNER_WAIT_COMPLETED=1
   if [[ "$status" -eq 125 || "$status" -eq 137 || "$status" -eq 127 ]]; then
     RUNNER_CLEANUP_FAILED=1
     status=125
     echo "title visual QA guardの${label}がrunner cleanup不成立(status=125)を返しました。run root cleanupを保留します。" >&2
   fi
+  if ! test_barrier_wait after_wait; then
+    RUNNER_CLEANUP_FAILED=1
+    echo "runner wait後境界のtest barrier cleanupが不成立です。" >&2
+    return 125
+  fi
+  RUNNER_WAIT_IN_PROGRESS=0
+  if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
+    local pending_signal_after_wait="$PENDING_GUARD_SIGNAL"
+    local pending_exit_code_after_wait="$PENDING_GUARD_EXIT_CODE"
+    PENDING_GUARD_SIGNAL=""
+    PENDING_GUARD_EXIT_CODE=""
+    if [[ "$RUNNER_CLEANUP_FAILED" == "1" ]]; then
+      RUNNER_CLEANUP_FAILED=1
+      echo "runner wait後のpending signal処理前にrunner cleanup不成立を検知しました(status=$status)。" >&2
+      exit 125
+    fi
+    handle_guard_signal "$pending_signal_after_wait" "$pending_exit_code_after_wait"
+  fi
+  clear_active_runner
   if [[ "$status" -ne 0 ]]; then
     echo "title visual QA guardの${label}が失敗しました: status=$status" >&2
     if [[ -f "$log_path" && ! -L "$log_path" ]]; then
