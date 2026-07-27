@@ -25,6 +25,7 @@ publish_dirs_before="$fixture_root/publish_dirs_before.txt"
 publish_dirs_after="$fixture_root/publish_dirs_after.txt"
 transaction_dirs_before="$fixture_root/transaction_dirs_before.txt"
 transaction_dirs_after="$fixture_root/transaction_dirs_after.txt"
+transaction_parent="$fixture_root/transactions"
 parallel_trace="$fixture_root/parallel_lock.trace"
 parallel_worktree="$fixture_root/parallel_worktree"
 dirty_marker="$ROOT/.title_exterior_same_state_capture_contract_dirty"
@@ -44,6 +45,9 @@ cleanup() {
 	fi
 }
 trap cleanup EXIT
+
+mkdir -p "$transaction_parent"
+export TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT="$transaction_parent"
 
 find "$evidence_dir" -maxdepth 1 -type d -name '.u04_same_state_publish.*' -print | sort >"$publish_dirs_before"
 
@@ -177,7 +181,7 @@ fi
 
 # Inject a failure after several target moves. The transaction must restore the
 # complete before/after/comparison/manifest batch, not only pre-publish failures.
-find /private/tmp -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort >"$transaction_dirs_before"
+find "$transaction_parent" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort >"$transaction_dirs_before"
 set +e
 TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES=5 \
 GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
@@ -193,7 +197,7 @@ for target in "${tracked_paths[@]}"; do
 	shasum -a 256 "$target"
 done >"$after_hashes"
 cmp -s "$before_hashes" "$after_hashes"
-find /private/tmp -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort >"$transaction_dirs_after"
+find "$transaction_parent" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort >"$transaction_dirs_after"
 if ! cmp -s "$transaction_dirs_before" "$transaction_dirs_after"; then
 	echo "mid-publish failure fixture changed the pre-existing transaction directory set" >&2
 	exit 1

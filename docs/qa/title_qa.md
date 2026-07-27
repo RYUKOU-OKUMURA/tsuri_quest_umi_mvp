@@ -1,6 +1,6 @@
 # タイトル画面 QA判断ログ
 
-最終更新: 2026-07-27 / 状態: E7 freeze維持、INPUT-TITLE収束済み、E11-EXTERIOR/U-04完了
+最終更新: 2026-07-28 / 状態: E7 freeze維持、INPUT-TITLE収束済み、E11-EXTERIOR/U-04完了
 参照: `docs/14_opening_title_showcase.md` の採用構成、および通常状態の現行runtime
 QA更新コマンド: `./tools/title_visual_qa.sh`
 

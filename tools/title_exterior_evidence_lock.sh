@@ -35,12 +35,30 @@ validate_title_exterior_evidence_lock_path() {
 	fi
 }
 
+lock_owner_is_process_ancestor() {
+	local owner_pid="$1" current_pid parent_pid
+	[[ "$owner_pid" =~ ^[0-9]+$ ]] || return 1
+	current_pid="$$"
+	while [[ "$current_pid" =~ ^[0-9]+$ && "$current_pid" -gt 1 ]]; do
+		[[ "$current_pid" == "$owner_pid" ]] && return 0
+		parent_pid="$(ps -o ppid= -p "$current_pid" 2>/dev/null | tr -d ' ' || true)"
+		[[ "$parent_pid" =~ ^[0-9]+$ && "$parent_pid" != "$current_pid" ]] || break
+		current_pid="$parent_pid"
+	done
+	return 1
+}
+
 lock_matches_owner() {
+	local lock_owner_pid
 	[[ -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -L "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" ]] || return 1
 	[[ -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" && ! -L "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" ]] || return 1
 	/usr/bin/shlock -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" >/dev/null 2>&1 || return 1
-	[[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" == "$(<"$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR")" ]] || return 1
-	[[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN:-}" == "$(<"$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE")" ]]
+	lock_owner_pid="$(<"$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR")"
+	[[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" == "$lock_owner_pid" ]] || return 1
+	[[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN:-}" == "$(<"$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE")" ]] || return 1
+	# The inherited owner token is valid only for the owner or a descendant
+	# process. A separate process cannot spoof HELD/PID/token environment values.
+	lock_owner_is_process_ancestor "$lock_owner_pid"
 }
 
 acquire_title_exterior_evidence_lock() {

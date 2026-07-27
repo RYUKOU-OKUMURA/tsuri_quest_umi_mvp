@@ -23,6 +23,7 @@ baseline_home="$(mktemp -d /private/tmp/tsuri_title_exterior_baseline_homeXXXXXX
 after_home="$(mktemp -d /private/tmp/tsuri_title_exterior_after_homeXXXXXX)"
 transaction_root=""
 transaction_committed=0
+transaction_parent="${TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT:-/private/tmp}"
 transaction_targets=()
 for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
 	transaction_targets+=(
@@ -99,6 +100,18 @@ assert_clean_after_source() {
 }
 
 [[ -x "$GODOT_BIN" ]] || { echo "Godot not found: $GODOT_BIN" >&2; exit 1; }
+[[ -d "$transaction_parent" && ! -L "$transaction_parent" ]] || {
+	echo "same-state transaction parent must be a physical directory: $transaction_parent" >&2
+	exit 1
+}
+transaction_parent="$(cd "$transaction_parent" && pwd -P)"
+case "$transaction_parent" in
+	/private/tmp|/private/tmp/tsuri_title_*) ;;
+	*)
+		echo "same-state transaction parent is outside private tmp: $transaction_parent" >&2
+		exit 1
+		;;
+esac
 mkdir -p "$baseline_root" "$after_root"
 git -C "$ROOT" archive "$BASELINE_REF" | tar -x -C "$baseline_root"
 # The QA harness is shared by both sides; the project/runtime source remains exactly BASELINE_REF.
@@ -166,7 +179,7 @@ for state in normal empty occupied 3slot difficulty overwrite storage_blocked in
 	test -s "$capture_root/after/$state.png"
 done
 assert_clean_after_source
-transaction_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_transaction.XXXXXX)"
+transaction_root="$(mktemp -d "$transaction_parent/tsuri_title_exterior_same_state_transaction.XXXXXX")"
 mkdir -p "$transaction_root/backup" "$transaction_root/stage"
 for target in "${transaction_targets[@]}"; do
 	test -f "$target" && [[ ! -L "$target" ]]
