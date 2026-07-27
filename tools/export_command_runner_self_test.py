@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -14,7 +15,78 @@ import time
 
 
 RUNNER = Path(__file__).with_name("export_command_runner.py").resolve()
+NEGATIVE_LOG_CONTRACT = Path(__file__).with_name("export_negative_log_contract.py").resolve()
 EXPORT_SCRIPT = Path(__file__).with_name("export_launch_verify.sh").resolve()
+
+
+# 負fixtureのERRORは個別ログで検証し、正式exportの集約stdoutへreplayしない。
+# ここはwrapperの個別呼び出し契約を固定するため、負fixtureのログ名とreplay引数を
+# 同じ行で確認する。ERRORを広いallowlistで握り潰す回帰を防ぐ境界である。
+export_script = EXPORT_SCRIPT.read_text(encoding="utf-8")
+for negative_log in ("user_dir_mismatch.log", "unknown_phase.log"):
+    calls = [line for line in export_script.splitlines() if f'"$LOG_DIR/{negative_log}"' in line and "run_export_command" in line]
+    assert len(calls) == 1, f"負fixtureのrunner呼び出しが一意ではありません: {negative_log}"
+    assert calls[0].split()[-2:] == ["no", "\\"], f"負fixtureのERRORを集約stdoutへreplayしています: {negative_log}"
+
+
+# 実際のwrapper関数を一時shellで呼び、負fixture相当のERRORが個別logだけに残り、
+# stdoutへreplayされず、子commandのnonzeroも保持されることを動的に検証する。
+function_start = export_script.index("run_export_command() {")
+function_end = export_script.index("\n}\n\nBUILD_PARENT", function_start) + 2
+run_export_command_function = export_script[function_start:function_end]
+with tempfile.TemporaryDirectory(prefix="export-no-replay-") as temporary:
+    replay_root = Path(temporary)
+    replay_log = replay_root / "negative.log"
+    replay_command = "import sys; print('ERROR: EXPORT_LAUNCH_PREFLIGHT_FAILED: phase=create expected=/tmp/e actual=/tmp/a'); raise SystemExit(7)"
+    shell_script = "\n".join(
+        [
+            "set -u",
+            f"COMMAND_RUNNER={shlex.quote(str(RUNNER))}",
+            "TERM_GRACE_SECONDS=0.1",
+            "ACTIVE_RUNNER_PID=",
+            run_export_command_function,
+            f"run_export_command 2 {shlex.quote(str(replay_log))} no python3 -c {shlex.quote(replay_command)}",
+        ]
+    )
+    replay_result = subprocess.run(["bash", "-c", shell_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    assert replay_result.returncode == 7
+    assert replay_result.stdout == b""
+    assert "EXPORT_LAUNCH_PREFLIGHT_FAILED" in replay_log.read_text(encoding="utf-8")
+
+
+def run_negative_log_contract(log_path: Path, expected_error: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        [sys.executable, str(NEGATIVE_LOG_CONTRACT), "--log", str(log_path), "--expected-error", expected_error],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+with tempfile.TemporaryDirectory(prefix="export-negative-log-contract-") as temporary:
+    contract_root = Path(temporary)
+    expected = "ERROR: EXPORT_LAUNCH_PREFLIGHT_FAILED: phase=create expected=/tmp/expected actual=/tmp/actual"
+    valid_log = contract_root / "valid.log"
+    valid_log.write_text(
+        "normal output\n"
+        f"{expected}\n"
+        "WARNING: 2 ObjectDB instances were leaked at exit (run with `--verbose` for details).\n"
+        "ERROR: 1 resources still in use at exit (run with --verbose for details).\n",
+        encoding="utf-8",
+    )
+    assert run_negative_log_contract(valid_log, expected).returncode == 0
+    invalid_fixtures = {
+        "similar": valid_log.read_text(encoding="utf-8").replace("phase=create", "phase=created"),
+        "extra-error": valid_log.read_text(encoding="utf-8") + "ERROR: injected unknown failure\n",
+        "duplicate": valid_log.read_text(encoding="utf-8").replace(expected, f"{expected}\n{expected}"),
+        "duplicate-resource-variants": valid_log.read_text(encoding="utf-8") + "ERROR: 1 resources still in use at exit.\n",
+        "duplicate-objectdb": valid_log.read_text(encoding="utf-8") + "WARNING: 2 ObjectDB instances were leaked at exit (run with `--verbose` for details).\n",
+        "unknown-warning": valid_log.read_text(encoding="utf-8") + "WARNING: injected unknown warning\n",
+    }
+    for name, content in invalid_fixtures.items():
+        invalid_log = contract_root / f"{name}.log"
+        invalid_log.write_text(content, encoding="utf-8")
+        assert run_negative_log_contract(invalid_log, expected).returncode != 0, name
 
 
 def invoke(
@@ -123,6 +195,14 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
     assert success.returncode == 0
     assert success_log.read_text().splitlines() == ["stderr", "stdout"] or set(success_log.read_text().splitlines()) == {"stdout", "stderr"}
     assert b"stdout" in success.stdout and b"stderr" in success.stdout
+
+    silent_log = root / "silent.log"
+    silent = invoke(
+        silent_log,
+        [sys.executable, "-c", "import sys; print('stdout'); print('stderr', file=sys.stderr)"],
+    )
+    assert silent.returncode == 0 and silent.stdout == b""
+    assert set(silent_log.read_text().splitlines()) == {"stdout", "stderr"}
 
     nonzero_log = root / "nonzero.log"
     nonzero = invoke(nonzero_log, [sys.executable, "-c", "raise SystemExit(7)"])

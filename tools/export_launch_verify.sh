@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GODOT_BIN="${GODOT_BIN:-/Applications/Godot.app/Contents/MacOS/Godot}"
 COMMAND_RUNNER="$ROOT_DIR/tools/export_command_runner.py"
+NEGATIVE_LOG_CONTRACT="$ROOT_DIR/tools/export_negative_log_contract.py"
 BUNDLE_MANIFEST_HELPER="$ROOT_DIR/tools/app_bundle_manifest.py"
 ARTIFACT_CONTRACT="$ROOT_DIR/tools/export_artifact_contract.py"
 PRESET="macOS Universal"
@@ -98,6 +99,7 @@ RELEASE_APP_MANIFEST="$LOG_DIR/release_app_bundle_manifest.jsonl"
 
 [[ -x "$GODOT_BIN" ]] || fail "Godot not found: $GODOT_BIN"
 [[ -f "$COMMAND_RUNNER" ]] || fail "export command runner not found: $COMMAND_RUNNER"
+[[ -f "$NEGATIVE_LOG_CONTRACT" ]] || fail "negative log contract helper not found: $NEGATIVE_LOG_CONTRACT"
 [[ -f "$BUNDLE_MANIFEST_HELPER" ]] || fail "app bundle manifest helper not found: $BUNDLE_MANIFEST_HELPER"
 [[ -f "$ARTIFACT_CONTRACT" ]] || fail "export artifact contract helper not found: $ARTIFACT_CONTRACT"
 python3 "$ARTIFACT_CONTRACT" --self-test || fail "export artifact contract self-test failed"
@@ -179,7 +181,7 @@ mkdir -p "$NEGATIVE_HOME"
 NEGATIVE_ACTUAL_USER_DIR="$NEGATIVE_HOME/Library/Application Support/tsuri_quest_umi"
 NEGATIVE_EXPECTED_USER_DIR="$NEGATIVE_HOME/expected_mismatch/tsuri_quest_umi"
 set +e
-HOME="$NEGATIVE_HOME" run_export_command "$SMOKE_TIMEOUT_SECONDS" "$LOG_DIR/user_dir_mismatch.log" yes \
+HOME="$NEGATIVE_HOME" run_export_command "$SMOKE_TIMEOUT_SECONDS" "$LOG_DIR/user_dir_mismatch.log" no \
 	"$EXECUTABLE" --headless -- \
 	--tsuri-export-smoke=create "--tsuri-expected-user-dir=$NEGATIVE_EXPECTED_USER_DIR"
 NEGATIVE_RC=$?
@@ -190,6 +192,10 @@ if [[ "$NEGATIVE_RC" -eq 124 ]]; then
 fi
 [[ "$NEGATIVE_RC" -ne 0 ]] || fail "user-data mismatch smoke unexpectedly succeeded"
 grep -q 'EXPORT_LAUNCH_PREFLIGHT_FAILED' "$LOG_DIR/user_dir_mismatch.log" || fail "user-data mismatch did not fail in preflight"
+python3 "$NEGATIVE_LOG_CONTRACT" \
+	--log "$LOG_DIR/user_dir_mismatch.log" \
+	--expected-error "ERROR: EXPORT_LAUNCH_PREFLIGHT_FAILED: phase=create expected=$NEGATIVE_EXPECTED_USER_DIR actual=$NEGATIVE_ACTUAL_USER_DIR" \
+	|| fail "user-data mismatch log contract failed"
 if [[ -d "$NEGATIVE_ACTUAL_USER_DIR" ]] && find "$NEGATIVE_ACTUAL_USER_DIR" -type f \( \
 	-name 'namespace_migration_v1.json' -o -name 'namespace_migration_v1.json.tmp' -o \
 	-name 'tsuri_quest_save.json' -o -name 'tsuri_quest_save.json.bak' -o \
@@ -202,7 +208,7 @@ fi
 rm -rf "$NEGATIVE_HOME"
 mkdir -p "$NEGATIVE_HOME"
 set +e
-HOME="$NEGATIVE_HOME" run_export_command "$SMOKE_TIMEOUT_SECONDS" "$LOG_DIR/unknown_phase.log" yes \
+HOME="$NEGATIVE_HOME" run_export_command "$SMOKE_TIMEOUT_SECONDS" "$LOG_DIR/unknown_phase.log" no \
 	"$EXECUTABLE" --headless -- \
 	--tsuri-export-smoke=unknown "--tsuri-expected-user-dir=$NEGATIVE_ACTUAL_USER_DIR"
 UNKNOWN_RC=$?
@@ -213,6 +219,10 @@ if [[ "$UNKNOWN_RC" -eq 124 ]]; then
 fi
 [[ "$UNKNOWN_RC" -ne 0 ]] || fail "unknown phase smoke unexpectedly succeeded"
 grep -q 'EXPORT_LAUNCH_PREFLIGHT_FAILED: phase=unknown' "$LOG_DIR/unknown_phase.log" || fail "unknown phase did not fail in preflight"
+python3 "$NEGATIVE_LOG_CONTRACT" \
+	--log "$LOG_DIR/unknown_phase.log" \
+	--expected-error "ERROR: EXPORT_LAUNCH_PREFLIGHT_FAILED: phase=unknown expected=$NEGATIVE_ACTUAL_USER_DIR actual=$NEGATIVE_ACTUAL_USER_DIR" \
+	|| fail "unknown phase log contract failed"
 if [[ -d "$NEGATIVE_ACTUAL_USER_DIR" ]] && find "$NEGATIVE_ACTUAL_USER_DIR" -type f \( \
 	-name 'namespace_migration_v1.json' -o -name 'namespace_migration_v1.json.tmp' -o \
 	-name 'tsuri_quest_save.json' -o -name 'tsuri_quest_save.json.bak' -o \

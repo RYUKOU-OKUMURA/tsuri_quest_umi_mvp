@@ -502,6 +502,9 @@ with tempfile.TemporaryDirectory() as temporary:
     export_log = root / "export.log"
     export_log.write_text(f"ERROR: forced\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
     must_fail("export未説明ERROR", lambda: validate_export_run_log(export_log, artifact_log, "4.7", "4.7", template))
+    preflight_error = "ERROR: EXPORT_LAUNCH_PREFLIGHT_FAILED: phase=create expected=/tmp/expected actual=/tmp/actual"
+    export_log.write_text(f"{preflight_error}\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
+    must_fail("export負fixtureERRORの集約混入", lambda: validate_export_run_log(export_log, artifact_log, "4.7", "4.7", template))
     export_log.write_text(f"{resource_error}\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
     assert validate_export_run_log(export_log, artifact_log, "4.7", "4.7", template)["warnings"]["unexplained"] == []
     export_log.write_text(f"WARNING: 2 ObjectDB instances were leaked at exit (run with `--verbose` for details).\nGodot: 4.7\nTemplate: 4.7 ({template})\nArtifact hashes: {artifact_log}\nexport_launch_verify: PASS\n")
