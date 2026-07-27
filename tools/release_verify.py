@@ -35,9 +35,11 @@ EXPLAINED_ERROR_RULES = {
     "validation": [(re.compile(r"^ERROR: Could not create ObjectDB Snapshots directory:"), "headless editorの任意snapshot保存失敗")],
 }
 VALIDATION_ERROR_SCOPE = "tools/validate_project.sh"
+SAVE_SYSTEM_ERROR_SCOPE = "tools/save_system_verify.sh"
 EXPORT_ERROR_SCOPE = "tools/export_launch_verify.sh"
 EXPLAINED_ERROR_SCOPE_RULES = {
     ("validation", VALIDATION_ERROR_SCOPE): [RESOURCE_STILL_IN_USE_RULE],
+    ("save_system", SAVE_SYSTEM_ERROR_SCOPE): [RESOURCE_STILL_IN_USE_RULE],
     ("export_evidence", EXPORT_ERROR_SCOPE): [RESOURCE_STILL_IN_USE_RULE],
     ("direct_scene", "tools/fishing_harbor_return_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
     ("direct_scene", "tools/fishing_spot_select_smoke.tscn"): [RESOURCE_STILL_IN_USE_RULE],
@@ -60,7 +62,7 @@ EXPLAINED_WARNING_RULES = {
         (re.compile(r"^WARNING: (?:新しい版で作られたセーブのため、対応する新しい版で開いてください。|旧版セーブの移行を完了できなかったため、セーブの読み書きを停止しました。ゲームを再起動してください。|移行markerのない一時コピーがあるため、移行を停止します。|旧namespace移行markerが不正なため、移行を停止します。|セーブデータが壊れていたため、バックアップから復元します。|セーブデータとバックアップが壊れているため、読み込めませんでした。原本は変更していません。|セーブファイルの差し替えに失敗しました（コード: 20）。|進行データがセーブ可能な範囲を超えたため、原本を変更せず保存を中止しました。|セーブ用の一時ファイルを開けませんでした。|セーブデータを書き込めませんでした。|セーブのバックアップ作成に失敗しました（コード: 20）。|選択した難易度が見つからないため、セーブを初期化できませんでした。)$"), "save verifierの意図的な移行・破損・I/O失敗fixture"),
     ],
 }
-SAVE_SYSTEM_WARNING_SCOPE = "tools/save_system_verify.sh"
+SAVE_SYSTEM_WARNING_SCOPE = SAVE_SYSTEM_ERROR_SCOPE
 EXPLAINED_WARNING_SCOPE_RULES = {
     ("direct_scene", "tools/main_navigation_smoke.tscn"): [
         (re.compile(r"^WARNING: 未知の画面IDです: unknown_screen$"), "main navigation smokeの未知route拒否fixture"),
@@ -206,6 +208,8 @@ def warning_scope_for(context: str, test: str | None) -> str | None:
 def error_scope_for(context: str, test: str | None) -> str | None:
     if context == "validation":
         return VALIDATION_ERROR_SCOPE
+    if context == "save_system":
+        return SAVE_SYSTEM_ERROR_SCOPE
     if context == "export_evidence":
         return EXPORT_ERROR_SCOPE
     return test
