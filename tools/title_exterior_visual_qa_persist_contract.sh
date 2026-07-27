@@ -35,10 +35,15 @@ tracked_paths+=(
 )
 real_worktree="$fixture_root/real_worktree"
 real_persist_pid=""
+real_launcher_pid=""
 cleanup() {
   if [[ -n "$real_persist_pid" ]] && kill -0 "$real_persist_pid" 2>/dev/null; then
     kill -KILL "$real_persist_pid" 2>/dev/null || true
     wait "$real_persist_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$real_launcher_pid" ]] && kill -0 "$real_launcher_pid" 2>/dev/null; then
+    kill -KILL "$real_launcher_pid" 2>/dev/null || true
+    wait "$real_launcher_pid" 2>/dev/null || true
   fi
   if [[ -d "$real_worktree" ]]; then
     git -C "$ROOT" worktree remove --force "$real_worktree" >/dev/null 2>&1 || true
@@ -290,6 +295,19 @@ fi
 cp "$TSURI_REAL_CAPTURE_SOURCE" "$TSURI_TITLE_PREVIEW_OUT"
 REAL_FAKE_GODOT
 chmod +x "$real_fake_godot"
+real_launcher="$fixture_root/real_launcher.py"
+cat >"$real_launcher" <<'REAL_LAUNCHER'
+from pathlib import Path
+import subprocess
+import sys
+
+script, pid_path, status_path, log_path = map(Path, sys.argv[1:])
+with log_path.open("w", encoding="utf-8") as log:
+    child = subprocess.Popen([str(script)], stdout=log, stderr=subprocess.STDOUT)
+    pid_path.write_text(str(child.pid) + "\n", encoding="utf-8")
+    return_code = child.wait(timeout=20)
+status_path.write_text(str(return_code) + "\n", encoding="utf-8")
+REAL_LAUNCHER
 real_source_png="$real_worktree/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
 snapshot_real_process_tree() {
   local root_pid="$1" output="$2" parent child start command seen_pid
@@ -361,6 +379,9 @@ for real_iteration in 1 2 3; do
     shasum -a 256 "$target"
   done >"$real_hashes_before"
   : >"$real_gate"
+  real_pid_file="$fixture_root/real_persist_pid_${real_iteration}"
+  real_status_file="$fixture_root/real_persist_status_${real_iteration}"
+  rm -f "$real_pid_file" "$real_status_file"
   set +e
   GODOT_BIN="$real_fake_godot" \
   TSURI_REAL_CAPTURE_SOURCE="$real_source_png" \
@@ -372,10 +393,10 @@ for real_iteration in 1 2 3; do
   TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$real_lock_trace" \
   TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$real_marker" \
   TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE="$real_gate" \
-  "$real_worktree/tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/real_wrapper_${real_iteration}.log" 2>&1 &
-  real_persist_pid=$!
+  python3 "$real_launcher" "$real_worktree/tools/title_exterior_visual_qa_persist.sh" "$real_pid_file" "$real_status_file" "$fixture_root/real_wrapper_${real_iteration}.log" &
+  real_launcher_pid=$!
   for _attempt in $(seq 1 300); do
-    [[ -s "$real_marker" ]] && break
+    [[ -s "$real_marker" && -s "$real_pid_file" ]] && break
     sleep 0.05
   done
   [[ -s "$real_marker" ]] || {
@@ -383,6 +404,8 @@ for real_iteration in 1 2 3; do
     echo "real same-state transaction pause was not reached on iteration $real_iteration" >&2
     exit 1
   }
+  real_persist_pid="$(<"$real_pid_file")"
+  [[ "$real_persist_pid" =~ ^[0-9]+$ ]] || { echo "real launcher did not report a wrapper PID" >&2; exit 1; }
   real_same_state_pid="$(<"$real_marker")"
   [[ "$real_same_state_pid" =~ ^[0-9]+$ ]] || { echo "real pause marker did not contain a PID" >&2; exit 1; }
   real_same_state_start="$(ps -o lstart= -p "$real_same_state_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
@@ -403,18 +426,49 @@ for real_iteration in 1 2 3; do
   real_wrapper_start="$(ps -o lstart= -p "$real_persist_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
   real_wrapper_command="$(ps -o command= -p "$real_persist_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
   [[ -n "$real_wrapper_start" && -n "$real_wrapper_command" ]] || { echo "real persist wrapper identity unavailable" >&2; exit 1; }
+  real_term_sent=0
   for term_index in 1 2 3; do
+    if ! kill -0 "$real_persist_pid" 2>/dev/null; then
+      break
+    fi
     assert_real_wrapper_identity "$real_persist_pid" "$real_wrapper_start" "$real_wrapper_command" || { echo "wrapper identity changed before TERM $term_index" >&2; exit 1; }
     kill -TERM "$real_persist_pid" 2>/dev/null || true
+    real_term_sent=$((real_term_sent + 1))
     sleep 0.05
   done
-  real_status=0
-  wait "$real_persist_pid" || real_status=$?
+  [[ "$real_term_sent" -ge 1 && "$real_term_sent" -le 3 ]] || { echo "real persist TERM fixture sent no identity-verified TERM" >&2; exit 1; }
+  real_exit_observed=0
+  for _attempt in $(seq 1 300); do
+    if [[ -s "$real_status_file" ]]; then
+      real_exit_observed=1
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ "$real_exit_observed" != "1" ]]; then
+    echo "real persist TERM fixture exceeded bounded 15s wait" >&2
+    if assert_real_wrapper_identity "$real_persist_pid" "$real_wrapper_start" "$real_wrapper_command"; then
+      kill -KILL "$real_persist_pid" 2>/dev/null || true
+    fi
+  fi
+  real_status=""
+  [[ -s "$real_status_file" ]] && real_status="$(<"$real_status_file")"
   set -e
   real_persist_pid=""
+  [[ "$real_exit_observed" == "1" ]] || { echo "real persist TERM fixture required forced cleanup" >&2; exit 1; }
   [[ "$real_status" == "143" ]] || { echo "real persist TERM fixture expected rc143, got $real_status" >&2; exit 1; }
   ! rg -q 'could not verify' "$fixture_root/real_wrapper_${real_iteration}.log" || { echo "real persist log reports identity cleanup failure" >&2; exit 1; }
   assert_real_process_snapshot_gone "$real_process_snapshot"
+  for _attempt in $(seq 1 40); do
+    kill -0 "$real_launcher_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if kill -0 "$real_launcher_pid" 2>/dev/null; then
+    kill -KILL "$real_launcher_pid" 2>/dev/null || true
+    echo "real launcher did not exit after bounded wrapper status" >&2
+    exit 1
+  fi
+  wait "$real_launcher_pid" 2>/dev/null || true
   [[ ! -e "$real_gate" ]] || unlink "$real_gate"
   for _attempt in $(seq 1 20); do
     [[ ! -e "$real_marker" ]] && break
