@@ -281,15 +281,37 @@ kill_verified_managed_processes() {
 	done
 }
 
-managed_process_tree_alive() {
-	local index pid
+managed_process_identity_state() {
+	local index="$1" pid
+	pid="${managed_snapshot_pids[$index]}"
+	if ! kill -0 "$pid" 2>/dev/null; then
+		return 1
+	fi
+	if snapshot_process_identity_is_owned "$index"; then
+		return 0
+	fi
+	return 2
+}
+
+# 0=verified alive, 1=all gone, 2=live but identity unverifiable.  The third
+# state is deliberately not treated as gone: cleanup must fail closed and
+# preserve recovery material rather than silently leaving an unknown process.
+managed_process_tree_state() {
+	local index identity_state saw_verified=1
 	for index in "${!managed_snapshot_pids[@]}"; do
-		pid="${managed_snapshot_pids[$index]}"
-		if kill -0 "$pid" 2>/dev/null && snapshot_process_identity_is_owned "$index"; then
-			return 0
+		if managed_process_identity_state "$index"; then
+			saw_verified=0
+		else
+			identity_state=$?
+			[[ "$identity_state" == "1" ]] || return 2
 		fi
 	done
+	[[ "$saw_verified" == "0" ]] && return 0
 	return 1
+}
+
+managed_process_tree_alive() {
+	managed_process_tree_state
 }
 
 clear_managed_child_state() {
@@ -306,36 +328,71 @@ clear_managed_child_state() {
 }
 
 terminate_managed_child() {
-	local attempt
+	local attempt state
 	if [[ -z "$managed_child_pid" ]]; then
 		return 0
 	fi
 	# Send one TERM to the outer runner only. Its runner owns the child session
 	# and must perform the inner TERM->grace->KILL/reap sequence itself.
 	collect_managed_descendants
-	if kill -0 "$managed_child_pid" 2>/dev/null && snapshot_process_identity_is_owned 0; then
+	if [[ "${TSURI_TITLE_EXTERIOR_TEST_FORCE_IDENTITY_MISMATCH:-0}" == "1" && "${#managed_snapshot_starts[@]}" -gt 0 ]]; then
+		managed_snapshot_starts[0]="forced-unverified-start-identity"
+	fi
+	if managed_process_identity_state 0; then
 		kill -TERM "$managed_child_pid" 2>/dev/null || true
 	else
+		state=$?
+		if [[ "$state" == "2" ]]; then
+			echo "persist cleanup found a live outer runner with an unverifiable identity; preserving recovery state" >&2
+			return 1
+		fi
 		echo "persist cleanup skipped TERM for an unverified or already-exited outer runner" >&2
 	fi
 	# inner same-state/boot runners each have a 1s grace plus their KILL/reap
 	# window. The outer runner therefore gets 4s, and this wrapper waits 6s
 	# before its own fallback KILL so the nested process groups can settle.
 	for attempt in $(seq 1 "$PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS"); do
-		if ! managed_process_tree_alive; then
-			break
+		if managed_process_tree_state; then
+			state=0
+		else
+			state=$?
 		fi
+		[[ "$state" == "0" ]] || break
 		sleep 0.05
 	done
+	if managed_process_tree_state; then
+		state=0
+	else
+		state=$?
+	fi
+	if [[ "$state" == "2" ]]; then
+		echo "persist cleanup found a live process with an unverifiable identity; refusing fallback kill" >&2
+		return 1
+	fi
 	kill_verified_managed_processes
-	wait "$managed_child_pid" 2>/dev/null || true
+	if kill -0 "$managed_child_pid" 2>/dev/null; then
+		wait "$managed_child_pid" 2>/dev/null || true
+	fi
 	for attempt in $(seq 1 40); do
-		managed_process_tree_alive || break
+		if managed_process_tree_state; then
+			state=0
+		else
+			state=$?
+		fi
+		[[ "$state" == "0" ]] || break
 		sleep 0.05
 	done
-	if managed_process_tree_alive; then
+	if managed_process_tree_state; then
+		state=0
+	else
+		state=$?
+	fi
+	if [[ "$state" == "2" ]]; then
 		echo "persist cleanup could not verify all owned process identities were gone" >&2
-		clear_managed_child_state
+		return 1
+	fi
+	if [[ "$state" == "0" ]]; then
+		echo "persist cleanup could not reap all verified owned processes" >&2
 		return 1
 	fi
 	clear_managed_child_state
@@ -386,7 +443,12 @@ if [[ "${1:-}" == "--pid-reuse-negative" ]]; then
 	reuse_marker="$(mktemp "$reuse_test_dir/tsuri_title_persist_pid_reuse_marker.XXXXXX")"
 	reuse_pid_file="$(mktemp "$reuse_test_dir/tsuri_title_persist_pid_reuse_pid.XXXXXX")"
 	reuse_script="$(mktemp "$reuse_test_dir/tsuri_title_persist_pid_reuse_script.XXXXXX")"
-	reuse_identity_ready="$reuse_test_dir/tsuri_title_persist_pid_reuse_identity_ready"
+	reuse_test_dir_canonical="$(cd "$reuse_test_dir" && pwd -P)"
+	reuse_identity_ready="$reuse_test_dir_canonical/.${reuse_script##*/}.identity_ready"
+	reuse_identity_ready_created=0
+	reuse_identity_ready_inode=""
+	reuse_identity_ready_owner=""
+	reuse_identity_ready_pending=""
 	reuse_python_executable="$(python3 -c 'import sys; print(sys.executable)')"
 	[[ -x "$reuse_python_executable" ]] || {
 		echo "PID reuse fixture Python executable is unavailable" >&2
@@ -398,6 +460,13 @@ if [[ "${1:-}" == "--pid-reuse-negative" ]]; then
 	reuse_child_group=""
 	reuse_child_parent=""
 	reuse_early_term="${TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM:-0}"
+	if [[ "${TSURI_TITLE_EXTERIOR_PID_REUSE_PREEXISTING_GATE:-0}" == "regular" ]]; then
+		printf 'preexisting gate fixture\n' >"$reuse_identity_ready"
+	elif [[ "${TSURI_TITLE_EXTERIOR_PID_REUSE_PREEXISTING_GATE:-0}" == "symlink" ]]; then
+		reuse_gate_target="$reuse_test_dir_canonical/preexisting_gate_target"
+		printf 'preexisting gate target\n' >"$reuse_gate_target"
+		ln -s "$reuse_gate_target" "$reuse_identity_ready"
+	fi
 	cat >"$reuse_script" <<'PY'
 import os
 import signal
@@ -444,8 +513,20 @@ PY
 			fi
 		fi
 		if [[ "$cleanup_failed" == "0" ]]; then
-			for reuse_tmp in "$reuse_marker" "$reuse_pid_file" "$reuse_script" "$reuse_identity_ready"; do
-				[[ -e "$reuse_tmp" && ! -L "$reuse_tmp" ]] && unlink "$reuse_tmp"
+			for reuse_tmp in "$reuse_marker" "$reuse_pid_file" "$reuse_script"; do
+				if [[ "$reuse_tmp" != "$reuse_identity_ready" && -e "$reuse_tmp" && ! -L "$reuse_tmp" ]]; then
+					unlink "$reuse_tmp"
+				fi
+			 done
+			for reuse_gate in "$reuse_identity_ready" "$reuse_identity_ready_pending"; do
+				if [[ "$reuse_identity_ready_created" == "1" && -n "$reuse_gate" && -f "$reuse_gate" && ! -L "$reuse_gate" ]]; then
+					current_gate_parent="$(cd "${reuse_gate%/*}" && pwd -P 2>/dev/null || true)"
+					current_gate_inode="$(stat -f '%i' "$reuse_gate" 2>/dev/null || true)"
+					current_gate_owner="$(stat -f '%Su' "$reuse_gate" 2>/dev/null || true)"
+					if [[ "$current_gate_parent" == "$reuse_test_dir_canonical" && "$current_gate_inode" == "$reuse_identity_ready_inode" && "$current_gate_owner" == "$reuse_identity_ready_owner" && "$current_gate_owner" == "$(id -un)" ]]; then
+						unlink "$reuse_gate"
+					fi
+				fi
 			done
 		else
 			exit_status=125
@@ -456,6 +537,10 @@ PY
 	trap cleanup_pid_reuse_fixture EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
+	if [[ "$reuse_early_term" == "1" && ( -e "$reuse_identity_ready" || -L "$reuse_identity_ready" ) ]]; then
+		echo "PID reuse identity gate was pre-existing; refusing to adopt or remove it" >&2
+		exit 125
+	fi
 	# Hold signals during the only unsafe window: before the direct child has
 	# a complete PID/start/command/pgid/ppid snapshot.
 	trap '' INT TERM
@@ -476,10 +561,15 @@ PY
 			echo "PID reuse identity gate unexpectedly exists before snapshot" >&2
 			exit 125
 		}
-		if ! (set -C; : >"$reuse_identity_ready") 2>/dev/null; then
-			echo "PID reuse identity gate could not be published atomically" >&2
+		reuse_identity_ready_pending="$(mktemp "$reuse_test_dir_canonical/.${reuse_script##*/}.identity_ready_pending.XXXXXX")"
+		reuse_identity_ready_inode="$(stat -f '%i' "$reuse_identity_ready_pending")"
+		reuse_identity_ready_owner="$(stat -f '%Su' "$reuse_identity_ready_pending")"
+		reuse_identity_ready_created=1
+		if ! ln "$reuse_identity_ready_pending" "$reuse_identity_ready" 2>/dev/null; then
+			echo "PID reuse identity gate could not be published exclusively" >&2
 			exit 125
 		fi
+		unlink "$reuse_identity_ready_pending"
 		while kill -0 "$reuse_child_pid" 2>/dev/null; do sleep 0.05; done
 		echo "PID reuse identity negative early TERM unexpectedly returned" >&2
 		exit 1
@@ -525,33 +615,123 @@ PY
 	exit 0
 fi
 
+if [[ "${1:-}" == "--identity-mismatch-negative" ]]; then
+	identity_test_root="${TSURI_TITLE_EXTERIOR_IDENTITY_MISMATCH_TEST_DIR:-$(mktemp -d /private/tmp/tsuri_title_exterior_identity_mismatch.XXXXXX)}"
+	[[ -d "$identity_test_root" && ! -L "$identity_test_root" ]] || {
+		echo "identity mismatch fixture root must be a physical directory: $identity_test_root" >&2
+		exit 125
+	}
+	identity_recovery_root="$identity_test_root/recovery"
+	mkdir -p "$identity_recovery_root"
+	identity_child_log="$identity_recovery_root/child.log"
+	identity_backup_marker="$identity_recovery_root/backup.marker"
+	printf 'child diagnostic retained\n' >"$identity_child_log"
+	printf 'recovery backup retained\n' >"$identity_backup_marker"
+	identity_test_child_pid=""
+	identity_test_child_start=""
+	identity_test_child_command=""
+	identity_test_child_group=""
+	identity_test_child_parent=""
+	cleanup_identity_mismatch_fixture() {
+		local exit_status="$?" current_parent current_start current_command current_group
+		trap - EXIT
+		trap '' INT TERM
+		set +e
+		if [[ -n "$identity_test_child_pid" ]] && kill -0 "$identity_test_child_pid" 2>/dev/null; then
+			current_parent="$(process_parent_id "$identity_test_child_pid")"
+			current_start="$(process_start_identity "$identity_test_child_pid")"
+			current_command="$(process_command_identity "$identity_test_child_pid")"
+			current_group="$(process_group_id "$identity_test_child_pid")"
+			if [[ "$current_start" == "$identity_test_child_start" && "$current_command" == "$identity_test_child_command" && "$current_group" == "$identity_test_child_group" && ("$current_parent" == "$identity_test_child_parent" || "$current_parent" == "1") ]]; then
+				kill -KILL "$identity_test_child_pid" 2>/dev/null || true
+				wait "$identity_test_child_pid" 2>/dev/null || true
+			else
+				echo "identity mismatch fixture cleanup refused an unverified child" >&2
+				exit_status=125
+			fi
+		fi
+		exit "$exit_status"
+	}
+	trap cleanup_identity_mismatch_fixture EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	managed_direct_root_fixture=1
+	/bin/sleep 60 &
+	managed_child_pid=$!
+	identity_test_child_pid="$managed_child_pid"
+	identity_test_child_start="$(process_start_identity "$managed_child_pid")"
+	identity_test_child_command="$(process_command_identity "$managed_child_pid")"
+	identity_test_child_group="$(process_group_id "$managed_child_pid")"
+	identity_test_child_parent="$(process_parent_id "$managed_child_pid")"
+	managed_child_log="$identity_child_log"
+	collect_managed_descendants
+	[[ "${#managed_snapshot_pids[@]}" == "1" && "${managed_snapshot_pids[0]}" == "$managed_child_pid" ]] || {
+		echo "identity mismatch fixture could not snapshot direct child" >&2
+		exit 125
+	}
+	identity_saved_start="${managed_snapshot_starts[0]}"
+	managed_snapshot_starts[0]="forced-unverified-start-identity"
+	export TSURI_TITLE_EXTERIOR_TEST_FORCE_IDENTITY_MISMATCH=1
+	if terminate_managed_child; then
+		echo "identity mismatch fixture unexpectedly reported cleanup success" >&2
+		exit 1
+	fi
+	unset TSURI_TITLE_EXTERIOR_TEST_FORCE_IDENTITY_MISMATCH
+	kill -0 "$identity_test_child_pid" 2>/dev/null || {
+		echo "identity mismatch fixture did not preserve the live unverified process" >&2
+		exit 1
+	}
+	[[ -s "$identity_child_log" && -s "$identity_backup_marker" ]] || {
+		echo "identity mismatch fixture did not preserve recovery diagnostics" >&2
+		exit 1
+	}
+	printf 'live identity mismatch refused kill\n' >"$identity_recovery_root/observed.marker"
+	managed_snapshot_starts[0]="$identity_saved_start"
+	kill -KILL "$managed_child_pid" 2>/dev/null || true
+	wait "$managed_child_pid" 2>/dev/null || true
+	identity_test_child_pid=""
+	managed_child_log=""
+	clear_managed_child_state
+	managed_direct_root_fixture=0
+	trap - EXIT INT TERM
+	echo "title_exterior_visual_qa_persist: identity mismatch tri-state refused cleanup (expected rc125)"
+	exit 125
+fi
+
 cleanup_persist_qa() {
 	local exit_status="$?"
-	local restore_failed=0
+	local restore_failed=0 process_cleanup_failed=0
 	trap - EXIT
 	trap '' INT TERM
 	set +e
 	if ! terminate_managed_child; then
 		exit_status=125
+		process_cleanup_failed=1
 	fi
-  if [[ -n "$boot_home" && -d "$boot_home" ]]; then
-    rm -rf "$boot_home"
-  fi
-  if [[ -n "$boot_output" && -e "$boot_output" ]]; then
-    unlink "$boot_output"
-  fi
-  if [[ -n "$boot_log" && -e "$boot_log" ]]; then
-    unlink "$boot_log"
-  fi
-	if [[ "$persist_committed" != "1" && "$persist_backup_ready" == "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
+	if [[ "$process_cleanup_failed" != "1" ]]; then
+		if [[ -n "$boot_home" && -d "$boot_home" ]]; then
+			rm -rf "$boot_home"
+		fi
+		if [[ -n "$boot_output" && -e "$boot_output" ]]; then
+			unlink "$boot_output"
+		fi
+		if [[ -n "$boot_log" && -e "$boot_log" ]]; then
+			unlink "$boot_log"
+		fi
+	else
+		echo "persist cleanup failed; preserving boot capture artifacts for diagnosis" >&2
+	fi
+	if [[ "$process_cleanup_failed" != "1" && "$persist_committed" != "1" && "$persist_backup_ready" == "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
 	    if ! restore_persist_evidence; then
 	      exit_status=125
 	      restore_failed=1
 	      echo "persist evidence restore failed; preserving recovery backup root: $persist_backup_root" >&2
 	    fi
 	fi
-	if [[ "$restore_failed" != "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
+	if [[ "$process_cleanup_failed" != "1" && "$restore_failed" != "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
 		find "$persist_backup_root" -depth -delete
+	elif [[ "$process_cleanup_failed" == "1" && -n "$persist_backup_root" && -d "$persist_backup_root" ]]; then
+		echo "persist cleanup failed; preserving recovery backup root: $persist_backup_root" >&2
 	fi
 	release_title_exterior_evidence_lock
 	trap - INT TERM
@@ -572,6 +752,12 @@ acquire_title_exterior_evidence_lock
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+assert_inherited_publish_lock() {
+	lock_matches_owner || {
+		echo "persist publish refused: inherited evidence lock owner/token is no longer valid" >&2
+		return 1
+	}
+}
 snapshot_persist_evidence
 run_managed python3 "$ROOT/tools/process_title_exterior_assets.py" --check
 run_managed "$ROOT/tools/title_exterior_same_state_capture.sh"
@@ -582,7 +768,9 @@ boot_output="/private/tmp/tsuri_title_exterior_boot_splash.${boot_suffix}.png"
 boot_log="/private/tmp/tsuri_title_exterior_boot_capture.${boot_suffix}.log"
 run_managed env TSURI_BOOT_CAPTURE_HOME="$boot_home" TSURI_BOOT_CAPTURE_OUTPUT="$boot_output" \
   "$ROOT/tools/title_exterior_boot_capture.sh"
+assert_inherited_publish_lock
 run_managed "$ROOT/tools/title_exterior_boot_publish.sh" \
   "$boot_output" "$ROOT/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png"
+assert_inherited_publish_lock
 run_managed python3 "$ROOT/tools/build_title_exterior_product_evidence.py" "$ROOT/docs/qa/evidence/title"
 persist_committed=1

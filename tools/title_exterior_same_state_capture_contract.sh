@@ -9,6 +9,7 @@ fake_godot="$fixture_root/fake_godot"
 evidence_dir="$mutation_worktree/docs/qa/evidence/title"
 fixture_png="$evidence_dir/2026-07-27_u04_before_normal.png"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
+source "$ROOT/tools/title_exterior_evidence_lock.sh"
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 tracked_paths=()
 for state in "${states[@]}"; do
@@ -192,6 +193,60 @@ set -e
 rg -q 'pause gate must be a regular non-symlink file' "$fixture_root/invalid_gate.log"
 unlink "$invalid_pause_gate_link"
 unlink "$invalid_pause_gate"
+
+# Late-writer negative: an inherited child must revalidate the owner/token
+# immediately before every publish move. Releasing the parent lock while the
+# child is paused must cause rollback and leave every target byte-identical.
+late_pause_marker="$fixture_root/late_pause_marker"
+late_pause_gate="$fixture_root/late_pause_gate"
+: >"$late_pause_gate"
+late_before_hashes="$fixture_root/late_before_hashes.txt"
+for target in "${tracked_paths[@]}"; do
+	shasum -a 256 "$target"
+done >"$late_before_hashes"
+acquire_title_exterior_evidence_lock
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+set +e
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
+TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$late_pause_marker" \
+TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE="$late_pause_gate" \
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/late_writer.log" 2>&1 &
+late_writer_pid=$!
+for _attempt in $(seq 1 300); do
+	if [[ -e "$late_pause_marker" ]]; then
+		break
+	fi
+	sleep 0.05
+done
+late_marker_ready=0
+[[ -e "$late_pause_marker" ]] && late_marker_ready=1
+release_title_exterior_evidence_lock
+[[ "$late_marker_ready" == "1" ]] || {
+	echo "late-writer fixture did not reach publish pause" >&2
+	release_title_exterior_evidence_lock
+	kill -KILL "$late_writer_pid" 2>/dev/null || true
+	wait "$late_writer_pid" 2>/dev/null || true
+	exit 1
+}
+unlink "$late_pause_gate"
+late_writer_status=0
+wait "$late_writer_pid" || late_writer_status=$?
+set -e
+[[ "$late_writer_status" != "0" ]] || {
+	echo "late-writer child unexpectedly published after parent lock release" >&2
+	exit 1
+}
+rg -q 'inherited evidence lock owner/token is no longer valid|publish refused' "$fixture_root/late_writer.log"
+for target in "${tracked_paths[@]}"; do
+	shasum -a 256 "$target"
+done >"$fixture_root/late_after_hashes.txt"
+cmp -s "$late_before_hashes" "$fixture_root/late_after_hashes.txt"
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || {
+	echo "late-writer fixture left evidence lock residue" >&2
+	exit 1
+}
 
 # Positive provenance fixture: run the real helper in a clean temporary
 # worktree, then inspect the manifest it actually emitted.

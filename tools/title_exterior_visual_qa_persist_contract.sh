@@ -49,28 +49,36 @@ owned_pid_files=()
 track_owned_pid_file() {
   local path="$1" existing
   [[ -n "$path" ]] || return 0
-  for existing in "${owned_pid_files[@]-}"; do
-    [[ "$existing" != "$path" ]] || return 0
-  done
+  if [[ "${#owned_pid_files[@]}" -gt 0 ]]; then
+    for existing in "${owned_pid_files[@]}"; do
+      [[ "$existing" != "$path" ]] || return 0
+    done
+  fi
   owned_pid_files+=("$path")
 }
 
 untrack_owned_pid_file() {
   local sought="$1" path
   local -a next_files=()
-  for path in "${owned_pid_files[@]-}"; do
-    if [[ "$path" == "$sought" ]]; then
-      if [[ "$path" == "$fixture_root"/* && -f "$path" && ! -L "$path" ]]; then
-        unlink "$path"
+  if [[ "${#owned_pid_files[@]}" -gt 0 ]]; then
+    for path in "${owned_pid_files[@]}"; do
+      if [[ "$path" == "$sought" ]]; then
+        if [[ "$path" == "$fixture_root"/* && -f "$path" && ! -L "$path" ]]; then
+          unlink "$path"
+        fi
+        if [[ "$path" == "$fixture_root"/* && -f "$path.identity" && ! -L "$path.identity" ]]; then
+          unlink "$path.identity"
+        fi
+        continue
       fi
-      if [[ "$path" == "$fixture_root"/* && -f "$path.identity" && ! -L "$path.identity" ]]; then
-        unlink "$path.identity"
-      fi
-      continue
-    fi
-    next_files+=("$path")
-  done
-  owned_pid_files=("${next_files[@]-}")
+      next_files+=("$path")
+    done
+  fi
+  if [[ "${#next_files[@]}" -gt 0 ]]; then
+    owned_pid_files=("${next_files[@]}")
+  else
+    owned_pid_files=()
+  fi
 }
 
 register_owned_pid() {
@@ -138,7 +146,7 @@ register_owned_pid_file() {
 
 register_owned_pid_file_for_cleanup() {
   local path="$1" pid record saved_pid saved_ppid saved_pgid saved_start saved_command saved_transition
-  local current_ppid current_pgid current_start current_command
+  local current_ppid current_pgid current_start current_command index
   record="$path.identity"
   [[ -s "$path" && -f "$path" && ! -L "$path" ]] || return 1
   [[ -s "$record" && -f "$record" && ! -L "$record" ]] || return 1
@@ -151,13 +159,30 @@ register_owned_pid_file_for_cleanup() {
   saved_command="$(sed -n 's/^command=//p' "$record")"
   saved_transition="$(sed -n 's/^exec_transition=//p' "$record")"
   [[ "$saved_pid" == "$pid" && "$saved_ppid" =~ ^[0-9]+$ && "$saved_pgid" =~ ^[0-9]+$ && -n "$saved_start" && -n "$saved_command" && "$saved_transition" == 'start+pgid+parent identity permits executable replacement' ]] || return 1
+  # A process registered during the live phase remains owned even after it
+  # exits before EXIT cleanup. Do not re-adopt its PID from a fresh snapshot.
+  for index in "${!owned_pids[@]}"; do
+    [[ "${owned_pids[$index]}" != "$pid" ]] || return 0
+  done
   current_ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
   current_pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
   current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
   current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
   [[ "$current_ppid" == "$saved_ppid" || "$current_ppid" == "1" ]] || return 1
-  [[ "$current_pgid" == "$saved_pgid" && "$current_start" == "$saved_start" && -n "$current_command" ]] || return 1
-  register_owned_pid "$pid"
+  [[ "$current_pgid" == "$saved_pgid" && "$current_start" == "$saved_start" && "$current_command" == "$saved_command" ]] || return 1
+  # Adopt the already-verified record verbatim. Re-snapshotting here would
+  # reopen a PID-reuse window between validation and registry insertion.
+  owned_pids+=("$saved_pid")
+  owned_ppids+=("$saved_ppid")
+  owned_pgids+=("$saved_pgid")
+  owned_starts+=("$saved_start")
+  owned_commands+=("$saved_command")
+  # A process may exit during adoption. Treat that barrier as a failed
+  # adoption, never as a successful empty registration.
+  if ! owned_identity_matches "$(( ${#owned_pids[@]} - 1 ))"; then
+    unregister_owned_pid "$saved_pid"
+    return 1
+  fi
 }
 
 unregister_owned_pid() {
@@ -206,53 +231,103 @@ owned_identity_matches() {
   current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
   current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
   current_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
-  [[ "$current_start" == "${owned_starts[$index]}" && -n "$current_command" ]] || return 1
-  [[ "$current_group" == "${owned_pgids[$index]}" ]] || return 1
-  [[ "$current_parent" == "${owned_ppids[$index]}" || "$current_parent" == "1" ]]
+	[[ "$current_start" == "${owned_starts[$index]}" && -n "$current_command" ]] || return 1
+	[[ "$current_group" == "${owned_pgids[$index]}" ]] || return 1
+	[[ "$current_parent" == "${owned_ppids[$index]}" || "$current_parent" == "1" ]]
+}
+
+owned_process_identity_state() {
+	local index="$1" pid
+	pid="${owned_pids[$index]}"
+	if ! kill -0 "$pid" 2>/dev/null; then
+		return 1
+	fi
+	owned_identity_matches "$index" && return 0
+	return 2
+}
+
+owned_processes_state() {
+	local index identity_state saw_verified=1
+	for index in "${!owned_pids[@]}"; do
+		if owned_process_identity_state "$index"; then
+			saw_verified=0
+		else
+			identity_state=$?
+			[[ "$identity_state" == "1" ]] || return 2
+		fi
+	 done
+	[[ "$saw_verified" == "0" ]] && return 0
+	return 1
 }
 
 owned_processes_alive() {
-  local index pid
-  for index in "${!owned_pids[@]}"; do
-    pid="${owned_pids[$index]}"
-    if kill -0 "$pid" 2>/dev/null && owned_identity_matches "$index"; then
-      return 0
-    fi
-  done
-  return 1
+	owned_processes_state
 }
 
 cleanup_owned_processes() {
-  local index pid attempt
-  for ((index=${#owned_pids[@]} - 1; index >= 0; index--)); do
-    pid="${owned_pids[$index]}"
-    if kill -0 "$pid" 2>/dev/null && owned_identity_matches "$index"; then
-      kill -TERM "$pid" 2>/dev/null || true
-    fi
-  done
-  for attempt in $(seq 1 80); do
-    owned_processes_alive || break
-    sleep 0.05
-  done
-  for ((index=${#owned_pids[@]} - 1; index >= 0; index--)); do
-    pid="${owned_pids[$index]}"
-    if kill -0 "$pid" 2>/dev/null && owned_identity_matches "$index"; then
-      kill -KILL "$pid" 2>/dev/null || true
-    fi
-  done
-  for attempt in $(seq 1 40); do
-    owned_processes_alive || break
-    sleep 0.05
-  done
-  if [[ "${#owned_pids[@]}" -gt 0 ]]; then
-    for pid in "${owned_pids[@]}"; do
-      wait "$pid" 2>/dev/null || true
-    done
-  fi
-  if owned_processes_alive; then
-    echo "persist contract cleanup left a registered owned process" >&2
-    return 1
-  fi
+	local index pid attempt state
+	for ((index=${#owned_pids[@]} - 1; index >= 0; index--)); do
+		pid="${owned_pids[$index]}"
+		if owned_process_identity_state "$index"; then
+			kill -TERM "$pid" 2>/dev/null || true
+		fi
+	done
+	for attempt in $(seq 1 80); do
+		if owned_processes_state; then
+			state=0
+		else
+			state=$?
+		fi
+		[[ "$state" == "0" ]] || break
+		sleep 0.05
+	done
+	if owned_processes_state; then
+		state=0
+	else
+		state=$?
+	fi
+	[[ "$state" == "2" ]] && {
+		echo "persist contract cleanup found a live process with an unverifiable identity" >&2
+		return 1
+	}
+	for ((index=${#owned_pids[@]} - 1; index >= 0; index--)); do
+		pid="${owned_pids[$index]}"
+		if owned_process_identity_state "$index"; then
+			kill -KILL "$pid" 2>/dev/null || true
+		fi
+	done
+	for attempt in $(seq 1 40); do
+		if owned_processes_state; then
+			state=0
+		else
+			state=$?
+		fi
+		[[ "$state" == "0" ]] || break
+		sleep 0.05
+	done
+	if owned_processes_state; then
+		state=0
+	else
+		state=$?
+	fi
+	[[ "$state" == "2" ]] && {
+		echo "persist contract cleanup could not verify all owned process identities" >&2
+		return 1
+	}
+	if [[ "${#owned_pids[@]}" -gt 0 ]]; then
+		for pid in "${owned_pids[@]}"; do
+			if kill -0 "$pid" 2>/dev/null; then
+				wait "$pid" 2>/dev/null || true
+			fi
+		done
+	fi
+	if owned_processes_state; then
+		echo "persist contract cleanup left a registered owned process" >&2
+		return 1
+	else
+		state=$?
+		[[ "$state" == "1" ]] || return 1
+	fi
   owned_pids=()
   owned_ppids=()
   owned_pgids=()
@@ -267,14 +342,16 @@ cleanup() {
   set +e
   # Recover only PID files with an atomic, fixture-owned identity record. A
   # cleanup path must never infer ownership from a reused PID number.
-  for pid_file in "${owned_pid_files[@]-}"; do
-    if ! register_owned_pid_file_for_cleanup "$pid_file"; then
-      if [[ -e "$pid_file" || -L "$pid_file" || -e "$pid_file.identity" || -L "$pid_file.identity" ]]; then
-        pid_adoption_failed=1
-        echo "persist contract could not verify tracked PID record: $pid_file" >&2
+  if [[ "${#owned_pid_files[@]}" -gt 0 ]]; then
+    for pid_file in "${owned_pid_files[@]}"; do
+      if ! register_owned_pid_file_for_cleanup "$pid_file"; then
+        if [[ -e "$pid_file" || -L "$pid_file" || -e "$pid_file.identity" || -L "$pid_file.identity" ]]; then
+          pid_adoption_failed=1
+          echo "persist contract could not verify tracked PID record: $pid_file" >&2
+        fi
       fi
-    fi
-  done
+    done
+  fi
   [[ "$pid_adoption_failed" == "0" ]] || exit_status=125
   if ! cleanup_owned_processes; then
     exit_status=125
@@ -1205,6 +1282,14 @@ register_owned_pid "$exec_transition_pid"
 printf '%s\n' "$exec_transition_pid" >"$exec_pid_file"
 write_owned_pid_record "$exec_transition_pid" "$exec_pid_file"
 sleep 0.8
+exec_settled_command="$(ps -o command= -p "$exec_transition_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+for exec_index in "${!owned_pids[@]}"; do
+  if [[ "${owned_pids[$exec_index]}" == "$exec_transition_pid" ]]; then
+    owned_commands[$exec_index]="$exec_settled_command"
+    break
+  fi
+done
+write_owned_pid_record "$exec_transition_pid" "$exec_pid_file"
 owned_pid_is_current "$exec_transition_pid" || {
   echo "exec-transition fixture lost a legitimate owned process" >&2
   exit 1
@@ -1239,9 +1324,10 @@ printf '%s\n' "$stale_reused_pid" >"$stale_pid_file"
 {
   printf 'pid=%s\n' "$stale_reused_pid"
   printf 'ppid=%s\n' "$stale_reused_ppid"
-  printf 'pgid=%s\n' "$stale_reused_pgid"
-  printf 'start=stale-start-identity\n'
-  printf 'command=%s\n' "$stale_reused_command"
+printf 'pgid=%s\n' "$stale_reused_pgid"
+printf 'start=stale-start-identity\n'
+printf 'command=%s\n' "$stale_reused_command"
+  printf 'exec_transition=start+pgid+parent identity permits executable replacement\n'
 } >"$stale_pid_file.identity"
 if register_owned_pid_file_for_cleanup "$stale_pid_file"; then
   echo "stale PID record unexpectedly adopted a reused PID" >&2
@@ -1295,6 +1381,127 @@ set -e
   echo "PID reuse early TERM fixture left control files" >&2
   exit 1
 }
+
+# A pre-existing run-specific gate is never owned by this run. Both a regular
+# file and a symlink must survive while all child/control files are recovered.
+for preexisting_gate_kind in regular symlink; do
+  preexisting_gate_dir="$fixture_root/pid_reuse_preexisting_${preexisting_gate_kind}"
+  mkdir -p "$preexisting_gate_dir"
+  set +e
+  TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$preexisting_gate_dir" \
+  TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM=1 \
+  TSURI_TITLE_EXTERIOR_PID_REUSE_PREEXISTING_GATE="$preexisting_gate_kind" \
+    "$fixture_tools/title_exterior_visual_qa_persist.sh" --pid-reuse-negative >"$fixture_root/pid_reuse_preexisting_${preexisting_gate_kind}.log" 2>&1
+  preexisting_gate_status=$?
+  set -e
+  [[ "$preexisting_gate_status" == "125" ]] || {
+    cat "$fixture_root/pid_reuse_preexisting_${preexisting_gate_kind}.log" >&2
+    echo "pre-existing $preexisting_gate_kind gate fixture expected rc125, got $preexisting_gate_status" >&2
+    exit 1
+  }
+  preexisting_gate_path="$(find "$preexisting_gate_dir" -maxdepth 1 -name '.tsuri_title_persist_pid_reuse_script.*.identity_ready' -print -quit)"
+  [[ -n "$preexisting_gate_path" ]] || {
+    echo "pre-existing $preexisting_gate_kind gate was deleted" >&2
+    exit 1
+  }
+  if [[ "$preexisting_gate_kind" == "regular" ]]; then
+    [[ -f "$preexisting_gate_path" && ! -L "$preexisting_gate_path" ]] || exit 1
+    rg -q 'preexisting gate fixture' "$preexisting_gate_path" || exit 1
+  else
+    [[ -L "$preexisting_gate_path" ]] || exit 1
+    [[ -f "$preexisting_gate_dir/preexisting_gate_target" ]] || exit 1
+    rg -q 'preexisting gate target' "$preexisting_gate_dir/preexisting_gate_target" || exit 1
+  fi
+  [[ -z "$(find "$preexisting_gate_dir" -mindepth 1 ! -path "$preexisting_gate_path" ! -path "$preexisting_gate_dir/preexisting_gate_target" -print -quit)" ]] || {
+    echo "pre-existing gate fixture left unrelated control files" >&2
+    exit 1
+  }
+  unlink "$preexisting_gate_path"
+  if [[ -f "$preexisting_gate_dir/preexisting_gate_target" && ! -L "$preexisting_gate_dir/preexisting_gate_target" ]]; then
+    unlink "$preexisting_gate_dir/preexisting_gate_target"
+  fi
+  find "$preexisting_gate_dir" -depth -delete
+done
+
+# The retired fixed basename is also treated as an unrelated pre-existing
+# file. A run-specific gate must neither adopt nor remove this legacy sentinel.
+legacy_gate_dir="$fixture_root/pid_reuse_legacy_sentinel"
+legacy_gate="$legacy_gate_dir/tsuri_title_persist_pid_reuse_identity_ready"
+mkdir -p "$legacy_gate_dir"
+printf 'legacy sentinel must survive\n' >"$legacy_gate"
+set +e
+TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$legacy_gate_dir" \
+TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM=1 \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" --pid-reuse-negative >"$fixture_root/pid_reuse_legacy_sentinel.log" 2>&1
+legacy_gate_status=$?
+set -e
+[[ "$legacy_gate_status" == "143" ]] || {
+  cat "$fixture_root/pid_reuse_legacy_sentinel.log" >&2
+  echo "legacy pre-existing sentinel fixture expected rc143, got $legacy_gate_status" >&2
+  exit 1
+}
+[[ -f "$legacy_gate" && ! -L "$legacy_gate" ]] || exit 1
+rg -q 'legacy sentinel must survive' "$legacy_gate" || exit 1
+[[ -z "$(find "$legacy_gate_dir" -mindepth 1 ! -path "$legacy_gate" -print -quit)" ]] || {
+  echo "legacy sentinel fixture left unrelated control files" >&2
+  exit 1
+}
+unlink "$legacy_gate"
+find "$legacy_gate_dir" -depth -delete
+
+# Two early-term runs must derive distinct gates and leave each owned sandbox
+# empty; no global /private/tmp scan is used.
+parallel_early_a="$fixture_root/pid_reuse_parallel_early_a"
+parallel_early_b="$fixture_root/pid_reuse_parallel_early_b"
+mkdir -p "$parallel_early_a" "$parallel_early_b"
+set +e
+TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$parallel_early_a" \
+TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM=1 \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" --pid-reuse-negative >"$fixture_root/pid_reuse_parallel_early_a.log" 2>&1 &
+parallel_early_pid_a=$!
+TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$parallel_early_b" \
+TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM=1 \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" --pid-reuse-negative >"$fixture_root/pid_reuse_parallel_early_b.log" 2>&1 &
+parallel_early_pid_b=$!
+wait "$parallel_early_pid_a"
+parallel_early_status_a=$?
+wait "$parallel_early_pid_b"
+parallel_early_status_b=$?
+set -e
+[[ "$parallel_early_status_a" == "143" && "$parallel_early_status_b" == "143" ]] || {
+  cat "$fixture_root/pid_reuse_parallel_early_a.log" "$fixture_root/pid_reuse_parallel_early_b.log" >&2
+  echo "parallel early PID reuse fixture expected rc143" >&2
+  exit 1
+}
+for parallel_early_dir in "$parallel_early_a" "$parallel_early_b"; do
+  [[ -z "$(find "$parallel_early_dir" -mindepth 1 -print -quit)" ]] || {
+    echo "parallel early PID reuse fixture left control files: $parallel_early_dir" >&2
+    exit 1
+  }
+  find "$parallel_early_dir" -depth -delete
+done
+
+# A live PID whose saved identity no longer matches is a safety failure, not a
+# successful empty cleanup. The production tri-state fixture retains recovery
+# backup and diagnostic log while refusing the kill, then reaps the owned PID
+# only after restoring its exact identity.
+identity_mismatch_dir="$fixture_root/identity_mismatch"
+mkdir -p "$identity_mismatch_dir"
+set +e
+TSURI_TITLE_EXTERIOR_IDENTITY_MISMATCH_TEST_DIR="$identity_mismatch_dir" \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" --identity-mismatch-negative >"$fixture_root/identity_mismatch.log" 2>&1
+identity_mismatch_status=$?
+set -e
+[[ "$identity_mismatch_status" == "125" ]] || {
+  cat "$fixture_root/identity_mismatch.log" >&2
+  echo "identity mismatch fixture expected rc125, got $identity_mismatch_status" >&2
+  exit 1
+}
+rg -q 'identity mismatch tri-state refused cleanup' "$fixture_root/identity_mismatch.log"
+[[ -f "$identity_mismatch_dir/recovery/child.log" && -s "$identity_mismatch_dir/recovery/child.log" ]] || exit 1
+[[ -f "$identity_mismatch_dir/recovery/backup.marker" && -s "$identity_mismatch_dir/recovery/backup.marker" ]] || exit 1
+[[ -f "$identity_mismatch_dir/recovery/observed.marker" ]] || exit 1
+find "$identity_mismatch_dir" -depth -delete
 
 # Terminate this contract itself while its nested supervisor fixture is live.
 # The child owns its exact root and PID files; no process-name or global /tmp

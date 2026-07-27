@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/tools/title_exterior_evidence_lock.sh"
+
+assert_inherited_lock_owner() {
+  if [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" || "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" == "1" ]]; then
+    lock_matches_owner || {
+      echo "boot publish refused: inherited evidence lock owner/token is no longer valid" >&2
+      return 1
+    }
+  fi
+}
+
+assert_inherited_lock_owner
+
 if [[ "$#" -ne 2 ]]; then
   echo "usage: title_exterior_boot_publish.sh <run-output> <tracked-target>" >&2
   exit 2
@@ -24,6 +38,7 @@ target_parent="$(cd "$target_parent" && pwd -P)"
 }
 [[ -f "$source_path" && ! -L "$source_path" ]] || { echo "source is not a regular file" >&2; exit 1; }
 [[ ! -L "$target_path" ]] || { echo "target symlink is forbidden" >&2; exit 1; }
+assert_inherited_lock_owner
 publish_tmp="$(mktemp "$target_parent/.title_exterior_boot_publish.XXXXXX")"
 cleanup_publish() {
   if [[ -e "$publish_tmp" ]]; then
@@ -32,6 +47,7 @@ cleanup_publish() {
 }
 trap cleanup_publish EXIT
 cp "$source_path" "$publish_tmp"
+assert_inherited_lock_owner
 mv -f "$publish_tmp" "$target_path"
 publish_tmp=""
 trap - EXIT

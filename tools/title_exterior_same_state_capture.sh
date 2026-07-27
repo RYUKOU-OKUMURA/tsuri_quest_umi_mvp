@@ -164,6 +164,13 @@ assert_clean_after_source() {
 	fi
 }
 
+assert_publish_lock_owner() {
+	if ! lock_matches_owner; then
+		echo "same-state publish refused: inherited evidence lock owner/token is no longer valid" >&2
+		return 1
+	fi
+}
+
 [[ -x "$GODOT_BIN" ]] || { echo "Godot not found: $GODOT_BIN" >&2; exit 1; }
 [[ -d "$transaction_parent" && ! -L "$transaction_parent" ]] || {
 	echo "same-state transaction parent must be a physical directory: $transaction_parent" >&2
@@ -298,6 +305,7 @@ if [[ -n "$pause_marker" ]]; then
 fi
 publish_move_count=0
 for target in "${transaction_targets[@]}"; do
+	assert_publish_lock_owner
 	mv -f "$transaction_root/stage/${target##*/}" "$target"
 	publish_move_count=$((publish_move_count + 1))
 	if [[ "${TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES:-}" == "$publish_move_count" ]]; then
