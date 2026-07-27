@@ -24,6 +24,12 @@ cleanup() {
       kill -KILL "$fake_pid" 2>/dev/null || true
     fi
   fi
+  # 起動待ち失敗でrunner自体を回収した場合も、suffixがこのfixture固有
+  # なので、runnerのtrapを通れなかったhelper/frameだけを回収する。
+  find /private/tmp -maxdepth 1 -depth -type d \
+    -name "tsuri_title_exterior_window_helper.${boot_suffix}.*" -delete
+  find /private/tmp -maxdepth 1 -depth -type d \
+    -name "tsuri_title_exterior_boot_frames.${boot_suffix}.*" -delete
   rm -rf "$fixture_root" "$boot_home"
 }
 trap cleanup EXIT
