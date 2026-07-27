@@ -273,6 +273,9 @@ func _ready() -> void:
 	var outer_counts: Dictionary = PlayerProgress.spot_caught_counts.get("outer_tide", {})
 	_expect(int(outer_counts.get("saba", 0)) == 1, "record_catch should store spot-specific catch counts")
 
+	_screen.queue_free()
+	await get_tree().process_frame
+
 	if _failed:
 		return
 	print("fishing_spot_select_smoke: ok")
