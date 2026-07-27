@@ -36,7 +36,9 @@ invalid_pause_marker=""
 invalid_pause_marker_preexisting=0
 invalid_pause_marker_inode=""
 invalid_pause_marker_owner=""
+invalid_pause_parent=""
 cleanup() {
+	local worktree_cleanup_failed=0
 	if [[ -e "$dirty_marker" ]]; then
 		unlink "$dirty_marker"
 	fi
@@ -47,16 +49,28 @@ cleanup() {
 			unlink "$invalid_pause_marker"
 		fi
 	fi
+	if [[ -n "$invalid_pause_parent" && -d "$invalid_pause_parent" && ! -L "$invalid_pause_parent" ]]; then
+		find "$invalid_pause_parent" -depth -delete
+	fi
 	if [[ -d "$provenance_worktree" ]]; then
-		git -C "$ROOT" worktree remove --force "$provenance_worktree" >/dev/null 2>&1 || true
+		if ! git -C "$ROOT" worktree remove --force "$provenance_worktree" >/dev/null 2>&1; then
+			worktree_cleanup_failed=1
+			echo "same-state contract could not remove provenance worktree; retaining fixture root: $provenance_worktree" >&2
+		fi
 	fi
 	for worktree in "$mutation_worktree" "$parallel_worktree_a" "$parallel_worktree_b"; do
 		if [[ -d "$worktree" ]]; then
-			git -C "$ROOT" worktree remove --force "$worktree" >/dev/null 2>&1 || true
+			if ! git -C "$ROOT" worktree remove --force "$worktree" >/dev/null 2>&1; then
+				worktree_cleanup_failed=1
+				echo "same-state contract could not remove fixture worktree; retaining fixture root: $worktree" >&2
+			fi
 		fi
 	done
-	if [[ -d "$fixture_root" ]]; then
+	if [[ "$worktree_cleanup_failed" == "0" && -d "$fixture_root" ]]; then
 		find "$fixture_root" -depth -delete
+	elif [[ "$worktree_cleanup_failed" == "1" ]]; then
+		echo "same-state contract fixture root retained for worktree recovery: $fixture_root" >&2
+		exit 125
 	fi
 }
 trap cleanup EXIT
@@ -124,7 +138,12 @@ unlink "$dirty_marker"
 # Pause hooks are test-only files, but an environment override must not be
 # able to truncate an arbitrary path or wait on a symlink. Both invalid forms
 # must fail before any evidence transaction is created.
-invalid_pause_marker="$ROOT/.title_exterior_invalid_pause_marker_${fixture_root##*/}"
+invalid_pause_parent="$(mktemp -d /private/var/tmp/tsuri_title_exterior_invalid_pause.XXXXXX)"
+[[ -d "$invalid_pause_parent" && ! -L "$invalid_pause_parent" ]] || {
+	echo "invalid pause marker parent is not a physical directory" >&2
+	exit 1
+}
+invalid_pause_marker="$invalid_pause_parent/marker"
 [[ ! -e "$invalid_pause_marker" && ! -L "$invalid_pause_marker" ]] || {
 	invalid_pause_marker_preexisting=1
 	echo "invalid pause marker fixture path unexpectedly exists" >&2

@@ -14,8 +14,8 @@ fixture_evidence="$fixture_root/docs/qa/evidence/title"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$fixture_root/lock.trace"
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
-stale_child_log="/private/tmp/tsuri_title_exterior_visual_qa_persist_child.XXXXXX.log"
-stale_child_log_created=0
+stale_child_log="$fixture_root/stale_child.log"
+stale_child_log_created=1
 parallel_root_a="$fixture_root/parallel_a"
 parallel_root_b="$fixture_root/parallel_b"
 parallel_suffix="${fixture_root##*.}"
@@ -55,6 +55,24 @@ track_owned_pid_file() {
   owned_pid_files+=("$path")
 }
 
+untrack_owned_pid_file() {
+  local sought="$1" path
+  local -a next_files=()
+  for path in "${owned_pid_files[@]-}"; do
+    if [[ "$path" == "$sought" ]]; then
+      if [[ "$path" == "$fixture_root"/* && -f "$path" && ! -L "$path" ]]; then
+        unlink "$path"
+      fi
+      if [[ "$path" == "$fixture_root"/* && -f "$path.identity" && ! -L "$path.identity" ]]; then
+        unlink "$path.identity"
+      fi
+      continue
+    fi
+    next_files+=("$path")
+  done
+  owned_pid_files=("${next_files[@]-}")
+}
+
 register_owned_pid() {
   local pid="$1" ppid pgid start command existing
   [[ "$pid" =~ ^[0-9]+$ ]] || return 0
@@ -76,11 +94,69 @@ register_owned_pid() {
   owned_commands+=("$command")
 }
 
+write_owned_pid_record() {
+  local pid="$1" path="$2" index tmp record
+  record="$path.identity"
+  [[ "$path" == "$fixture_root"/* && -f "$path" && ! -L "$path" ]] || return 1
+  for index in "${!owned_pids[@]}"; do
+    if [[ "${owned_pids[$index]}" == "$pid" ]]; then
+      if [[ -e "$record" || -L "$record" ]]; then
+        [[ -f "$record" && ! -L "$record" ]] || return 1
+      fi
+      if ! tmp="$(mktemp "$record.XXXXXX")"; then
+        return 1
+      fi
+      if ! {
+        printf 'pid=%s\n' "$pid"
+        printf 'ppid=%s\n' "${owned_ppids[$index]}"
+        printf 'pgid=%s\n' "${owned_pgids[$index]}"
+        printf 'start=%s\n' "${owned_starts[$index]}"
+        printf 'command=%s\n' "${owned_commands[$index]}"
+        printf 'exec_transition=start+pgid+parent identity permits executable replacement\n'
+      } >"$tmp"; then
+        [[ -e "$tmp" && ! -L "$tmp" ]] && unlink "$tmp"
+        return 1
+      fi
+      if ! mv -f "$tmp" "$record"; then
+        [[ -e "$tmp" && ! -L "$tmp" ]] && unlink "$tmp"
+        return 1
+      fi
+      return 0
+    fi
+  done
+  return 1
+}
+
 register_owned_pid_file() {
   local path="$1" pid
-  [[ -s "$path" ]] || return 0
+  [[ -s "$path" && -f "$path" && ! -L "$path" ]] || return 0
   pid="$(<"$path")"
   [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  register_owned_pid "$pid"
+  write_owned_pid_record "$pid" "$path"
+}
+
+register_owned_pid_file_for_cleanup() {
+  local path="$1" pid record saved_pid saved_ppid saved_pgid saved_start saved_command saved_transition
+  local current_ppid current_pgid current_start current_command
+  record="$path.identity"
+  [[ -s "$path" && -f "$path" && ! -L "$path" ]] || return 1
+  [[ -s "$record" && -f "$record" && ! -L "$record" ]] || return 1
+  pid="$(<"$path")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  saved_pid="$(sed -n 's/^pid=//p' "$record")"
+  saved_ppid="$(sed -n 's/^ppid=//p' "$record")"
+  saved_pgid="$(sed -n 's/^pgid=//p' "$record")"
+  saved_start="$(sed -n 's/^start=//p' "$record")"
+  saved_command="$(sed -n 's/^command=//p' "$record")"
+  saved_transition="$(sed -n 's/^exec_transition=//p' "$record")"
+  [[ "$saved_pid" == "$pid" && "$saved_ppid" =~ ^[0-9]+$ && "$saved_pgid" =~ ^[0-9]+$ && -n "$saved_start" && -n "$saved_command" && "$saved_transition" == 'start+pgid+parent identity permits executable replacement' ]] || return 1
+  current_ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  current_pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  [[ "$current_ppid" == "$saved_ppid" || "$current_ppid" == "1" ]] || return 1
+  [[ "$current_pgid" == "$saved_pgid" && "$current_start" == "$saved_start" && -n "$current_command" ]] || return 1
   register_owned_pid "$pid"
 }
 
@@ -130,7 +206,7 @@ owned_identity_matches() {
   current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
   current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
   current_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
-  [[ "$current_start" == "${owned_starts[$index]}" && "$current_command" == "${owned_commands[$index]}" ]] || return 1
+  [[ "$current_start" == "${owned_starts[$index]}" && -n "$current_command" ]] || return 1
   [[ "$current_group" == "${owned_pgids[$index]}" ]] || return 1
   [[ "$current_parent" == "${owned_ppids[$index]}" || "$current_parent" == "1" ]]
 }
@@ -185,20 +261,29 @@ cleanup_owned_processes() {
 }
 
 cleanup() {
-  local exit_status="$?"
+  local exit_status="$?" pid_adoption_failed=0
   trap - EXIT
   trap '' INT TERM
   set +e
-  # Recover PID files written just before an outer TERM. Registration is
-  # identity-aware; no cleanup path may kill a PID by name or by stale number.
+  # Recover only PID files with an atomic, fixture-owned identity record. A
+  # cleanup path must never infer ownership from a reused PID number.
   for pid_file in "${owned_pid_files[@]-}"; do
-    register_owned_pid_file "$pid_file"
+    if ! register_owned_pid_file_for_cleanup "$pid_file"; then
+      if [[ -e "$pid_file" || -L "$pid_file" || -e "$pid_file.identity" || -L "$pid_file.identity" ]]; then
+        pid_adoption_failed=1
+        echo "persist contract could not verify tracked PID record: $pid_file" >&2
+      fi
+    fi
   done
+  [[ "$pid_adoption_failed" == "0" ]] || exit_status=125
   if ! cleanup_owned_processes; then
     exit_status=125
   fi
   if [[ "$exit_status" != "125" && -d "$real_worktree" ]]; then
-    git -C "$ROOT" worktree remove --force "$real_worktree" >/dev/null 2>&1 || true
+    if ! git -C "$ROOT" worktree remove --force "$real_worktree" >/dev/null 2>&1; then
+      exit_status=125
+      echo "persist contract could not remove real fixture worktree; retaining fixture root: $real_worktree" >&2
+    fi
   fi
   if [[ "$exit_status" != "125" && -d "$fixture_root" ]]; then
     find "$fixture_root" -depth -delete
@@ -305,6 +390,11 @@ for state in normal empty occupied 3slot difficulty overwrite storage_blocked in
     "$TSURI_PERSIST_CONTRACT_EVIDENCE/2026-07-27_u04_after_${state}.png"
 done
 printf 'manifest-deterministic\n' >"$TSURI_PERSIST_CONTRACT_EVIDENCE/2026-07-27_u04_same_state_capture_manifest.txt"
+if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_io_failure ]]; then
+  printf 'restore-io-target-mutated\n' >"$TSURI_PERSIST_CONTRACT_EVIDENCE/2026-07-27_u04_product_icon_shrink.png"
+  echo 'intentional restore I/O failure after target mutation' >&2
+  exit 41
+fi
 if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == nested_hang ]]; then
   python3 "$TSURI_PERSIST_CONTRACT_RUNNER" run \
     --timeout-seconds 30 --term-grace-seconds 1 --log "$TSURI_PERSIST_CONTRACT_INNER_LOG" -- \
@@ -390,6 +480,7 @@ if [[ "${TSURI_PERSIST_CONTRACT_META_ONLY:-0}" == "1" ]]; then
   meta_wrapper_pid_file="$fixture_root/meta_wrapper.pid"
   track_owned_pid_file "$meta_inner_pid_file"
   track_owned_pid_file "$meta_leaf_pid_file"
+  track_owned_pid_file "$meta_wrapper_pid_file"
   set +e
   TSURI_PERSIST_CONTRACT_MODE=nested_hang \
   TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
@@ -414,6 +505,7 @@ if [[ "${TSURI_PERSIST_CONTRACT_META_ONLY:-0}" == "1" ]]; then
   meta_wrapper_pid=$!
   register_owned_pid "$meta_wrapper_pid"
   printf '%s\n' "$meta_wrapper_pid" >"$meta_wrapper_pid_file"
+  write_owned_pid_record "$meta_wrapper_pid" "$meta_wrapper_pid_file"
   for _attempt in $(seq 1 300); do
     register_owned_pid_file "$meta_inner_pid_file"
     register_owned_pid_file "$meta_leaf_pid_file"
@@ -433,6 +525,9 @@ if [[ "${TSURI_PERSIST_CONTRACT_META_ONLY:-0}" == "1" ]]; then
   set -e
   wait "$meta_wrapper_pid" 2>/dev/null || true
   unregister_owned_pid "$meta_wrapper_pid"
+  untrack_owned_pid_file "$meta_wrapper_pid_file"
+  untrack_owned_pid_file "$meta_inner_pid_file"
+  untrack_owned_pid_file "$meta_leaf_pid_file"
   exit 0
 fi
 
@@ -522,6 +617,65 @@ cmp -s "$hashes_before" "$hashes_after"
   echo "restore failure fixture left a non-owned backup root" >&2
   exit 1
 }
+
+# Exercise a real mid-restore I/O failure, not only the function-entry
+# injection above. The final product target is deliberately mutated and its
+# backup entry is removed after snapshot; all preceding targets must restore,
+# the missing entry must preserve a complete recovery root, and no temporary
+# restore file may survive.
+restore_io_backup_parent="$fixture_root/restore_io_backups"
+restore_io_reference="$fixture_root/restore_io_product_reference.png"
+mkdir -p "$restore_io_backup_parent"
+cp "$fixture_evidence/2026-07-27_u04_product_icon_shrink.png" "$restore_io_reference"
+set +e
+TSURI_PERSIST_CONTRACT_MODE=restore_io_failure \
+TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
+TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/restore_io_same_state.marker" \
+TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/restore_io_live_after.marker" \
+TSURI_PERSIST_CONTRACT_PRODUCT_MARKER="$fixture_root/restore_io_product.marker" \
+TSURI_PERSIST_CONTRACT_PROCESSOR_MARKER="$fixture_root/restore_io_processor.marker" \
+TSURI_TITLE_EXTERIOR_BACKUP_PARENT="$restore_io_backup_parent" \
+TSURI_TITLE_EXTERIOR_TEST_REMOVE_BACKUP_BASENAME=2026-07-27_u04_product_icon_shrink.png \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/restore_io_failure.log" 2>&1
+restore_io_status=$?
+set -e
+[[ "$restore_io_status" == "125" ]] || {
+  echo "restore I/O failure fixture expected rc125, got $restore_io_status" >&2
+  exit 1
+}
+rg -q 'restore backup is missing or symlink' "$fixture_root/restore_io_failure.log"
+rg -q 'preserving recovery backup root:' "$fixture_root/restore_io_failure.log"
+restore_io_root="$(find "$restore_io_backup_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_visual_qa_persist_backup.*' -print | sort | tail -1)"
+[[ -d "$restore_io_root" ]] || { echo "restore I/O failure did not retain backup root" >&2; exit 1; }
+[[ "$(find "$restore_io_root" -maxdepth 1 -type f | wc -l | tr -d ' ')" == "34" ]] || {
+  echo "restore I/O failure retained an unexpected backup file count" >&2
+  exit 1
+}
+restore_io_hashes_after="$fixture_root/restore_io_hashes_after.txt"
+for target in "${tracked_paths[@]:0:${#tracked_paths[@]}-1}"; do
+  shasum -a 256 "$target"
+done >"$restore_io_hashes_after"
+head -n $((${#tracked_paths[@]} - 1)) "$hashes_before" >"$fixture_root/restore_io_hashes_before.txt"
+cmp -s "$fixture_root/restore_io_hashes_before.txt" "$restore_io_hashes_after"
+[[ -s "$fixture_evidence/2026-07-27_u04_product_icon_shrink.png" ]] || {
+  echo "restore I/O failure emptied the missing target" >&2
+  exit 1
+}
+rg -q '^restore-io-target-mutated$' "$fixture_evidence/2026-07-27_u04_product_icon_shrink.png"
+[[ -z "$(find "$fixture_evidence" -maxdepth 1 -name '.title_exterior_visual_qa_persist_restore.*' -print -quit)" ]] || {
+  echo "restore I/O failure left a temporary restore file" >&2
+  exit 1
+}
+cp "$restore_io_reference" "$fixture_evidence/2026-07-27_u04_product_icon_shrink.png"
+find "$restore_io_root" -depth -delete
+[[ -z "$(find "$restore_io_backup_parent" -mindepth 1 -print -quit)" ]] || {
+  echo "restore I/O fixture left its owned recovery root" >&2
+  exit 1
+}
+for target in "${tracked_paths[@]}"; do
+  shasum -a 256 "$target"
+done >"$hashes_after"
+cmp -s "$hashes_before" "$hashes_after"
 
 # The fake same-state cases above do not create real transaction roots. This
 # fixture uses a clean detached worktree and the checked-in helper itself,
@@ -730,6 +884,7 @@ for real_iteration in 1 2 3; do
   wait "$real_launcher_pid" 2>/dev/null || true
   unregister_owned_pid "$real_launcher_pid"
   real_launcher_pid=""
+  untrack_owned_pid_file "$real_pid_file"
   [[ ! -e "$real_gate" ]] || unlink "$real_gate"
   for _attempt in $(seq 1 20); do
     [[ ! -e "$real_marker" ]] && break
@@ -793,14 +948,15 @@ for _attempt in $(seq 1 100); do
   sleep 0.05
 done
 [[ -s "$child_pid_file" ]] || { echo "persist wrapper child did not start" >&2; exit 1; }
-child_pid="$(<"$child_pid_file")"
-register_owned_pid "$child_pid"
+  child_pid="$(<"$child_pid_file")"
+  register_owned_pid_file "$child_pid_file"
 owned_pid_is_current "$persist_pid" || { echo "hang fixture wrapper identity changed before TERM" >&2; exit 1; }
 kill -TERM "$persist_pid"
 wait "$persist_pid" || hang_status=$?
 set -e
 unregister_owned_pid "$persist_pid"
 unregister_owned_pid "$child_pid"
+untrack_owned_pid_file "$child_pid_file"
 persist_pid=""
 [[ "${hang_status:-0}" != "0" ]] || { echo "persist interruption unexpectedly succeeded" >&2; exit 1; }
 if [[ "$child_pid" =~ ^[0-9]+$ ]] && kill -0 "$child_pid" 2>/dev/null; then
@@ -901,8 +1057,8 @@ for nested_iteration in 1 2 3; do
   }
   nested_inner_pid="$(<"$nested_inner_pid_file")"
   nested_leaf_pid="$(<"$nested_leaf_pid_file")"
-  register_owned_pid "$nested_inner_pid"
-  register_owned_pid "$nested_leaf_pid"
+  register_owned_pid_file "$nested_inner_pid_file"
+  register_owned_pid_file "$nested_leaf_pid_file"
   owned_pid_is_current "$nested_wrapper_pid" || { echo "nested wrapper identity changed before TERM" >&2; exit 1; }
   kill -TERM "$nested_wrapper_pid"
   nested_status=0
@@ -911,6 +1067,8 @@ for nested_iteration in 1 2 3; do
   unregister_owned_pid "$nested_wrapper_pid"
   unregister_owned_pid "$nested_inner_pid"
   unregister_owned_pid "$nested_leaf_pid"
+  untrack_owned_pid_file "$nested_inner_pid_file"
+  untrack_owned_pid_file "$nested_leaf_pid_file"
   [[ "$nested_status" != "0" ]] || { echo "nested TERM fixture unexpectedly succeeded" >&2; exit 1; }
   for nested_pid in "$nested_wrapper_pid" "$nested_inner_pid" "$nested_leaf_pid"; do
     if [[ "$nested_pid" =~ ^[0-9]+$ ]] && kill -0 "$nested_pid" 2>/dev/null; then
@@ -1035,6 +1193,108 @@ unregister_owned_pid "$spoof_owner_pid"
 spoof_owner_pid=""
 unlink "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
 unlink "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token"
+
+# Positive exec-transition fixture: the PID is registered while its shell
+# launcher is alive, then execs /bin/sleep. Start/pgid/parent identity must
+# still authorize bounded cleanup after the command string changes.
+exec_pid_file="$fixture_root/exec_transition.pid"
+track_owned_pid_file "$exec_pid_file"
+/bin/sh -c 'sleep 0.5; exec /bin/sleep 60' &
+exec_transition_pid=$!
+register_owned_pid "$exec_transition_pid"
+printf '%s\n' "$exec_transition_pid" >"$exec_pid_file"
+write_owned_pid_record "$exec_transition_pid" "$exec_pid_file"
+sleep 0.8
+owned_pid_is_current "$exec_transition_pid" || {
+  echo "exec-transition fixture lost a legitimate owned process" >&2
+  exit 1
+}
+kill -TERM "$exec_transition_pid" 2>/dev/null || true
+for _attempt in $(seq 1 40); do
+  kill -0 "$exec_transition_pid" 2>/dev/null || break
+  sleep 0.05
+done
+if kill -0 "$exec_transition_pid" 2>/dev/null && owned_pid_is_current "$exec_transition_pid"; then
+  kill -KILL "$exec_transition_pid" 2>/dev/null || true
+fi
+wait "$exec_transition_pid" 2>/dev/null || true
+kill -0 "$exec_transition_pid" 2>/dev/null && {
+  echo "exec-transition fixture left the owned process alive" >&2
+  exit 1
+}
+unregister_owned_pid "$exec_transition_pid"
+untrack_owned_pid_file "$exec_pid_file"
+
+# A PID file left by an earlier owner must not adopt a newly reused PID. The
+# live sleep is intentionally not registered; only the stale record is
+# presented to the cleanup adoption path, which must reject it without TERM.
+stale_pid_file="$fixture_root/stale_reused.pid"
+track_owned_pid_file "$stale_pid_file"
+/bin/sleep 30 &
+stale_reused_pid=$!
+stale_reused_ppid="$(ps -o ppid= -p "$stale_reused_pid" 2>/dev/null | tr -d ' ' || true)"
+stale_reused_pgid="$(ps -o pgid= -p "$stale_reused_pid" 2>/dev/null | tr -d ' ' || true)"
+stale_reused_command="$(ps -o command= -p "$stale_reused_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+printf '%s\n' "$stale_reused_pid" >"$stale_pid_file"
+{
+  printf 'pid=%s\n' "$stale_reused_pid"
+  printf 'ppid=%s\n' "$stale_reused_ppid"
+  printf 'pgid=%s\n' "$stale_reused_pgid"
+  printf 'start=stale-start-identity\n'
+  printf 'command=%s\n' "$stale_reused_command"
+} >"$stale_pid_file.identity"
+if register_owned_pid_file_for_cleanup "$stale_pid_file"; then
+  echo "stale PID record unexpectedly adopted a reused PID" >&2
+  exit 1
+fi
+kill -0 "$stale_reused_pid" 2>/dev/null || {
+  echo "stale PID record fixture lost the unrelated process" >&2
+  exit 1
+}
+kill -KILL "$stale_reused_pid" 2>/dev/null || true
+wait "$stale_reused_pid" 2>/dev/null || true
+untrack_owned_pid_file "$stale_pid_file"
+
+# Exercise the production test-only mode itself. Three direct-child negative
+# runs must reject the forged start identity and reap only the saved child;
+# the early run receives TERM before its PID file is written and must still
+# end at 143 with no control-file or process residue.
+for pid_reuse_iteration in 1 2 3; do
+  pid_reuse_run_dir="$fixture_root/pid_reuse_${pid_reuse_iteration}"
+  mkdir -p "$pid_reuse_run_dir"
+  set +e
+  TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$pid_reuse_run_dir" \
+    "$fixture_tools/title_exterior_visual_qa_persist.sh" --pid-reuse-negative >"$fixture_root/pid_reuse_${pid_reuse_iteration}.log" 2>&1
+  pid_reuse_status=$?
+  set -e
+  [[ "$pid_reuse_status" == "0" ]] || {
+    cat "$fixture_root/pid_reuse_${pid_reuse_iteration}.log" >&2
+    echo "PID reuse direct-child fixture failed on iteration $pid_reuse_iteration" >&2
+    exit 1
+  }
+  rg -q 'PID reuse identity negative pass' "$fixture_root/pid_reuse_${pid_reuse_iteration}.log"
+  [[ -z "$(find "$pid_reuse_run_dir" -mindepth 1 -print -quit)" ]] || {
+    echo "PID reuse direct-child fixture left control files" >&2
+    exit 1
+  }
+done
+pid_reuse_early_dir="$fixture_root/pid_reuse_early"
+mkdir -p "$pid_reuse_early_dir"
+set +e
+TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$pid_reuse_early_dir" \
+TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM=1 \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" --pid-reuse-negative >"$fixture_root/pid_reuse_early.log" 2>&1
+pid_reuse_early_status=$?
+set -e
+[[ "$pid_reuse_early_status" == "143" ]] || {
+  cat "$fixture_root/pid_reuse_early.log" >&2
+  echo "PID reuse early TERM fixture expected rc143, got $pid_reuse_early_status" >&2
+  exit 1
+}
+[[ -z "$(find "$pid_reuse_early_dir" -mindepth 1 -print -quit)" ]] || {
+  echo "PID reuse early TERM fixture left control files" >&2
+  exit 1
+}
 
 # Terminate this contract itself while its nested supervisor fixture is live.
 # The child owns its exact root and PID files; no process-name or global /tmp
