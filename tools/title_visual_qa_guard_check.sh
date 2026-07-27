@@ -8,6 +8,10 @@ PRIVATE_TMP="/private/tmp"
 RUN_PREFIX="${TSURI_TITLE_GUARD_RUN_PREFIX:-tsuri_title_guard}"
 COMMAND_TIMEOUT_SECONDS="${TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS:-60}"
 TERM_GRACE_SECONDS="${TSURI_TITLE_GUARD_TERM_GRACE_SECONDS:-1}"
+REAP_MARGIN_SECONDS="${TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS:-1}"
+TEST_MODE="${TSURI_TITLE_GUARD_TEST_MODE:-}"
+TEST_HOOK_DIR="${TSURI_TITLE_GUARD_TEST_HOOK_DIR:-}"
+TEST_BARRIER_KIND="${TSURI_TITLE_GUARD_TEST_BARRIER_KIND:-none}"
 
 if [[ "$RUN_PREFIX" != tsuri_title_* || "$RUN_PREFIX" == *[!A-Za-z0-9_-]* ]]; then
   echo "TSURI_TITLE_GUARD_RUN_PREFIXはtsuri_title_で始まる英数字・_・-だけを受け付けます。" >&2
@@ -15,13 +19,24 @@ if [[ "$RUN_PREFIX" != tsuri_title_* || "$RUN_PREFIX" == *[!A-Za-z0-9_-]* ]]; th
 fi
 python3 "$COMMAND_RUNNER" validate \
   "command_timeout=$COMMAND_TIMEOUT_SECONDS" \
-  "term_grace=$TERM_GRACE_SECONDS"
+  "term_grace=$TERM_GRACE_SECONDS" \
+  "reap_margin=$REAP_MARGIN_SECONDS"
+REAP_WAIT_ATTEMPTS="$(python3 - "$TERM_GRACE_SECONDS" "$REAP_MARGIN_SECONDS" <<'PY'
+import math
+import sys
+
+seconds = float(sys.argv[1]) + float(sys.argv[2])
+print(max(1, math.ceil(seconds / 0.02)))
+PY
+)"
 [[ -d "$PRIVATE_TMP" && ! -L "$PRIVATE_TMP" ]]
 
 RUN_ROOT=""
 RUN_ROOT_ID=""
 SYMLINK_PATH=""
 SYMLINK_PATH_ID=""
+SYMLINK_BOOTSTRAP_ID=""
+SYMLINK_PATH_TARGET=""
 ACTIVE_RUNNER_PID=""
 ACTIVE_RUNNER_START_IDENTITY=""
 ACTIVE_RUNNER_COMMAND=""
@@ -32,6 +47,13 @@ PENDING_GUARD_SIGNAL=""
 PENDING_GUARD_EXIT_CODE=""
 GUARD_INITIALIZATION_IN_PROGRESS=1
 RUNNER_CLEANUP_FAILED=0
+TEST_HOOK_DIR_ID=""
+TEST_HOOK_PARENT_ID=""
+TEST_HOOK_PARENT_NAME=""
+TEST_HOOK_NAME=""
+TEST_BARRIER_READY_ID=""
+TEST_BARRIER_RELEASE_ID=""
+TEST_SIGNAL_MARKER_ID=""
 
 path_identity() {
   local target="$1"
@@ -42,21 +64,67 @@ path_identity() {
   fi
 }
 
+path_lstat_identity() {
+  python3 - "$1" <<'PY'
+import os
+import sys
+
+entry_stat = os.lstat(sys.argv[1])
+print(f"{entry_stat.st_dev}:{entry_stat.st_ino}")
+PY
+}
+
 remove_owned_symlink() {
   local target="$1"
+  local expected_target="${2:-}"
   if [[ ! -e "$target" && ! -L "$target" ]]; then
     return 0
   fi
-  if [[ -L "$target" ]]; then
-    rm -f -- "$target"
-    return 0
+  if [[ -d "$target" && ! -L "$target" ]]; then
+    if [[ -n "$SYMLINK_BOOTSTRAP_ID" && "$(path_identity "$target")" == "$SYMLINK_BOOTSTRAP_ID" ]]; then
+      rmdir -- "$target"
+      return 0
+    fi
+    echo "所有していないsymlink bootstrap cleanup対象を拒否しました: $target" >&2
+    return 125
   fi
-  if [[ -z "$SYMLINK_PATH_ID" || ! -d "$target" || "$(path_identity "$target")" != "$SYMLINK_PATH_ID" ]]; then
+  if [[ ! -L "$target" || -z "$SYMLINK_PATH_ID" || -z "$expected_target" ]]; then
     echo "所有していないsymlink cleanup対象を拒否しました: $target" >&2
-    return 1
+    return 125
   fi
-  # mktemp直後に割り込みが来た場合だけ、まだ空のbootstrap directoryをrmdirする。
-  rmdir -- "$target"
+  local parent
+  parent="$(dirname "$target")"
+  if [[ "$parent" != "$PRIVATE_TMP" ]]; then
+    echo "symlink cleanup対象の実parentが/private/tmpではありません: $target" >&2
+    return 125
+  fi
+  python3 - "$PRIVATE_TMP" "$(basename "$target")" "$expected_target" "$SYMLINK_PATH_ID" <<'PY'
+import os
+import stat
+import sys
+
+parent_path, entry_name, expected_target, expected_identity = sys.argv[1:]
+expected_dev, expected_ino = (int(part) for part in expected_identity.split(":", 1))
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+parent_fd = os.open(parent_path, directory_flags)
+try:
+    entry_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+    if not stat.S_ISLNK(entry_stat.st_mode) or entry_stat.st_uid != os.getuid():
+        raise RuntimeError("symlink owner/type mismatch")
+    if (entry_stat.st_dev, entry_stat.st_ino) != (expected_dev, expected_ino):
+        raise RuntimeError("symlink identity changed")
+    if os.readlink(entry_name, dir_fd=parent_fd) != expected_target:
+        raise RuntimeError("symlink target changed")
+    latest_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+    if (latest_stat.st_dev, latest_stat.st_ino) != (expected_dev, expected_ino):
+        raise RuntimeError("symlink path changed before unlink")
+    os.unlink(entry_name, dir_fd=parent_fd)
+except (FileNotFoundError, NotADirectoryError, OSError, RuntimeError) as error:
+    print(f"symlink cleanupを安全側で中止しました: {error}", file=sys.stderr)
+    raise SystemExit(125)
+finally:
+    os.close(parent_fd)
+PY
 }
 
 remove_owned_root() {
@@ -67,17 +135,15 @@ remove_owned_root() {
   fi
   if [[ -L "$target" ]]; then
     echo "run root差し替えを検出したためリンク先を辿らずcleanupを拒否しました: $target" >&2
-    rm -f -- "$target"
-    return 1
+    return 125
   fi
   if [[ ! -d "$target" ]]; then
     echo "所有していないrun rootのcleanup対象を拒否しました: $target" >&2
     return 1
   fi
-  local parent canonical_parent actual_identity
+  local parent actual_identity
   parent="$(dirname "$target")"
-  canonical_parent="$(cd "$parent" && pwd -P)"
-  if [[ "$canonical_parent" != "$PRIVATE_TMP" ]]; then
+  if [[ "$parent" != "$PRIVATE_TMP" ]]; then
     echo "run rootの実parentが/private/tmpではありません: $target" >&2
     return 1
   fi
@@ -86,7 +152,56 @@ remove_owned_root() {
     echo "run rootのinode差し替えを検出したためcleanupを拒否しました: $target" >&2
     return 1
   fi
-  rm -rf -- "$target"
+  python3 - "$PRIVATE_TMP" "$(basename "$target")" "$expected_identity" <<'PY'
+import os
+import stat
+import sys
+
+parent_path, entry_name, expected_identity = sys.argv[1:]
+expected_dev, expected_ino = (int(part) for part in expected_identity.split(":", 1))
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+def identity_from_stat(stat_result):
+    return stat_result.st_dev, stat_result.st_ino
+
+def remove_contents(directory_fd):
+    for child_name in os.listdir(directory_fd):
+        child_stat = os.stat(child_name, dir_fd=directory_fd, follow_symlinks=False)
+        if stat.S_ISDIR(child_stat.st_mode):
+            child_fd = os.open(child_name, directory_flags, dir_fd=directory_fd)
+            try:
+                if identity_from_stat(os.fstat(child_fd)) != identity_from_stat(child_stat):
+                    raise RuntimeError(f"directory identity changed: {child_name}")
+                remove_contents(child_fd)
+            finally:
+                os.close(child_fd)
+            latest_stat = os.stat(child_name, dir_fd=directory_fd, follow_symlinks=False)
+            if identity_from_stat(latest_stat) != identity_from_stat(child_stat):
+                raise RuntimeError(f"directory path changed: {child_name}")
+            os.rmdir(child_name, dir_fd=directory_fd)
+        else:
+            os.unlink(child_name, dir_fd=directory_fd)
+
+parent_fd = os.open(parent_path, directory_flags)
+try:
+    target_fd = os.open(entry_name, directory_flags, dir_fd=parent_fd)
+    try:
+        target_stat = os.fstat(target_fd)
+        if (target_stat.st_dev, target_stat.st_ino) != (expected_dev, expected_ino):
+            raise RuntimeError("run root identity changed before fd cleanup")
+        remove_contents(target_fd)
+    finally:
+        os.close(target_fd)
+    latest_target_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+    if (latest_target_stat.st_dev, latest_target_stat.st_ino) != (expected_dev, expected_ino):
+        raise RuntimeError("run root path changed before rmdir")
+    os.rmdir(entry_name, dir_fd=parent_fd)
+except (FileNotFoundError, NotADirectoryError, OSError, RuntimeError) as error:
+    print(f"run root fd cleanupを安全側で中止しました: {error}", file=sys.stderr)
+    raise SystemExit(125)
+finally:
+    os.close(parent_fd)
+PY
 }
 
 terminate_active_runner() {
@@ -94,18 +209,21 @@ terminate_active_runner() {
   [[ -n "$process_id" ]] || return 0
   if [[ "$process_id" != "$ACTIVE_RUNNER_PID" ]]; then
     echo "active runnerのPID照合に失敗したためsignalを拒否しました: $process_id" >&2
-    return 1
+    RUNNER_CLEANUP_FAILED=1
+    return 125
   fi
   if kill -0 "$process_id" 2>/dev/null; then
     if ! active_runner_matches "$process_id"; then
       echo "active runnerのstart identity/command/PPID/PGID照合に失敗したためsignalを拒否しました: $process_id" >&2
-      return 1
+      RUNNER_CLEANUP_FAILED=1
+      return 125
     fi
     kill -TERM "$process_id" 2>/dev/null || true
-    local attempt
+    local attempt=0
     local identity_changed=0
+    local forced_kill=0
     local process_gone=0
-    for attempt in {1..50}; do
+    while (( attempt < REAP_WAIT_ATTEMPTS )); do
       if ! kill -0 "$process_id" 2>/dev/null; then
         process_gone=1
         break
@@ -125,20 +243,42 @@ terminate_active_runner() {
           break
         fi
         echo "active runnerのcleanup中にidentityが変化したため追加signalを拒否しました: pid=$process_id start=$(process_start_identity "$process_id" 2>/dev/null || true) command=$(process_command "$process_id" 2>/dev/null || true) ppid=$(process_parent_pid "$process_id" 2>/dev/null || true) pgid=$(process_group_id "$process_id" 2>/dev/null || true) state=$(process_state "$process_id" 2>/dev/null || true)" >&2
-        return 1
+        RUNNER_CLEANUP_FAILED=1
+        return 125
       fi
       sleep 0.02
+      ((attempt += 1))
     done
     if [[ "$identity_changed" == "0" && "$process_gone" == "0" ]] && kill -0 "$process_id" 2>/dev/null; then
       if ! active_runner_matches "$process_id"; then
         echo "active runnerのKILL前identity照合に失敗したためsignalを拒否しました: $process_id" >&2
-        return 1
+        RUNNER_CLEANUP_FAILED=1
+        return 125
       fi
+      echo "active runnerが設定grace+reap margin内に終了しなかったためKILL後もcleanup失敗扱いにします: $process_id" >&2
       kill -KILL "$process_id" 2>/dev/null || true
+      forced_kill=1
     fi
   fi
-  wait "$process_id" 2>/dev/null || true
+  local wait_status=0
+  if wait "$process_id" 2>/dev/null; then
+    wait_status=0
+  else
+    wait_status=$?
+  fi
   clear_active_runner
+  case "$wait_status" in
+    0|129|130|143)
+      if [[ "$forced_kill" == "1" ]]; then
+        RUNNER_CLEANUP_FAILED=1
+        return 125
+      fi
+      ;;
+    *)
+      RUNNER_CLEANUP_FAILED=1
+      return 125
+      ;;
+  esac
 }
 
 clear_active_runner() {
@@ -169,15 +309,195 @@ process_state() {
   ps -ww -p "$1" -o state= | tr -d '[:space:]'
 }
 
+test_hook_validate() {
+  if [[ -z "$TEST_MODE" ]]; then
+    if [[ "$TEST_HOOK_DIR" != "" || "$TEST_BARRIER_KIND" != "none" ]]; then
+      return 1
+    fi
+    return 0
+  fi
+  if [[ "$TEST_MODE" != "contract" || ( "$TEST_BARRIER_KIND" != "init" && "$TEST_BARRIER_KIND" != "spawn" && "$TEST_BARRIER_KIND" != "none" ) ]]; then
+    return 1
+  fi
+  if [[ -z "$TEST_HOOK_DIR" || ! -d "$TEST_HOOK_DIR" || -L "$TEST_HOOK_DIR" ]]; then
+    return 1
+  fi
+  local hook_parent hook_grandparent
+  hook_parent="$(dirname "$TEST_HOOK_DIR")"
+  hook_grandparent="$(dirname "$hook_parent")"
+  if [[ "$hook_grandparent" != "$PRIVATE_TMP" || -L "$hook_parent" || "$(basename "$hook_parent")" != tsuri_title_* || "$(basename "$TEST_HOOK_DIR")" != tsuri_title_guard_hook.* ]]; then
+    return 1
+  fi
+  TEST_HOOK_PARENT_NAME="$(basename "$hook_parent")"
+  TEST_HOOK_NAME="$(basename "$TEST_HOOK_DIR")"
+  local hook_identity
+  if ! hook_identity="$(python3 - "$PRIVATE_TMP" "$TEST_HOOK_PARENT_NAME" "$TEST_HOOK_NAME" <<'PY'
+import os
+import sys
+
+private_tmp, parent_name, hook_name = sys.argv[1:]
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+private_fd = os.open(private_tmp, directory_flags)
+try:
+    parent_fd = os.open(parent_name, directory_flags, dir_fd=private_fd)
+    try:
+        parent_stat = os.fstat(parent_fd)
+        if parent_stat.st_uid != os.getuid():
+            raise RuntimeError("hook parent owner mismatch")
+        directory_fd = os.open(hook_name, directory_flags, dir_fd=parent_fd)
+        try:
+            directory_stat = os.fstat(directory_fd)
+            if directory_stat.st_uid != os.getuid():
+                raise RuntimeError("hook directory owner mismatch")
+            if os.listdir(directory_fd):
+                raise RuntimeError("hook directory must be empty before contract run")
+            print(f"{parent_stat.st_dev}:{parent_stat.st_ino}|{directory_stat.st_dev}:{directory_stat.st_ino}")
+        finally:
+            os.close(directory_fd)
+    finally:
+        os.close(parent_fd)
+finally:
+    os.close(private_fd)
+PY
+  )"; then
+    return 1
+  fi
+  if [[ "$hook_identity" != *'|'* ]]; then
+    return 1
+  fi
+  TEST_HOOK_PARENT_ID="${hook_identity%%|*}"
+  TEST_HOOK_DIR_ID="${hook_identity#*|}"
+  if [[ -z "$TEST_HOOK_PARENT_ID" || -z "$TEST_HOOK_DIR_ID" ]]; then
+    return 1
+  fi
+}
+
+test_hook_create_entry() {
+  local entry_name="$1"
+  python3 - "$PRIVATE_TMP" "$TEST_HOOK_PARENT_NAME" "$TEST_HOOK_NAME" "$TEST_HOOK_PARENT_ID" "$TEST_HOOK_DIR_ID" "$entry_name" <<'PY'
+import os
+import stat
+import sys
+
+private_tmp, parent_name, hook_name, expected_parent_identity, expected_hook_identity, entry_name = sys.argv[1:]
+expected_parent_dev, expected_parent_ino = (int(part) for part in expected_parent_identity.split(":", 1))
+expected_hook_dev, expected_hook_ino = (int(part) for part in expected_hook_identity.split(":", 1))
+if "/" in entry_name or entry_name in ("", ".", ".."):
+    raise SystemExit("invalid hook entry name")
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+private_fd = os.open(private_tmp, directory_flags)
+try:
+    parent_fd = os.open(parent_name, directory_flags, dir_fd=private_fd)
+    try:
+        parent_stat = os.fstat(parent_fd)
+        if (parent_stat.st_dev, parent_stat.st_ino) != (expected_parent_dev, expected_parent_ino):
+            raise SystemExit("hook parent identity changed")
+        hook_fd = os.open(hook_name, directory_flags, dir_fd=parent_fd)
+        try:
+            hook_stat = os.fstat(hook_fd)
+            if (hook_stat.st_dev, hook_stat.st_ino) != (expected_hook_dev, expected_hook_ino):
+                raise SystemExit("hook directory identity changed")
+            entry_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            entry_fd = os.open(entry_name, entry_flags, 0o600, dir_fd=hook_fd)
+            try:
+                entry_stat = os.fstat(entry_fd)
+                if entry_stat.st_uid != os.getuid() or not stat.S_ISREG(entry_stat.st_mode):
+                    raise SystemExit("hook entry owner/type mismatch")
+                print(f"{entry_stat.st_dev}:{entry_stat.st_ino}")
+            finally:
+                os.close(entry_fd)
+        finally:
+            os.close(hook_fd)
+    finally:
+        os.close(parent_fd)
+finally:
+    os.close(private_fd)
+PY
+}
+
+test_hook_entry_identity() {
+  local entry_name="$1"
+  local expected_identity="${2:-}"
+  python3 - "$PRIVATE_TMP" "$TEST_HOOK_PARENT_NAME" "$TEST_HOOK_NAME" "$TEST_HOOK_PARENT_ID" "$TEST_HOOK_DIR_ID" "$entry_name" "$expected_identity" <<'PY'
+import os
+import stat
+import sys
+
+private_tmp, parent_name, hook_name, expected_parent_identity, expected_hook_identity, entry_name, expected_entry_identity = sys.argv[1:]
+expected_parent_dev, expected_parent_ino = (int(part) for part in expected_parent_identity.split(":", 1))
+expected_hook_dev, expected_hook_ino = (int(part) for part in expected_hook_identity.split(":", 1))
+if "/" in entry_name or entry_name in ("", ".", ".."):
+    raise SystemExit("invalid hook entry name")
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+private_fd = os.open(private_tmp, directory_flags)
+try:
+    parent_fd = os.open(parent_name, directory_flags, dir_fd=private_fd)
+    try:
+        parent_stat = os.fstat(parent_fd)
+        if (parent_stat.st_dev, parent_stat.st_ino) != (expected_parent_dev, expected_parent_ino):
+            raise SystemExit("hook parent identity changed")
+        directory_fd = os.open(hook_name, directory_flags, dir_fd=parent_fd)
+        try:
+            directory_stat = os.fstat(directory_fd)
+            if (directory_stat.st_dev, directory_stat.st_ino) != (expected_hook_dev, expected_hook_ino):
+                raise SystemExit("hook directory identity changed")
+            entry_stat = os.stat(entry_name, dir_fd=directory_fd, follow_symlinks=False)
+            if not stat.S_ISREG(entry_stat.st_mode) or entry_stat.st_uid != os.getuid():
+                raise SystemExit("hook entry owner/type mismatch")
+            entry_identity = f"{entry_stat.st_dev}:{entry_stat.st_ino}"
+            if expected_entry_identity and entry_identity != expected_entry_identity:
+                raise SystemExit("hook entry identity changed")
+            print(entry_identity)
+        finally:
+            os.close(directory_fd)
+    finally:
+        os.close(parent_fd)
+finally:
+    os.close(private_fd)
+PY
+}
+
+test_barrier_wait() {
+  local actual_kind="$1"
+  if [[ "$TEST_MODE" == "" || "$TEST_BARRIER_KIND" == "none" || "$TEST_BARRIER_KIND" != "$actual_kind" ]]; then
+    return 0
+  fi
+  local ready_name="${actual_kind}.ready"
+  local release_name="${actual_kind}.release"
+  if ! TEST_BARRIER_READY_ID="$(test_hook_create_entry "$ready_name")"; then
+    return 125
+  fi
+  while ! TEST_BARRIER_RELEASE_ID="$(test_hook_entry_identity "$release_name")"; do
+    if ! test_hook_entry_identity "$ready_name" "$TEST_BARRIER_READY_ID" >/dev/null; then
+      return 125
+    fi
+    sleep 0.02
+  done
+  if ! test_hook_entry_identity "$ready_name" "$TEST_BARRIER_READY_ID" >/dev/null; then
+    return 125
+  fi
+}
+
 record_active_runner() {
-  ACTIVE_RUNNER_START_IDENTITY="$(process_start_identity "$ACTIVE_RUNNER_PID")"
-  ACTIVE_RUNNER_COMMAND="$(process_command "$ACTIVE_RUNNER_PID")"
-  ACTIVE_RUNNER_PARENT_PID="$(process_parent_pid "$ACTIVE_RUNNER_PID")"
-  ACTIVE_RUNNER_PROCESS_GROUP="$(process_group_id "$ACTIVE_RUNNER_PID")"
-  [[ -n "$ACTIVE_RUNNER_START_IDENTITY" ]]
-  [[ -n "$ACTIVE_RUNNER_COMMAND" ]]
-  [[ "$ACTIVE_RUNNER_PARENT_PID" == "$$" ]]
-  [[ -n "$ACTIVE_RUNNER_PROCESS_GROUP" ]]
+  local attempt=0
+  local start_identity command parent_pid process_group
+  while (( attempt < 50 )); do
+    start_identity="$(process_start_identity "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
+    command="$(process_command "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
+    parent_pid="$(process_parent_pid "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
+    process_group="$(process_group_id "$ACTIVE_RUNNER_PID" 2>/dev/null || true)"
+    if [[ -n "$start_identity" && -n "$command" && "$parent_pid" == "$$" && -n "$process_group" ]]; then
+      ACTIVE_RUNNER_START_IDENTITY="$start_identity"
+      ACTIVE_RUNNER_COMMAND="$command"
+      ACTIVE_RUNNER_PARENT_PID="$parent_pid"
+      ACTIVE_RUNNER_PROCESS_GROUP="$process_group"
+      return 0
+    fi
+    sleep 0.02
+    ((attempt += 1))
+  done
+  echo "active runnerの起動identity取得が期限内に完了しませんでした: pid=$ACTIVE_RUNNER_PID start=$(process_start_identity "$ACTIVE_RUNNER_PID" 2>/dev/null || true) command=$(process_command "$ACTIVE_RUNNER_PID" 2>/dev/null || true) ppid=$(process_parent_pid "$ACTIVE_RUNNER_PID" 2>/dev/null || true) self=$$ pgid=$(process_group_id "$ACTIVE_RUNNER_PID" 2>/dev/null || true)" >&2
+  return 1
 }
 
 active_runner_matches() {
@@ -192,23 +512,39 @@ active_runner_matches() {
 cleanup_guard() {
   local status=$?
   local runner_cleanup_ok=1
+  local path_cleanup_ok=1
   trap - EXIT
   trap '' HUP INT TERM
   if [[ -n "$ACTIVE_RUNNER_PID" ]]; then
-    if ! terminate_active_runner "$ACTIVE_RUNNER_PID"; then
-      status=1
+    local runner_status=0
+    terminate_active_runner "$ACTIVE_RUNNER_PID" || runner_status=$?
+    if [[ "$runner_status" -ne 0 ]]; then
+      status=125
       runner_cleanup_ok=0
       echo "active runnerを確認できないためrun root cleanupを保留します。" >&2
     fi
   fi
   if [[ -n "$SYMLINK_PATH" ]]; then
-    remove_owned_symlink "$SYMLINK_PATH" || status=1
+    local symlink_status=0
+    remove_owned_symlink "$SYMLINK_PATH" "$SYMLINK_PATH_TARGET" || symlink_status=$?
+    if [[ "$symlink_status" -ne 0 ]]; then
+      status=125
+      path_cleanup_ok=0
+    fi
   fi
   if [[ "$RUNNER_CLEANUP_FAILED" == "1" ]]; then
     status=125
     echo "active runnerのprocess group cleanup失敗を検知したためrun root cleanupを保留します。" >&2
-  elif [[ "$runner_cleanup_ok" == "1" && -n "$RUN_ROOT" && -n "$RUN_ROOT_ID" ]]; then
-    remove_owned_root "$RUN_ROOT" "$RUN_ROOT_ID" || status=1
+  elif [[ "$runner_cleanup_ok" == "1" && "$path_cleanup_ok" == "1" && -n "$RUN_ROOT" && -n "$RUN_ROOT_ID" ]]; then
+    local root_status=0
+    remove_owned_root "$RUN_ROOT" "$RUN_ROOT_ID" || root_status=$?
+    if [[ "$root_status" -ne 0 ]]; then
+      if [[ "$root_status" -eq 125 ]]; then
+        status=125
+      elif [[ "$status" -eq 0 ]]; then
+        status=1
+      fi
+    fi
   fi
   exit "$status"
 }
@@ -216,6 +552,20 @@ cleanup_guard() {
 handle_guard_signal() {
   local signal_name="$1"
   local exit_code="$2"
+  trap '' HUP INT TERM
+  if [[ "$TEST_MODE" == "contract" ]]; then
+    if [[ -z "$TEST_SIGNAL_MARKER_ID" ]]; then
+      if ! TEST_SIGNAL_MARKER_ID="$(test_hook_create_entry signal.marker)"; then
+        RUNNER_CLEANUP_FAILED=1
+        exit 125
+      fi
+    else
+      if ! test_hook_entry_identity signal.marker "$TEST_SIGNAL_MARKER_ID" >/dev/null; then
+        RUNNER_CLEANUP_FAILED=1
+        exit 125
+      fi
+    fi
+  fi
   if [[ "$RUNNER_SPAWN_IN_PROGRESS" == "1" ]]; then
     if [[ -z "$PENDING_GUARD_SIGNAL" ]]; then
       PENDING_GUARD_SIGNAL="$signal_name"
@@ -230,10 +580,12 @@ handle_guard_signal() {
     fi
     return 0
   fi
-  trap '' HUP INT TERM
-  if ! terminate_active_runner "$ACTIVE_RUNNER_PID"; then
-    echo "${signal_name}受信時のactive runner cleanupがidentity不一致で失敗しました。" >&2
-    exit 1
+  local runner_status=0
+  terminate_active_runner "$ACTIVE_RUNNER_PID" || runner_status=$?
+  if [[ "$runner_status" -ne 0 ]]; then
+    echo "${signal_name}受信時のactive runner cleanupが未完了またはidentity不一致でした(status=$runner_status)。" >&2
+    RUNNER_CLEANUP_FAILED=1
+    exit 125
   fi
   exit "$exit_code"
 }
@@ -244,7 +596,6 @@ trap 'handle_guard_signal INT 130' INT
 trap 'handle_guard_signal TERM 143' TERM
 
 RUN_ROOT="$(mktemp -d "$PRIVATE_TMP/${RUN_PREFIX}.XXXXXX")"
-RUN_ROOT="$(cd "$RUN_ROOT" && pwd -P)"
 RUN_ROOT_ID="$(path_identity "$RUN_ROOT")"
 mkdir -p "$RUN_ROOT/logs" "$RUN_ROOT/outputs" "$RUN_ROOT/tmp"
 export TSURI_TITLE_GUARD_RUN_ROOT="$RUN_ROOT"
@@ -252,10 +603,21 @@ export TSURI_TITLE_GUARD_RUN_ROOT="$RUN_ROOT"
 # safe_title_qa_homeは/private/tmp直下のrun専用basenameを要求するため、
 # symlink fixtureもmktempで一度所有してから、同じ所有パスをリンクへ置き換える。
 SYMLINK_PATH="$(mktemp -d "$PRIVATE_TMP/${RUN_PREFIX}_link.XXXXXX")"
-SYMLINK_PATH_ID="$(path_identity "$SYMLINK_PATH")"
+SYMLINK_BOOTSTRAP_ID="$(path_identity "$SYMLINK_PATH")"
 rmdir -- "$SYMLINK_PATH"
 ln -s -- "$RUN_ROOT" "$SYMLINK_PATH"
+SYMLINK_PATH_ID="$(path_lstat_identity "$SYMLINK_PATH")"
+SYMLINK_PATH_TARGET="$RUN_ROOT"
 
+if ! test_hook_validate; then
+  echo "contract test hookのscope/owner/事前状態が不正です。" >&2
+  exit 2
+fi
+if ! test_barrier_wait init; then
+  echo "初期化境界のtest barrier cleanupが不成立です。" >&2
+  RUNNER_CLEANUP_FAILED=1
+  exit 125
+fi
 GUARD_INITIALIZATION_IN_PROGRESS=0
 if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
   pending_signal="$PENDING_GUARD_SIGNAL"
@@ -314,6 +676,12 @@ run_bounded() {
     --term-grace-seconds "$TERM_GRACE_SECONDS" \
     --log "$log_path" -- "$@" &
   ACTIVE_RUNNER_PID=$!
+  if ! test_barrier_wait spawn; then
+    RUNNER_SPAWN_IN_PROGRESS=0
+    RUNNER_CLEANUP_FAILED=1
+    echo "runner spawn境界のtest barrier cleanupが不成立です。" >&2
+    return 125
+  fi
   if ! record_active_runner; then
     RUNNER_SPAWN_IN_PROGRESS=0
     echo "active runnerの起動identityを取得できませんでした。" >&2
@@ -325,12 +693,17 @@ run_bounded() {
     fi
     clear_active_runner
     if [[ -n "$PENDING_GUARD_SIGNAL" ]]; then
-      local pending_signal="$PENDING_GUARD_SIGNAL"
       local pending_exit_code="$PENDING_GUARD_EXIT_CODE"
       PENDING_GUARD_SIGNAL=""
       PENDING_GUARD_EXIT_CODE=""
-      handle_guard_signal "$pending_signal" "$pending_exit_code"
+      if [[ "$identity_status" -eq "$pending_exit_code" ]]; then
+        exit "$pending_exit_code"
+      fi
+      RUNNER_CLEANUP_FAILED=1
+      echo "pending signalを処理できるactive runner identityがないためrc=125でcleanupを保留します。" >&2
+      exit 125
     fi
+    RUNNER_CLEANUP_FAILED=1
     return "$identity_status"
   fi
   RUNNER_SPAWN_IN_PROGRESS=0
@@ -348,9 +721,10 @@ run_bounded() {
     status=$?
   fi
   clear_active_runner
-  if [[ "$status" -eq 125 ]]; then
+  if [[ "$status" -eq 125 || "$status" -eq 137 || "$status" -eq 127 ]]; then
     RUNNER_CLEANUP_FAILED=1
-    echo "title visual QA guardの${label}がprocess group cleanup失敗(status=125)を返しました。run root cleanupを保留します。" >&2
+    status=125
+    echo "title visual QA guardの${label}がrunner cleanup不成立(status=125)を返しました。run root cleanupを保留します。" >&2
   fi
   if [[ "$status" -ne 0 ]]; then
     echo "title visual QA guardの${label}が失敗しました: status=$status" >&2
