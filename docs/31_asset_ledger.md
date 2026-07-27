@@ -16,14 +16,15 @@ RIGHTS-01A状態marker（`docs/qa/evidence/licensing/README.md` の未完/完了
 - `[RIGHTS-01A:U-01]=pending`
 - `[RIGHTS-01A:U-02]=pending`
 - `[RIGHTS-01A:U-03]=pending`
-- `[RIGHTS-01A:U-04]=pending`
+- `[RIGHTS-01A:U-04]=complete`
+- `[RIGHTS-01A:U-04-REPLACEMENT]=integrated`
 - `[RIGHTS-01A:U-05]=pending`
 - `[RIGHTS-01A:U-06]=pending`
 - `[RIGHTS-01A:U-08]=pending`
 
-2026-07-12の全件監査は `docs/qa/evidence/licensing/2026-07-12_RIGHTS-01A_AUDIT.md`。リポジトリ側の棚卸し・証拠受入準備は完了したが、U-01〜U-06・U-08は外部証拠待ちであり、RIGHTS-01A全体は未完了。
+2026-07-12の全件監査は `docs/qa/evidence/licensing/2026-07-12_RIGHTS-01A_AUDIT.md`。U-04は2026-07-27に旧iconのrejected decision、差し替えproduct、配線、replacement rights attestationを保存して完了した。U-01〜U-03・U-05・U-06・U-08は外部証拠待ちであり、RIGHTS-01A全体は未完了。
 
-2026-07-18に所有者回答として、製品コードの権利者名候補 `奥村 龍晃` または `OKUMURA RYUKOU` と、現行 `assets/icon.svg` の製品不採用を受領した。公開表記は日本語＋ローマ字併記 `奥村 龍晃（OKUMURA RYUKOU）` を推奨するが、exact表記は未確定。U-05はexact表記と、非公開原本を確認したcanonical attestation、証拠index同期が未保存のため、`LICENSE.md` のplaceholderとmarkerを`pending`のまま維持する。U-04も差し替え製品とその権利証拠が台帳化されるまで`pending`であり、現行iconの不採用判断だけで完了扱いにしない。
+2026-07-18に所有者回答として、製品コードの権利者名候補 `奥村 龍晃` または `OKUMURA RYUKOU` と、現行 `assets/icon.svg` の製品不採用を受領した。公開表記は日本語＋ローマ字併記 `奥村 龍晃（OKUMURA RYUKOU）` を推奨するが、exact表記は未確定。U-05はexact表記と、非公開原本を確認したcanonical attestation、証拠index同期が未保存のため、`LICENSE.md` のplaceholderとmarkerを`pending`のまま維持する。U-04は2026-07-27に差し替えproductとdecision/replacement rights attestationを台帳化して解決済み。
 
 ## 1. フォント — 記入済み・問題なし
 
@@ -86,6 +87,7 @@ RIGHTS-01A状態marker（`docs/qa/evidence/licensing/README.md` の未完/完了
 | `cooking/c3_exp_burst_source.png` | `tools/cooking_c3_product.py` | `assets/showcase/cooking/exp_burst_frame.png`（2026-07-18 C3採用、760×220 RGBA、中央の暖色放射光・青緑アクセント・粒子だけ（文字/数値/UI/料理/魚なし）） | OpenAI built-in image generationで作成した文字なしsource（参照03は方向性比較だけに使用）、processorはsourceだけを決定的に縮小・透過整形し、入力権利・第三者権利clearanceはU-08待ち |
 | `status/status_player_fishing_source.png` | `process_status_r5a_assets.py` | `assets/showcase/status/status_player_fishing_portrait.png`（2026-07-14、採用済み。256×256円形alpha、文字/UI/魚なし） | OpenAI built-in image generationによるsource。`reference/08_status_screen_mockup.png`をスタイル/構図参照入力に使用。入力権利・第三者権利clearanceはU-08待ち |
 | `status/status_r5b_shell_source.png` | `process_status_r5b_assets.py` | `assets/showcase/status/status_panel_frame.png`, `status_dark_frame.png`, `status_screen_shell.png`（2026-07-17採用。木・真鍮・羊皮紙/濃紺のscreen-local 9-sliceと外周shell。文字・画面部品・魚なし） | OpenAI built-in image generationによるsource。`reference/08_status_screen_mockup.png`は木・真鍮・紙の素材階層だけをスタイル参照として使用し、processorは生成sourceだけを決定的加工。入力権利・第三者権利clearanceはU-08待ち |
+| `title_exterior/tsuri_quest_product_icon_source.png`, `title_exterior/tsuri_quest_product_splash_source.png` | `tools/process_title_exterior_assets.py` | `assets/product/tsuri_quest_product_icon.png`, `assets/product/tsuri_quest_product_splash.png`（2026-07-27 U-04採用） | OpenAI built-in image generationのテキストプロンプトのみで生成した文字なしsource（生成記録: task `019FA36D-0738-7D22-B42C-C74F580B20C6`）。第三者画像やreference画素を入力せず、processorはsourceだけを決定的正規化。U-04 task-local replacement recordは完了、AI画像全体の入力権利・第三者権利clearanceはU-03待ち・U-08待ち |
 
 ## 3. 音源（BGM / SE） — 条件確認済み・証拠待ち
 
@@ -125,6 +127,8 @@ generate外画像に加え、§2.2のsource-consuming出力も対象。OpenAI Te
 | ステータスR5-A 海釣り人portrait | `tools/source_assets/status/status_player_fishing_source.png` → `assets/showcase/status/status_player_fishing_portrait.png` | OpenAI built-in image generation（2026-07-14）。`reference/08_status_screen_mockup.png` はスタイル/円形構図参照として生成入力に使用し、processorは生成sourceだけを消費 | OpenAI Terms上のOutput帰属という一般条件のみ確認。参照入力の権利・出力の第三者権利clearanceはU-08待ち | 未完 |
 | ステータスR5-B 木・真鍮・紙screen shell | `tools/source_assets/status/status_r5b_shell_source.png` → `assets/showcase/status/status_panel_frame.png` / `status_dark_frame.png` / `status_screen_shell.png` | OpenAI built-in image generation（2026-07-17）。正式参照を木・真鍮・羊皮紙の素材階層参照として使用。sourceは文字・画面部品・魚なし、processorは固定crop/9-slice/濃紺grade/alpha matte除去だけを行う | OpenAI Terms上のOutput帰属という一般条件のみ確認。参照入力の権利・出力の第三者権利clearanceはU-08待ち | 未完 |
 | 水中FIGHT-A2 下段140pxスリムバー | `tools/source_assets/underwater/fight_a2_slim_bar_frame_source.png` → `assets/showcase/underwater/fight_slim_bar_frame.png` | OpenAI built-in image generation（2026-07-17）。文字・数字・ゲージ・魚・アイコン・キー表記なしの専用プロンプトから生成し、`tools/process_fight_a2_slim_bar.py` は生成sourceだけを固定しきい値crop・1280×140縮小・軽いgradeで製品化。reference画素とruntime画素はprocessor入力に使わない | OpenAI Terms上のOutput帰属という一般条件のみ確認。第三者画像入力なし。出力の第三者権利clearanceはU-08待ち | 未完 |
+| E11-EXTERIOR U-04 製品icon | `tools/source_assets/title_exterior/tsuri_quest_product_icon_source.png` → `tools/process_title_exterior_assets.py` → `assets/product/tsuri_quest_product_icon.png` | OpenAI built-in image generation（2026-07-27、テキストプロンプトのみ、第三者画像/reference画素なし、生成記録task `019FA36D-0738-7D22-B42C-C74F580B20C6`）で魚＋釣り針＋波の文字なしsourceを生成し、processorで1024×1024 RGBへ正規化。source SHA-256=`afdfe5abb0765c617c69ea5195e325ddbce878b689594e537fae54c003257ac4`、product SHA-256=`a630ecdb8add8bfc9752bcfc58fd7ad8310c10907d37353bb64b7f7af68f09e3` | OpenAI Terms上のOutput帰属の一般条件を確認。U-04 task-local replacement recordは `docs/qa/evidence/licensing/attestations/U-04_replacement_rights.md` で確認。AI画像全体の入力権利・第三者権利clearanceはU-03待ち・U-08待ち | U-04解決済み / U-03待ち・U-08待ち |
+| E11-EXTERIOR U-04 boot splash | `tools/source_assets/title_exterior/tsuri_quest_product_splash_source.png` → `tools/process_title_exterior_assets.py` → `assets/product/tsuri_quest_product_splash.png` | OpenAI built-in image generation（2026-07-27、テキストプロンプトのみ、第三者画像/reference画素なし、生成記録task `019FA36D-0738-7D22-B42C-C74F580B20C6`）で中央safe areaを持つ文字なし海景sourceを生成し、processorで1920×1080 RGBへ正規化。source SHA-256=`9753bb7d01f0a07de16d21e95ed64a6d6713de91f654795d68f7a73137434c7e`、product SHA-256=`f98514b8b56ff9fafae67af424a7a14495e2d2777438f9de1419f0e70fe825b8` | OpenAI Terms上のOutput帰属の一般条件を確認。U-04外装差し替えsliceへ統合。AI画像全体の入力権利・第三者権利clearanceはU-03待ち・U-08待ち | U-03待ち・U-08待ち |
 | TACKLE-T1 marlin 詳細大絵 | `tools/source_assets/tackle_shop/t1_marlin_detail_source.png` → `tools/process_tackle_shop_t1_marlin.py` → `assets/showcase/tackle_shop/shop_detail_item_sheet.png` index 4 | OpenAI built-in image generation（2026-07-18）。文字・数字・UIなしの竿＋両軸リールsourceを、チェッカー背景除去・alpha bbox・384×224 deterministic processorで整形。`reference/`画素は製品processorへ入力していない | OpenAI Terms上のOutput帰属という一般条件のみ確認。生成sourceの個別入力権利・第三者権利clearanceはU-08待ち | 未完 |
 | reference 完成イメージ一式 | `reference/`（`.gdignore` 済で原本は製品非同梱） | OpenAI生成画像、またはPIL生成との従前記録 | `reference/02` と `reference/cooking_flow/01` は§2.2のとおり製品PNGへcrop/blendされているため、原本非同梱だけではclearできない。その他referenceも派生利用有無をU-03で監査 | 未完 |
 | 各画面の背景など generate スクリプト外のPNG | 各 `assets/showcase/{screen}/` | **未確定**。OpenAI利用との従前メモはあるが、ファイル単位の生成サービス・日付・作成者申告がなく推定を確定へ昇格できない | サービス確定後、その生成時点の規約と入力権利を確認 | ユーザー入力待ち（証拠index U-03・U-08） |
@@ -140,7 +144,7 @@ generate外画像に加え、§2.2のsource-consuming出力も対象。OpenAI Te
 | 項目 | 状態 |
 |---|---|
 | 正式製品名「釣りクエスト ～海釣り編～」の商標調査 | 正式名称 / v1.0.0は決定#20で確定済み。販売地域・商標対象区分の確定と、その範囲での公式DB検索・必要な専門家確認の証跡は未完（証拠index U-06）。類似検索だけで法的clearance完了とは扱わない |
-| `assets/icon.svg`（魚と釣り針のcustom SVG。Godotデフォルトではない） | commit `9a9974a`（2026-06-24）で新規追加された履歴は確認済み。U-04 decisionの現行原本bytesはSHA-256 `493a29b86943751f2441343ebc347a9fa42b046032dedd7d1fcb86fd51567595`へ固定し、非採用後に原本を削除しても同一bytesの再利用を差し替えと認めない。2026-07-18の所有者回答で**製品不採用**を確定し、新規製品iconを制作中。差し替え製品の作者・作成手段・権利者・製品bytesが台帳化されるまで、差し替え製品側の権利者申告待ち（証拠index U-04）としてpendingを維持 |
+| `assets/icon.svg`（魚と釣り針のcustom SVG。Godotデフォルトではない） | commit `9a9974a`（2026-06-24）で新規追加された履歴は確認済み。U-04 decisionの現行原本bytesはSHA-256 `493a29b86943751f2441343ebc347a9fa42b046032dedd7d1fcb86fd51567595`へ固定し、非採用後に原本を削除しても同一bytesの再利用を差し替えと認めない。2026-07-18の所有者回答で**製品不採用**を確定し、2026-07-27に `assets/product/tsuri_quest_product_icon.png` へ差し替えた。decision recordとreplacement rights attestation、製品配線・bytesは保存済み（U-04解決済み）。旧SVGは履歴・比較用に残し、製品iconとしては参照しない |
 | 製品コードのMIT権利者・適用範囲 | 2026-07-18の所有者回答は権利者名候補 `奥村 龍晃` または `OKUMURA RYUKOU`。公開表記は `奥村 龍晃（OKUMURA RYUKOU）` を推奨するがexact表記は未確定。MITの予定適用範囲はoriginal source codeとdocumentationで、第三者component・font・service-generated output・project-owned visual/audio assetは`LICENSE.md`のScopeで除外。exact表記、非公開原本を確認したU-05 canonical attestation、証拠index同期が未保存のため、`LICENSE.md` placeholderと監査schema上の `ユーザー入力待ち（証拠index U-05）` を維持 |
 | macOS直接配布の署名・公証 | 初回itch.io版v1.0.0は `Developer ID Application` 署名＋Hardened Runtime＋`notarytool`公証＋対象成果物へのstapleをRC必須ゲートとする。2026-07-18時点でApple Developer Program未加入、証明書未発行のため外部pending。未署名・未公証成果物は最小export spike / QAに限り、RC・発売成果物には採用しない |
 | Godot / font / 同梱依存notice | `THIRD_PARTY_NOTICES.md` を新設し、repoで確認できるGodot・LINE Seed JP・M PLUS 1pを列挙。初回販売=itch.io、対象OS=macOS Universal、bundle ID=`net.physical-balance-lab.tsuri-quest-umi`、予定slug=`tsuri-quest-umi`、store App ID=`未発行`は確定済み。正確なGodot export preset/templateへの配線と、clean exportへの必要notice・OFL全文の同梱確認は未完（証拠index U-07） |
@@ -187,3 +191,4 @@ generate外画像に加え、§2.2のsource-consuming出力も対象。OpenAI Te
 - 2026-07-18: 調理C3 `exp_burst_frame.png` をOpenAI built-in生成source + `tools/cooking_c3_product.py` の決定的processorへ移行。旧一括generator guard、EXP_GAIN_LEVELUPの採否前capture、原寸/320×180比較、他4状態の回帰証拠を同一コミットへ登録。U-08待ちは維持
 - 2026-07-18: TACKLE-T1としてmarlin詳細大絵のOpenAI built-in生成sourceを追加。専用processorでチェッカー背景除去・384×224整形を行い、既存詳細sheetのindex 4セルだけへatomic統合。`--check` / `--self-test`、非対象10セルdecoded RGBA不変検証、U-08 pendingを記録
 - 2026-07-18: 製品コード権利者名候補 `奥村 龍晃` / `OKUMURA RYUKOU` の所有者回答、日本語＋ローマ字併記の推奨、現行iconの製品不採用と差し替え待ち、Apple Developer Program未加入、およびitch.io版RCのDeveloper ID署名・Hardened Runtime・公証・staple必須方針を記録。U-04/U-05と署名証拠はpendingを維持し、LICENSE置換はexact表記とU-05 canonical attestationの確定時に行う
+- 2026-07-27: E11-EXTERIOR/U-04として、built-in imagegenのテキストプロンプトのみで文字・watermarkなしの製品icon/boot splashを生成。`tools/process_title_exterior_assets.py` でsource→productを正規化し、`project.godot`へ正式名・v1.0.0・icon・splashを配線。旧SVGのrejected decision、replacement rights、source/product SHA-256、title visual QA evidenceを保存し、U-04を解決済み化（U-03/U-08のAI画像全体監査は別途継続）

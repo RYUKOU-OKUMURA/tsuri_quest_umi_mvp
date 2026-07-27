@@ -1,0 +1,12 @@
+Evidence-ID: U-04
+Evidence-Type: icon-replacement-rights
+Original-SHA256: afdfe5abb0765c617c69ea5195e325ddbce878b689594e537fae54c003257ac4
+Reviewed-At: 2026-07-27
+Reviewer: codex-task-019FA36D
+Private-Storage-Reference: CODEX_TASK_019FA36D07387D22B42CC74F580B20C6
+Generation-Record-Reference: 019FA36D-0738-7D22-B42C-C74F580B20C6
+Redaction-Checked: true
+Finding: replacement-rights-verified
+Replacement-Asset-Path: assets/product/tsuri_quest_product_icon.png
+Replacement-Content-SHA256: a630ecdb8add8bfc9752bcfc58fd7ad8310c10907d37353bb64b7f7af68f09e3
+Replacement-Asset-Rights-Verified: true

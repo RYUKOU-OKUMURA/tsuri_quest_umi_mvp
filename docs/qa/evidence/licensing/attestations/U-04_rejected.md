@@ -1,0 +1,15 @@
+Evidence-ID: U-04
+Evidence-Type: icon-rights
+Original-SHA256: 493a29b86943751f2441343ebc347a9fa42b046032dedd7d1fcb86fd51567595
+Reviewed-At: 2026-07-27
+Reviewer: codex-task-019FA36D
+Private-Storage-Reference: CODEX_TASK_019FA36D07387D22B42CC74F580B20C6
+Generation-Record-Reference: 019FA36D-0738-7D22-B42C-C74F580B20C6
+Redaction-Checked: true
+Finding: icon-rights-verified
+Product-Decision: rejected
+Baseline-Original-Content-SHA256: 493a29b86943751f2441343ebc347a9fa42b046032dedd7d1fcb86fd51567595
+Replacement-Integrated: true
+Replacement-Product-Path: assets/product/tsuri_quest_product_icon.png
+Replacement-Content-SHA256: a630ecdb8add8bfc9752bcfc58fd7ad8310c10907d37353bb64b7f7af68f09e3
+Replacement-Rights-Attestation: docs/qa/evidence/licensing/attestations/U-04_replacement_rights.md

@@ -1,6 +1,6 @@
 # タイトル画面 QA判断ログ
 
-最終更新: 2026-07-15 / 状態: E7 freeze維持、INPUT-TITLE収束済み
+最終更新: 2026-07-27 / 状態: E7 freeze維持、INPUT-TITLE収束済み、E11-EXTERIOR/U-04完了
 参照: `docs/14_opening_title_showcase.md` の採用構成、および通常状態の現行runtime
 QA更新コマンド: `./tools/title_visual_qa.sh`
 
@@ -19,6 +19,17 @@ QA更新コマンド: `./tools/title_visual_qa.sh`
 | モーダルfocus | 表示中は背面slot／下段ボタンを`FOCUS_NONE` | `src/ui/title_screen.gd` | Tab／方向キーの背面漏れを防止 |
 | 通常focus graph | 選択中slotを初期focusとし、3slot／有効な続き・新規開始／設定を上下左右・Tabで循環 | `src/ui/title_screen.gd` | disabled操作を候補から除外。storage blocked時は設定だけを安全な初期focusにする |
 | モーダル復帰 | 難易度は「ふつう」、上書き確認は「キャンセル」を初期focusとし、決定／戻る後は呼び出し元の新規開始へ復帰 | `src/ui/title_screen.gd` | modal表示中は候補scopeを置換し、1入力1回を共通cancel契約で消費 |
+| 製品外装配線 | 正式名「釣りクエスト ～海釣り編～」、runtime `v1.0.0`、製品icon、boot splash | `project.godot` / `src/ui/title_screen.gd` | U-04で追加。既存titleの固定アンカー・3slot・ボタン・focus graphは不動 |
+
+## 1.1 E11-EXTERIOR/U-04 freeze・採否
+
+- 不動値: 既存titleのロゴ、魚、menu枠、3slot、状態欄、下段2ボタン、全focus契約、モーダル矩形、Palette/GameFonts、`config/use_custom_user_dir=true`、`config/custom_user_dir_name="tsuri_quest_umi"`。
+- 採用icon: `assets/product/tsuri_quest_product_icon.png`。1024×1024 RGB、魚＋釣り針＋波の主シルエットが縮小時にも読めるため採用。
+- 採用splash: `assets/product/tsuri_quest_product_splash.png`。1920×1080 RGB、中央safe areaへruntime titleを置ける文字なし海景のため採用。
+- 不採用: 旧 `assets/icon.svg`。U-04 rejected decisionとして保存し、製品配線から外した。新候補は同一状態比較でtitle本体のレイアウトを変えず、外装要件を満たしたため採用。
+- 生成/処理: 2026-07-27にbuilt-in imagegenへテキストプロンプトのみを入力し、第三者画像・reference画素を使わず生成。`tools/process_title_exterior_assets.py` でsource→productを決定的正規化。
+- 永続証拠: `docs/qa/evidence/title/2026-07-27_u04_before_after_{normal,empty,occupied,3slot,difficulty,overwrite,storage_blocked,invalid_artifact}.png` と対応する `2026-07-27_u04_shrink_*.png`を保存。`2026-07-27_u04_boot_splash_runtime.png` は実起動時のGodot window capture（1回の起動で6 frameを採取し最小差を採用、独立2 runともmean difference=8.40）、`2026-07-27_u04_product_icon_shrink.png` は128/64/32pxの縮小実寸比較。product icon/splashの原寸は採用製品本体と台帳hashで監査し、同一bytesの重複QAコピーは残さない。
+- 永続化経路: 通常の `tools/title_visual_qa.sh` はrun固有 `/tmp/tsuri_title_qa_outputs*`を終了後も保持してレビュー可能にし、固定日付evidenceを更新しない。差し替え後の永続化は `tools/title_exterior_visual_qa_persist.sh` の明示flag経由だけで行い、wrapperはevidenceへコピー後にrun出力を削除する。保持契約は `tools/title_visual_qa_output_contract.sh` でfixture確認済み。
 
 ## 2. 不採用・再試行禁止リスト
 
@@ -44,7 +55,7 @@ QA更新コマンド: `./tools/title_visual_qa.sh`
 
 ## 5. 現在の残ギャップ
 
-- 正式製品名・v1.0.0外装は後続。
+- E11-EXTERIOR/U-04のtitle外装は完了。U-01/U-02/U-03/U-05/U-06/U-08、U-07のexport包装はこの画面sliceの対象外。
 
 ## 6. E7状態契約（freeze）
 
@@ -67,6 +78,8 @@ QA更新コマンド: `./tools/title_visual_qa.sh`
 | overwrite | slot1=Lv12/12時間34分、hard | 5項目最終確認 | 背面の既存全矩形 | モーダル | `title/2026-07-12_e7_overwrite.png` | 確認1回、cancel初期focus、確認後開始 |
 
 ## 7. 判断ログ（直近パスのみ）
+
+2026-07-27 E11-EXTERIOR/U-04を採用。正式製品名を`project.godot`へ設定し、versionを`1.0.0`、runtime version文言を`v1.0.0 / Godot 4.7`へ更新。新規iconは魚＋釣り針＋波の主シルエット、splashは中央safe areaを持つ文字なし海景として、built-in imagegenのテキストプロンプトのみから生成し、`tools/process_title_exterior_assets.py`で統一処理した。旧`assets/icon.svg`はrejected decision、差し替えrights attestation、source/product SHA-256を`docs/qa/evidence/licensing/`へ保存。Godot 4.7・1280×720で通常、empty、occupied、3slot、difficulty、overwrite、storage blocked、invalid artifactをbefore/after同一状態で比較し、縮小比較も永続保存。別経路で実起動boot splashとicon 128/64/32px縮小を撮影・実寸検査した。既存titleの全矩形、3slot、ボタン、focus、save安全契約は不動。
 
 2026-07-15 INPUT-TITLE局所upliftを採用。動かしたのはfocus候補scope、隣接graph、初期focus、modal cancel／復帰だけで、ロゴ、魚、menu枠、3slot、下段2ボタン、設定ボタン、モーダルの全矩形・素材・配色・フォント・save安全契約は不動。実`InputEventKey`と実viewport mouse eventの専用smokeで、通常、storage blocked、future guard、invalid artifact、difficulty、overwriteを検証し、disabled skip、全enabled到達、決定1回、modal背面遮断、cancel後の新規開始focus復帰、mouse click回帰を確認した。E11 strict findingはタイトル3件から0件。原寸証拠は`docs/qa/evidence/title/2026-07-15_input_normal_settings_focus.png`と`docs/qa/evidence/title/2026-07-15_input_overwrite_cancel_focus.png`。`./tools/title_visual_qa.sh`、`title_input_smoke.tscn`、`./tools/save_system_verify.sh`、`./tools/validate_project.sh`はgreen。`./tools/e11_qa_harness_verify.sh`は入力probe自体を通過し、共有`release_test_manifest.txt`へ新規smokeを登録する親統合作業だけを残す。
 

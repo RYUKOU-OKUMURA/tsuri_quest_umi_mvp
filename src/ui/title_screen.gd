@@ -187,7 +187,7 @@ func _build_menu(root: Control) -> void:
 
 
 func _build_version(root: Control) -> void:
-	var version_label := make_shadow_label("MVP Prototype v0.1 / Godot 4.7", 14, Palette.TITLE_VERSION_TEXT, 1, Palette.TITLE_VERSION_OUTLINE, Palette.TITLE_MENU_SHADOW)
+	var version_label := make_shadow_label("v1.0.0 / Godot 4.7", 14, Palette.TITLE_VERSION_TEXT, 1, Palette.TITLE_VERSION_OUTLINE, Palette.TITLE_MENU_SHADOW)
 	_apply_title_font(version_label, false)
 	version_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	version_label.anchor_left = 0.550

@@ -27,6 +27,7 @@ ATTESTATION_FIELDS = {
     "Evidence-ID", "Evidence-Type", "Original-SHA256", "Reviewed-At", "Reviewer",
     "Private-Storage-Reference", "Redaction-Checked", "Finding",
 }
+OPTIONAL_ATTESTATION_FIELDS = {"Generation-Record-Reference"}
 TYPE_SPECIFIC_FIELDS = {
     "suno-track-provenance": {"Asset-Count", "One-to-One-Mapping-Verified"},
     "suno-paid-period": {
@@ -619,7 +620,7 @@ def parse_attestation(path: Path, asset_root: Path = ROOT) -> dict[str, str]:
         text, path, allow_official_urls=False,
         allowed_repo_tokens=attestation_repo_tokens(fields, asset_root),
     )
-    allowed_fields = ATTESTATION_FIELDS | TYPE_SPECIFIC_FIELDS[evidence_type]
+    allowed_fields = ATTESTATION_FIELDS | OPTIONAL_ATTESTATION_FIELDS | TYPE_SPECIFIC_FIELDS[evidence_type]
     dynamic_patterns = {
         "suno-track-provenance": (r"Track-\d{2,4}",),
         "ai-image-provenance": (r"Item-\d{4,6}", r"Provenance-\d{4,6}"),
@@ -680,6 +681,20 @@ def parse_attestation(path: Path, asset_root: Path = ROOT) -> dict[str, str]:
         r"(?:^|[-_.])(?:ACCOUNT|BILLING|BILL|INVOICE|PAYMENT|TRANSACTION|ORDER|RECEIPT|CARD|LAST4)(?=[-_.\d]|$)",
         fields["Private-Storage-Reference"],
     ), f"Private-Storage-Reference contains a prohibited billing/account identifier: {path}"
+    if "Generation-Record-Reference" in fields:
+        assert fields["Evidence-ID"] == "U-04", (
+            f"Generation-Record-Reference is only valid for U-04 task-local evidence: {path}"
+        )
+        assert re.fullmatch(
+            r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}",
+            fields["Generation-Record-Reference"],
+        ), f"Generation-Record-Reference must be a non-secret task ID: {path}"
+        expected_private_reference = (
+            "CODEX_TASK_" + fields["Generation-Record-Reference"].replace("-", "")
+        )
+        assert fields["Private-Storage-Reference"] == expected_private_reference, (
+            f"Generation-Record-Reference must map to the private record reference: {path}"
+        )
     assert fields["Redaction-Checked"] == "true", f"redaction must be confirmed: {path}"
     assert fields["Finding"] == FINDING_CODES[evidence_type], (
         f"Finding must use the closed safe code for {evidence_type}: {path}"
@@ -1736,6 +1751,72 @@ def run_negative_self_tests() -> None:
             "U-04 replacement-rights record contains decision payload",
             lambda: audit_evidence_tree(root),
         )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        fixture_root = Path(temp_dir)
+        evidence_root = fixture_root / "evidence"
+        asset = fixture_root / "assets/product_icon.svg"
+        asset.parent.mkdir(parents=True)
+        asset.write_text("<svg>task-local-fixture</svg>", encoding="utf-8")
+        asset_digest = file_sha256(asset)
+        task_id = "01234567-89AB-CDEF-0123-456789ABCDEF"
+        private_reference = "CODEX_TASK_0123456789ABCDEF0123456789ABCDEF"
+        task_local_lines = (
+            "Evidence-ID: U-04", "Evidence-Type: icon-replacement-rights",
+            f"Original-SHA256: {'1234567890abcdef' * 4}", "Reviewed-At: 2026-07-11",
+            "Reviewer: reviewer-1", f"Private-Storage-Reference: {private_reference}",
+            f"Generation-Record-Reference: {task_id}", "Redaction-Checked: true",
+            "Finding: replacement-rights-verified",
+            "Replacement-Asset-Path: assets/product_icon.svg",
+            f"Replacement-Content-SHA256: {asset_digest}",
+            "Replacement-Asset-Rights-Verified: true",
+        )
+        positive = evidence_root / "attestations/U-04_task_local_positive.md"
+        positive.parent.mkdir(parents=True)
+        positive.write_text("\n".join(task_local_lines), encoding="utf-8")
+        parsed_positive = audit_evidence_tree(evidence_root, asset_root=fixture_root)
+        assert parsed_positive[positive.resolve()]["Generation-Record-Reference"] == task_id
+        outside_u04_lines = (
+            "Evidence-ID: U-05", "Evidence-Type: license-holder",
+            f"Original-SHA256: {'1234567890abcdef' * 4}", "Reviewed-At: 2026-07-11",
+            "Reviewer: reviewer-1", f"Private-Storage-Reference: {private_reference}",
+            f"Generation-Record-Reference: {task_id}", "Redaction-Checked: true",
+            "Finding: license-holder-verified", "License-Holder-Matches-LICENSE: true",
+        )
+        for label, candidate_lines, filename in (
+            (
+                "Generation-Record-Reference outside U-04",
+                outside_u04_lines,
+                "U-05_generation_other.md",
+            ),
+            (
+                "invalid Generation-Record-Reference UUID",
+                tuple(
+                    "Generation-Record-Reference: not-a-uuid"
+                    if line.startswith("Generation-Record-Reference:") else line
+                    for line in task_local_lines
+                ),
+                "U-04_generation_invalid_uuid.md",
+            ),
+            (
+                "Generation-Record-Reference private mapping mismatch",
+                tuple(
+                    "Private-Storage-Reference: CODEX_TASK_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+                    if line.startswith("Private-Storage-Reference:") else line
+                    for line in task_local_lines
+                ),
+                "U-04_generation_private_mismatch.md",
+            ),
+        ):
+            candidate = evidence_root / "attestations" / filename
+            candidate.write_text("\n".join(candidate_lines), encoding="utf-8")
+            must_fail(
+                label,
+                lambda evidence=evidence_root, assets=fixture_root: audit_evidence_tree(
+                    evidence, asset_root=assets,
+                ),
+            )
+            candidate.unlink()
 
     for embedded in (
         "![billing](data:image/png;base64,AAAA)",
@@ -2974,6 +3055,8 @@ def main(management_text_overrides: dict[Path, str] | None = None) -> int:
             # TACKLE-T1 consumes only its dedicated OpenAI-authored marlin source;
             # keep the one-cell pilot processor inventoried for U-03/U-08 tracking.
             "process_tackle_shop_t1_marlin.py",
+            # E11-EXTERIOR consumes only its dedicated text-only imagegen sources.
+            "process_title_exterior_assets.py",
             "process_underwater_fish_assets.py",
         }
         known_non_product_or_intermediate_consumers = {

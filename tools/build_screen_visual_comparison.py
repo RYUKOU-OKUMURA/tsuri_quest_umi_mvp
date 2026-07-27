@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import tempfile
 from pathlib import Path
 
@@ -34,26 +35,26 @@ PRESETS = {
     "title_e7": [
         {
             "id": f"TITLE_E7_{state.upper()}",
-            "reference": Path("/tmp/tsuri_title_empty.png"),
-            "capture": Path(f"/tmp/tsuri_title_{state}.png"),
-            "out": Path(f"/tmp/tsuri_title_{state}_compare.png"),
+            "reference": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / "tsuri_title_empty.png",
+            "capture": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / f"tsuri_title_{state}.png",
+            "out": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / f"tsuri_title_{state}_compare.png",
         }
         for state in ["occupied", "3slot", "difficulty", "overwrite"]
     ],
     "title_storage_block": [
         {
             "id": "TITLE_STORAGE_BLOCK",
-            "reference": Path("/tmp/tsuri_title_normal.png"),
-            "capture": Path("/tmp/tsuri_title_storage_blocked.png"),
-            "out": Path("/tmp/tsuri_title_storage_blocked_compare.png"),
+            "reference": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / "tsuri_title_normal.png",
+            "capture": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / "tsuri_title_storage_blocked.png",
+            "out": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / "tsuri_title_storage_blocked_compare.png",
         }
     ],
     "title_invalid_artifact": [
         {
             "id": "TITLE_INVALID_ARTIFACT",
-            "reference": Path("/tmp/tsuri_title_normal.png"),
-            "capture": Path("/tmp/tsuri_title_invalid_artifact.png"),
-            "out": Path("/tmp/tsuri_title_invalid_artifact_compare.png"),
+            "reference": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / "tsuri_title_normal.png",
+            "capture": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / "tsuri_title_invalid_artifact.png",
+            "out": Path(os.environ.get("TSURI_TITLE_QA_TMP_DIR", "/tmp")) / "tsuri_title_invalid_artifact_compare.png",
         }
     ],
     "status": [
