@@ -91,7 +91,7 @@ run_managed() {
   python3 "$ROOT/tools/export_command_runner.py" run \
     --timeout-seconds "${TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS:-1800}" \
     --term-grace-seconds 1 \
-    --log "$managed_child_log" -- "$@" &
+    --log "$managed_child_log" --echo -- "$@" &
   managed_child_pid=$!
   managed_child_pgid="$(ps -o pgid= -p "$managed_child_pid" 2>/dev/null | tr -d ' ' || true)"
   if wait "$managed_child_pid"; then

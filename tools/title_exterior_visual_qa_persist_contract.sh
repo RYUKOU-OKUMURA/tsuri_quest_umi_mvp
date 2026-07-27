@@ -108,6 +108,7 @@ if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == hang ]]; then
   while true; do sleep 1; done
 fi
 if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == fail ]]; then
+  echo 'intentional same-state failure' >&2
   exit 41
 fi
 FAKE_SAME_STATE
@@ -118,6 +119,7 @@ cat >"$fixture_tools/title_exterior_boot_capture.sh" <<'FAKE_BOOT_CAPTURE'
 set -euo pipefail
 if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == boot_fail ]]; then
   printf 'partial-boot\n' >"$TSURI_BOOT_CAPTURE_OUTPUT"
+  echo 'intentional boot failure' >&2
   exit 42
 fi
 printf 'boot-capture\n' >"$TSURI_BOOT_CAPTURE_OUTPUT"
@@ -181,6 +183,7 @@ TSURI_TITLE_VISUAL_QA_PERSIST=1 \
 failure_status=$?
 set -e
 [[ "$failure_status" != 0 ]] || { echo "same-state failure fixture unexpectedly succeeded" >&2; exit 1; }
+rg -q 'intentional same-state failure' "$fixture_root/failure.log"
 for target in "${tracked_paths[@]}"; do
   shasum -a 256 "$target"
 done >"$hashes_after"
@@ -238,6 +241,7 @@ TSURI_TITLE_VISUAL_QA_PERSIST=1 \
 boot_failure_status=$?
 set -e
 [[ "$boot_failure_status" != 0 ]] || { echo "boot failure fixture unexpectedly succeeded" >&2; exit 1; }
+rg -q 'intentional boot failure' "$fixture_root/boot_failure.log"
 for target in "${tracked_paths[@]}"; do
   shasum -a 256 "$target"
 done >"$hashes_after"
