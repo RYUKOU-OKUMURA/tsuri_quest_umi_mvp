@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_contractXXXXXX)"
 fake_godot="$fixture_root/fake_godot"
 fixture_png="$ROOT/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
 evidence_dir="$ROOT/docs/qa/evidence/title"
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 tracked_paths=()
@@ -24,6 +25,8 @@ publish_dirs_before="$fixture_root/publish_dirs_before.txt"
 publish_dirs_after="$fixture_root/publish_dirs_after.txt"
 transaction_dirs_before="$fixture_root/transaction_dirs_before.txt"
 transaction_dirs_after="$fixture_root/transaction_dirs_after.txt"
+parallel_trace="$fixture_root/parallel_lock.trace"
+parallel_worktree="$fixture_root/parallel_worktree"
 dirty_marker="$ROOT/.title_exterior_same_state_capture_contract_dirty"
 provenance_worktree="$fixture_root/provenance_worktree"
 cleanup() {
@@ -32,6 +35,9 @@ cleanup() {
 	fi
 	if [[ -d "$provenance_worktree" ]]; then
 		git -C "$ROOT" worktree remove --force "$provenance_worktree" >/dev/null 2>&1 || true
+	fi
+	if [[ -d "$parallel_worktree" ]]; then
+		git -C "$ROOT" worktree remove --force "$parallel_worktree" >/dev/null 2>&1 || true
 	fi
 	if [[ -d "$fixture_root" ]]; then
 		find "$fixture_root" -depth -delete
@@ -58,6 +64,9 @@ if [[ "${TSURI_TITLE_PREVIEW_MODE-}" == "occupied" ]]; then
 	fi
 fi
 cp "$TSURI_TITLE_EXTERIOR_CONTRACT_PNG" "$TSURI_TITLE_PREVIEW_OUT"
+if [[ -n "${TSURI_TITLE_EXTERIOR_CONTRACT_TAG:-}" ]]; then
+	printf '%s\n' "$TSURI_TITLE_EXTERIOR_CONTRACT_TAG" >>"$TSURI_TITLE_PREVIEW_OUT"
+fi
 FAKE_GODOT
 chmod +x "$fake_godot"
 
@@ -144,4 +153,43 @@ if ! cmp -s "$transaction_dirs_before" "$transaction_dirs_after"; then
 	echo "mid-publish failure fixture changed the pre-existing transaction directory set" >&2
 	exit 1
 fi
+
+# Two direct same-state runs must be single-writer. The failing run may be
+# scheduled before or after success, but its rollback must never erase the
+# successful run's final batch.
+: >"$parallel_trace"
+git -C "$ROOT" worktree add --detach "$parallel_worktree" HEAD >/dev/null
+parallel_fixture_png="$parallel_worktree/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+set +e
+TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES=5 \
+TSURI_TITLE_EXTERIOR_CONTRACT_TAG=parallel-failure TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_trace" \
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$parallel_fixture_png" \
+	"$parallel_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/parallel_failure.log" 2>&1 &
+parallel_failure_pid=$!
+TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish TSURI_TITLE_EXTERIOR_CONTRACT_TAG=parallel-success \
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_trace" \
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$parallel_fixture_png" \
+	"$parallel_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/parallel_success.log" 2>&1 &
+parallel_success_pid=$!
+parallel_failure_status=0
+parallel_success_status=0
+wait "$parallel_failure_pid" || parallel_failure_status=$?
+wait "$parallel_success_pid" || parallel_success_status=$?
+set -e
+[[ "$parallel_failure_status" != "0" ]] || { echo "parallel failure run unexpectedly succeeded" >&2; exit 1; }
+[[ "$parallel_success_status" == "0" ]] || { echo "parallel success run failed: $parallel_success_status" >&2; exit 1; }
+awk '
+  /event=acquired$/ { acquired++; active++; if (active != 1) exit 1 }
+  /event=released$/ { released++; active--; if (active != 0) exit 1 }
+  END { if (acquired != 2 || released != 2 || active != 0) exit 1 }
+' "$parallel_trace"
+rg -q 'parallel-success' "$parallel_worktree/docs/qa/evidence/title/2026-07-27_u04_after_normal.png"
+[[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || {
+	echo "parallel lock residue remains" >&2
+	exit 1
+}
+for target in "${tracked_paths[@]}"; do
+	shasum -a 256 "$target"
+done >"$after_hashes"
+cmp -s "$before_hashes" "$after_hashes"
 echo "title_exterior_same_state_capture_contract: failed capture leaves tracked before/after hashes unchanged"

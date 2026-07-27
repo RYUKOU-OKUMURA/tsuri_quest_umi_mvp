@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 fixture_root="$(mktemp -d /tmp/tsuri_title_qa_output_contract.XXXXXX)"
 fixture_home="$(mktemp -d /tmp/tsuri_title_qa_contract_homeXXXXXX)"
 fake_godot="$fixture_root/fake_godot"
+fixture_png="$ROOT/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
 cleanup() {
   rm -rf "$fixture_root" "$fixture_home"
 }
@@ -37,19 +38,7 @@ cat > "$fake_godot" <<'FAKE_GODOT'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ -n "${TSURI_TITLE_PREVIEW_OUT:-}" ]]; then
-  python3 - "$TSURI_TITLE_PREVIEW_OUT" <<'PY'
-from pathlib import Path
-from PIL import Image, ImageDraw
-import sys
-target = Path(sys.argv[1])
-target.parent.mkdir(parents=True, exist_ok=True)
-image = Image.new("RGB", (1280, 720), (8, 28, 48))
-draw = ImageDraw.Draw(image)
-draw.rectangle((80, 80, 560, 280), fill=(22, 94, 113))
-draw.rectangle((720, 400, 1180, 650), fill=(172, 128, 44))
-draw.ellipse((520, 220, 760, 460), fill=(198, 211, 205))
-image.save(target, format="PNG")
-PY
+  cp "$TSURI_TITLE_OUTPUT_CONTRACT_FIXTURE_PNG" "$TSURI_TITLE_PREVIEW_OUT"
 fi
 FAKE_GODOT
 chmod +x "$fake_godot"
@@ -64,7 +53,8 @@ done >"$fixed_hashes_before"
 qa_status=0
 # The retired persist flag must not re-enable the old live-after copy path.
 TSURI_GODOT_HOME="$fixture_home" TSURI_TITLE_QA_KEEP_OUTPUT=1 TSURI_TITLE_VISUAL_QA_PERSIST=1 TSURI_TITLE_VISUAL_QA_GUARD_ONLY=0 \
-  GODOT_BIN="$fake_godot" "$ROOT/tools/title_visual_qa.sh" >"$output_log" || qa_status=$?
+  TSURI_TITLE_OUTPUT_CONTRACT_FIXTURE_PNG="$fixture_png" GODOT_BIN="$fake_godot" \
+  "$ROOT/tools/title_visual_qa.sh" >"$output_log" || qa_status=$?
 if [[ "$qa_status" != "0" ]]; then
   cat "$output_log" >&2
   echo "title visual QA output retention fixture failed: status=$qa_status" >&2

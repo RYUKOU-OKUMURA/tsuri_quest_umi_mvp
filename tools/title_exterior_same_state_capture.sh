@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/tools/title_exterior_evidence_lock.sh"
 BASELINE_REF="7d3f159e70bcfea4f94d54871afe7c140c766007"
 GODOT_BIN="${GODOT_BIN:-/Applications/Godot.app/Contents/MacOS/Godot}"
 EVIDENCE_DIR="$ROOT/docs/qa/evidence/title"
@@ -67,12 +68,14 @@ cleanup_capture() {
 	if [[ -n "$transaction_root" && -d "$transaction_root" ]]; then
 		find "$transaction_root" -depth -delete
 	fi
+	release_title_exterior_evidence_lock
 	exit "$exit_status"
 }
 trap cleanup_capture EXIT
 trap 'exit 1' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
+acquire_title_exterior_evidence_lock
 
 assert_clean_after_source() {
 	local status head tree harness_blob
