@@ -55,8 +55,15 @@ FAKE_GODOT
 chmod +x "$fake_godot"
 
 output_log="$fixture_root/output.log"
+fixed_hashes_before="$fixture_root/fixed_hashes_before.txt"
+fixed_hashes_after="$fixture_root/fixed_hashes_after.txt"
+states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
+for state in "${states[@]}"; do
+  shasum -a 256 "$ROOT/docs/qa/evidence/title/2026-07-27_u04_after_${state}.png"
+done >"$fixed_hashes_before"
 qa_status=0
-TSURI_GODOT_HOME="$fixture_home" TSURI_TITLE_QA_KEEP_OUTPUT=1 TSURI_TITLE_VISUAL_QA_GUARD_ONLY=0 \
+# The retired persist flag must not re-enable the old live-after copy path.
+TSURI_GODOT_HOME="$fixture_home" TSURI_TITLE_QA_KEEP_OUTPUT=1 TSURI_TITLE_VISUAL_QA_PERSIST=1 TSURI_TITLE_VISUAL_QA_GUARD_ONLY=0 \
   GODOT_BIN="$fake_godot" "$ROOT/tools/title_visual_qa.sh" >"$output_log" || qa_status=$?
 if [[ "$qa_status" != "0" ]]; then
   cat "$output_log" >&2
@@ -68,6 +75,10 @@ if [[ -z "$qa_output_dir" || ! -d "$qa_output_dir" || ! -s "$qa_output_dir/tsuri
   echo "title visual QA output retention contract failed: $qa_output_dir" >&2
   exit 1
 fi
+for state in "${states[@]}"; do
+  shasum -a 256 "$ROOT/docs/qa/evidence/title/2026-07-27_u04_after_${state}.png"
+done >"$fixed_hashes_after"
+cmp -s "$fixed_hashes_before" "$fixed_hashes_after"
 if safe_remove_qa_output "/"; then
   echo "unsafe root cleanup target was accepted" >&2
   exit 1

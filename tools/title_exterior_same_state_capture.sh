@@ -5,13 +5,56 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BASELINE_REF="7d3f159e70bcfea4f94d54871afe7c140c766007"
 GODOT_BIN="${GODOT_BIN:-/Applications/Godot.app/Contents/MacOS/Godot}"
 EVIDENCE_DIR="$ROOT/docs/qa/evidence/title"
+CAPTURE_HARNESS_PATH="tools/title_preview.gd"
+WORKTREE_STATUS="$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all)"
+if [[ -n "$WORKTREE_STATUS" ]]; then
+	echo "same-state capture requires a clean after worktree before evidence publish:" >&2
+	echo "$WORKTREE_STATUS" >&2
+	exit 1
+fi
+AFTER_HEAD="$(git -C "$ROOT" rev-parse --verify HEAD^{commit})"
+AFTER_TREE="$(git -C "$ROOT" rev-parse --verify HEAD^{tree})"
+CAPTURE_HARNESS_BLOB="$(git -C "$ROOT" hash-object -- "$ROOT/$CAPTURE_HARNESS_PATH")"
 capture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_capture.XXXXXX)"
 baseline_root="$capture_root/baseline"
 after_root="$capture_root/after"
 baseline_home="$(mktemp -d /private/tmp/tsuri_title_exterior_baseline_homeXXXXXX)"
 after_home="$(mktemp -d /private/tmp/tsuri_title_exterior_after_homeXXXXXX)"
-publish_root=""
+transaction_root=""
+transaction_committed=0
+transaction_targets=()
+for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
+	transaction_targets+=(
+		"$EVIDENCE_DIR/2026-07-27_u04_before_${state}.png"
+		"$EVIDENCE_DIR/2026-07-27_u04_after_${state}.png"
+		"$EVIDENCE_DIR/2026-07-27_u04_before_after_${state}.png"
+		"$EVIDENCE_DIR/2026-07-27_u04_shrink_${state}.png"
+	)
+done
+transaction_targets+=(
+	"$EVIDENCE_DIR/2026-07-27_u04_same_state_capture_manifest.txt"
+)
+
+rollback_transaction() {
+	local target target_base restore_tmp
+	if [[ -z "$transaction_root" || ! -d "$transaction_root/backup" ]]; then
+		return 0
+	fi
+	for target in "${transaction_targets[@]}"; do
+		target_base="${target##*/}"
+		restore_tmp="$(mktemp "${target%/*}/.u04_same_state_restore.XXXXXX")" || return 1
+		cp "$transaction_root/backup/$target_base" "$restore_tmp" || return 1
+		mv -f "$restore_tmp" "$target" || return 1
+	done
+}
+
 cleanup_capture() {
+	local exit_status="$?"
+	trap - ERR INT TERM EXIT
+	set +e
+	if [[ "$transaction_committed" != "1" ]]; then
+		rollback_transaction
+	fi
 	if [[ -d "$capture_root" ]]; then
 		find "$capture_root" -depth -delete
 	fi
@@ -21,11 +64,36 @@ cleanup_capture() {
 	if [[ -d "$after_home" ]]; then
 		find "$after_home" -depth -delete
 	fi
-	if [[ -n "$publish_root" && -d "$publish_root" ]]; then
-		find "$publish_root" -depth -delete
+	if [[ -n "$transaction_root" && -d "$transaction_root" ]]; then
+		find "$transaction_root" -depth -delete
 	fi
+	exit "$exit_status"
 }
 trap cleanup_capture EXIT
+trap 'exit 1' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+assert_clean_after_source() {
+	local status head tree harness_blob
+	status="$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all)"
+	if [[ -n "$status" ]]; then
+		echo "same-state capture requires a clean after worktree before evidence publish:" >&2
+		echo "$status" >&2
+		return 1
+	fi
+	head="$(git -C "$ROOT" rev-parse --verify HEAD^{commit})"
+	tree="$(git -C "$ROOT" rev-parse --verify HEAD^{tree})"
+	if [[ "$head" != "$AFTER_HEAD" || "$tree" != "$AFTER_TREE" ]]; then
+		echo "same-state capture source changed during capture: expected $AFTER_HEAD/$AFTER_TREE, got $head/$tree" >&2
+		return 1
+	fi
+	harness_blob="$(git -C "$ROOT" hash-object -- "$ROOT/$CAPTURE_HARNESS_PATH")"
+	if [[ "$harness_blob" != "$CAPTURE_HARNESS_BLOB" ]]; then
+		echo "same-state capture harness changed during capture: $CAPTURE_HARNESS_PATH" >&2
+		return 1
+	fi
+}
 
 [[ -x "$GODOT_BIN" ]] || { echo "Godot not found: $GODOT_BIN" >&2; exit 1; }
 mkdir -p "$baseline_root" "$after_root"
@@ -88,30 +156,49 @@ for state in normal empty occupied 3slot difficulty overwrite storage_blocked in
 	capture_state "$ROOT" "$after_home" "$state" "$capture_root/after/$state.png"
 done
 
-# No tracked evidence is touched until all 16 captures have completed and been
-# checked. Each final move is same-directory/atomic; comparison generation starts
-# only after the complete before/after batch is in place.
+# No tracked evidence is touched until all 16 captures, comparisons, and
+# manifest validation have completed in a private transaction directory.
 for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
 	test -s "$capture_root/baseline/$state.png"
 	test -s "$capture_root/after/$state.png"
 done
-publish_root="$(mktemp -d "$EVIDENCE_DIR/.u04_same_state_publish.XXXXXX")"
-for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
-	cp "$capture_root/baseline/$state.png" "$publish_root/2026-07-27_u04_before_${state}.png"
-	cp "$capture_root/after/$state.png" "$publish_root/2026-07-27_u04_after_${state}.png"
+assert_clean_after_source
+transaction_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_transaction.XXXXXX)"
+mkdir -p "$transaction_root/backup" "$transaction_root/stage"
+for target in "${transaction_targets[@]}"; do
+	test -f "$target" && [[ ! -L "$target" ]]
+	cp "$target" "$transaction_root/backup/${target##*/}"
 done
 for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
-	mv -f "$publish_root/2026-07-27_u04_before_${state}.png" "$EVIDENCE_DIR/2026-07-27_u04_before_${state}.png"
-	mv -f "$publish_root/2026-07-27_u04_after_${state}.png" "$EVIDENCE_DIR/2026-07-27_u04_after_${state}.png"
+	cp "$capture_root/baseline/$state.png" "$transaction_root/stage/2026-07-27_u04_before_${state}.png"
+	cp "$capture_root/after/$state.png" "$transaction_root/stage/2026-07-27_u04_after_${state}.png"
 done
-
-python3 "$ROOT/tools/build_title_exterior_comparison.py" "$EVIDENCE_DIR"
+python3 "$ROOT/tools/build_title_exterior_comparison.py" "$transaction_root/stage"
 {
 	printf 'baseline_ref=%s\n' "$BASELINE_REF"
-	printf 'after_head=%s\n' "$(git -C "$ROOT" rev-parse HEAD)"
+	printf 'after_head=%s\n' "$AFTER_HEAD"
+	printf 'after_tree=%s\n' "$AFTER_TREE"
+	printf 'after_worktree=clean\n'
+	printf 'capture_harness_path=%s\n' "$CAPTURE_HARNESS_PATH"
+	printf 'capture_harness_blob=%s\n' "$CAPTURE_HARNESS_BLOB"
 	printf 'fixture=TSURI_TITLE_PREVIEW_DETERMINISTIC_MTIME=1; mtime=2026-07-27 09:00:00\n'
 	printf 'states=normal,empty,occupied,3slot,difficulty,overwrite,storage_blocked,invalid_artifact\n'
-	printf 'capture_source=git archive baseline plus current working-tree runtime; no prior evidence image reused\n'
+	printf 'capture_source=git archive baseline plus clean after commit tree/runtime; no prior evidence image reused\n'
+	printf 'capture_harness_rationale=after_head and after_tree identify the tracked runtime; capture_harness_blob identifies the shared title preview script, while bounded import rebuilds generated cache\n'
 	printf 'import_guard=export_command_runner.py run --timeout-seconds 60 --term-grace-seconds 1 --headless --editor --import --quit; failure replays baseline_import.log/after_import.log and reaps process group\n'
-} > "$EVIDENCE_DIR/2026-07-27_u04_same_state_capture_manifest.txt"
+} > "$transaction_root/stage/2026-07-27_u04_same_state_capture_manifest.txt"
+for target in "${transaction_targets[@]}"; do
+	test -s "$transaction_root/stage/${target##*/}"
+done
+assert_clean_after_source
+publish_move_count=0
+for target in "${transaction_targets[@]}"; do
+	mv -f "$transaction_root/stage/${target##*/}" "$target"
+	publish_move_count=$((publish_move_count + 1))
+	if [[ "${TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES:-}" == "$publish_move_count" ]]; then
+		echo "injected same-state publish failure after move $publish_move_count" >&2
+		exit 91
+	fi
+done
+transaction_committed=1
 echo "title_exterior_same_state_capture: 8 fresh baseline/after pairs from $BASELINE_REF"
