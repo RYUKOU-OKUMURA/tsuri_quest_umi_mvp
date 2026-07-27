@@ -4,10 +4,11 @@ set -euo pipefail
 # A failed capture must not publish a partially refreshed before/after batch.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_contractXXXXXX)"
+mutation_worktree="$fixture_root/mutation_worktree"
 fake_godot="$fixture_root/fake_godot"
-fixture_png="$ROOT/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+evidence_dir="$mutation_worktree/docs/qa/evidence/title"
+fixture_png="$evidence_dir/2026-07-27_u04_before_normal.png"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
-evidence_dir="$ROOT/docs/qa/evidence/title"
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 tracked_paths=()
 for state in "${states[@]}"; do
@@ -27,8 +28,9 @@ transaction_dirs_before="$fixture_root/transaction_dirs_before.txt"
 transaction_dirs_after="$fixture_root/transaction_dirs_after.txt"
 transaction_parent="$fixture_root/transactions"
 parallel_trace="$fixture_root/parallel_lock.trace"
-parallel_worktree="$fixture_root/parallel_worktree"
-dirty_marker="$ROOT/.title_exterior_same_state_capture_contract_dirty"
+parallel_worktree_a="$fixture_root/parallel_worktree_a"
+parallel_worktree_b="$fixture_root/parallel_worktree_b"
+dirty_marker="$mutation_worktree/.title_exterior_same_state_capture_contract_dirty"
 provenance_worktree="$fixture_root/provenance_worktree"
 cleanup() {
 	if [[ -e "$dirty_marker" ]]; then
@@ -37,9 +39,11 @@ cleanup() {
 	if [[ -d "$provenance_worktree" ]]; then
 		git -C "$ROOT" worktree remove --force "$provenance_worktree" >/dev/null 2>&1 || true
 	fi
-	if [[ -d "$parallel_worktree" ]]; then
-		git -C "$ROOT" worktree remove --force "$parallel_worktree" >/dev/null 2>&1 || true
-	fi
+	for worktree in "$mutation_worktree" "$parallel_worktree_a" "$parallel_worktree_b"; do
+		if [[ -d "$worktree" ]]; then
+			git -C "$ROOT" worktree remove --force "$worktree" >/dev/null 2>&1 || true
+		fi
+	done
 	if [[ -d "$fixture_root" ]]; then
 		find "$fixture_root" -depth -delete
 	fi
@@ -48,6 +52,25 @@ trap cleanup EXIT
 
 mkdir -p "$transaction_parent"
 export TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT="$transaction_parent"
+
+# Every fixture that can publish evidence runs in its own clean detached
+# worktree. The main checkout is a read-only subject of this contract.
+git -C "$ROOT" worktree add --detach "$mutation_worktree" HEAD >/dev/null
+
+main_tracked_paths=()
+for state in "${states[@]}"; do
+	main_tracked_paths+=(
+		"$ROOT/docs/qa/evidence/title/2026-07-27_u04_before_${state}.png"
+		"$ROOT/docs/qa/evidence/title/2026-07-27_u04_after_${state}.png"
+		"$ROOT/docs/qa/evidence/title/2026-07-27_u04_before_after_${state}.png"
+		"$ROOT/docs/qa/evidence/title/2026-07-27_u04_shrink_${state}.png"
+	)
+done
+main_tracked_paths+=("$ROOT/docs/qa/evidence/title/2026-07-27_u04_same_state_capture_manifest.txt")
+main_before_hashes="$fixture_root/main_before_hashes.txt"
+for target in "${main_tracked_paths[@]}"; do
+	shasum -a 256 "$target"
+done >"$main_before_hashes"
 
 find "$evidence_dir" -maxdepth 1 -type d -name '.u04_same_state_publish.*' -print | sort >"$publish_dirs_before"
 
@@ -77,7 +100,7 @@ chmod +x "$fake_godot"
 # A dirty after worktree must fail before any capture or publish operation.
 touch "$dirty_marker"
 set +e
-GODOT_BIN="$fake_godot" "$ROOT/tools/title_exterior_same_state_capture.sh" >"$fixture_root/dirty.log" 2>&1
+GODOT_BIN="$fake_godot" "$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/dirty.log" 2>&1
 dirty_status=$?
 set -e
 if [[ "$dirty_status" == "0" ]]; then
@@ -102,7 +125,8 @@ chmod +x "$provenance_fake_godot"
 git -C "$ROOT" worktree add --detach "$provenance_worktree" HEAD >/dev/null
 provenance_head="$(git -C "$provenance_worktree" rev-parse --verify HEAD^{commit})"
 provenance_tree="$(git -C "$provenance_worktree" rev-parse --verify HEAD^{tree})"
-GODOT_BIN="$provenance_fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
+provenance_fixture_png="$provenance_worktree/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+GODOT_BIN="$provenance_fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$provenance_fixture_png" \
 	"$provenance_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/provenance.log" 2>&1
 positive_manifest="$provenance_worktree/docs/qa/evidence/title/2026-07-27_u04_same_state_capture_manifest.txt"
 rg -q "^after_head=$provenance_head$" "$positive_manifest"
@@ -160,7 +184,7 @@ PY
 
 set +e
 GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
-	"$ROOT/tools/title_exterior_same_state_capture.sh" >"$fixture_root/run.log" 2>&1
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/run.log" 2>&1
 run_status=$?
 set -e
 if [[ "$run_status" == "0" ]]; then
@@ -185,7 +209,7 @@ find "$transaction_parent" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_
 set +e
 TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES=5 \
 GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
-	"$ROOT/tools/title_exterior_same_state_capture.sh" >"$fixture_root/mid_publish.log" 2>&1
+	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/mid_publish.log" 2>&1
 mid_publish_status=$?
 set -e
 if [[ "$mid_publish_status" == "0" ]]; then
@@ -207,18 +231,20 @@ fi
 # scheduled before or after success, but its rollback must never erase the
 # successful run's final batch.
 : >"$parallel_trace"
-git -C "$ROOT" worktree add --detach "$parallel_worktree" HEAD >/dev/null
-parallel_fixture_png="$parallel_worktree/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+git -C "$ROOT" worktree add --detach "$parallel_worktree_a" HEAD >/dev/null
+git -C "$ROOT" worktree add --detach "$parallel_worktree_b" HEAD >/dev/null
+parallel_fixture_png_a="$parallel_worktree_a/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+parallel_fixture_png_b="$parallel_worktree_b/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
 set +e
 TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES=5 \
 TSURI_TITLE_EXTERIOR_CONTRACT_TAG=parallel-failure TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_trace" \
-GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$parallel_fixture_png" \
-	"$parallel_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/parallel_failure.log" 2>&1 &
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$parallel_fixture_png_a" \
+	"$parallel_worktree_a/tools/title_exterior_same_state_capture.sh" >"$fixture_root/parallel_failure.log" 2>&1 &
 parallel_failure_pid=$!
 TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish TSURI_TITLE_EXTERIOR_CONTRACT_TAG=parallel-success \
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_trace" \
-GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$parallel_fixture_png" \
-	"$parallel_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/parallel_success.log" 2>&1 &
+GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$parallel_fixture_png_b" \
+	"$parallel_worktree_b/tools/title_exterior_same_state_capture.sh" >"$fixture_root/parallel_success.log" 2>&1 &
 parallel_success_pid=$!
 parallel_failure_status=0
 parallel_success_status=0
@@ -232,7 +258,7 @@ awk '
   /event=released$/ { released++; active--; if (active != 0) exit 1 }
   END { if (acquired != 2 || released != 2 || active != 0) exit 1 }
 ' "$parallel_trace"
-rg -q 'parallel-success' "$parallel_worktree/docs/qa/evidence/title/2026-07-27_u04_after_normal.png"
+rg -q 'parallel-success' "$parallel_worktree_b/docs/qa/evidence/title/2026-07-27_u04_after_normal.png"
 [[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || {
 	echo "parallel lock residue remains" >&2
 	exit 1
@@ -241,4 +267,8 @@ for target in "${tracked_paths[@]}"; do
 	shasum -a 256 "$target"
 done >"$after_hashes"
 cmp -s "$before_hashes" "$after_hashes"
+for target in "${main_tracked_paths[@]}"; do
+	shasum -a 256 "$target"
+done >"$fixture_root/main_after_hashes.txt"
+cmp -s "$main_before_hashes" "$fixture_root/main_after_hashes.txt"
 echo "title_exterior_same_state_capture_contract: failed capture leaves tracked before/after hashes unchanged"

@@ -95,6 +95,9 @@ fi
 cat >"$fixture_tools/process_title_exterior_assets.py" <<'FAKE_PROCESSOR'
 from pathlib import Path
 import os
+import sys
+if sys.argv[1:] != ["--check"]:
+    raise SystemExit(f"processor received unexpected args: {sys.argv[1:]!r}")
 Path(os.environ["TSURI_PERSIST_CONTRACT_PROCESSOR_MARKER"]).write_text("processor-check\n", encoding="utf-8")
 FAKE_PROCESSOR
 
@@ -119,6 +122,10 @@ chmod +x "$fixture_tools/title_visual_qa.sh"
 cat >"$fixture_tools/title_exterior_same_state_capture.sh" <<'FAKE_SAME_STATE'
 #!/usr/bin/env bash
 set -euo pipefail
+source "$TSURI_PERSIST_CONTRACT_LOCK_HELPER"
+acquire_title_exterior_evidence_lock
+printf 'lock-reentry-ok\n' >"$TSURI_PERSIST_CONTRACT_REENTRY_MARKER"
+release_title_exterior_evidence_lock
 printf 'deterministic_mtime=2026-07-27 09:00:00\nstates=normal,empty,occupied,3slot,difficulty,overwrite,storage_blocked,invalid_artifact\n' \
   >"$TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER"
 stage="$(mktemp -d "$TSURI_PERSIST_CONTRACT_EVIDENCE/.u04_same_state_publish.contract.XXXXXX")"
@@ -205,6 +212,9 @@ product.write_text("product-icon-shrink\n", encoding="utf-8")
 Path(os.environ["TSURI_PERSIST_CONTRACT_PRODUCT_MARKER"]).write_text("product-evidence\n", encoding="utf-8")
 FAKE_PRODUCT_EVIDENCE
 
+export TSURI_PERSIST_CONTRACT_LOCK_HELPER="$fixture_tools/title_exterior_evidence_lock.sh"
+export TSURI_PERSIST_CONTRACT_REENTRY_MARKER="$fixture_root/lock_reentry.marker"
+
 hashes_before="$fixture_root/hashes_before.txt"
 hashes_after="$fixture_root/hashes_after.txt"
 hashes_initial="$fixture_root/hashes_initial.txt"
@@ -226,6 +236,7 @@ TSURI_TITLE_VISUAL_QA_PERSIST=1 \
 "$fixture_tools/title_exterior_visual_qa_persist.sh"
 
 [[ -s "$success_marker" ]] || { echo "same-state helper was not invoked" >&2; exit 1; }
+rg -q '^lock-reentry-ok$' "$TSURI_PERSIST_CONTRACT_REENTRY_MARKER"
 rg -q '^deterministic_mtime=2026-07-27 09:00:00$' "$success_marker"
 [[ ! -e "$live_marker" ]] || { echo "retired live-after path was invoked" >&2; exit 1; }
 [[ -s "$product_marker" ]] || { echo "boot/product publish did not complete" >&2; exit 1; }
@@ -441,6 +452,7 @@ TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$parallel_root_a/same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$parallel_root_a/live.marker" \
 TSURI_PERSIST_CONTRACT_PRODUCT_MARKER="$parallel_root_a/product.marker" \
 TSURI_PERSIST_CONTRACT_PROCESSOR_MARKER="$parallel_root_a/processor.marker" \
+TSURI_PERSIST_CONTRACT_REENTRY_MARKER="$parallel_root_a/reentry.marker" \
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$parallel_lock_root_a/tsuri_title_exterior_evidence_publish.lock" \
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_root_a/lock.trace" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$parallel_root_a/logs" \
@@ -453,6 +465,7 @@ TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$parallel_root_b/same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$parallel_root_b/live.marker" \
 TSURI_PERSIST_CONTRACT_PRODUCT_MARKER="$parallel_root_b/product.marker" \
 TSURI_PERSIST_CONTRACT_PROCESSOR_MARKER="$parallel_root_b/processor.marker" \
+TSURI_PERSIST_CONTRACT_REENTRY_MARKER="$parallel_root_b/reentry.marker" \
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$parallel_lock_root_b/tsuri_title_exterior_evidence_publish.lock" \
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_root_b/lock.trace" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$parallel_root_b/logs" \
