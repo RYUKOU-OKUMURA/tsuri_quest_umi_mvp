@@ -291,6 +291,54 @@ cp "$TSURI_REAL_CAPTURE_SOURCE" "$TSURI_TITLE_PREVIEW_OUT"
 REAL_FAKE_GODOT
 chmod +x "$real_fake_godot"
 real_source_png="$real_worktree/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+snapshot_real_process_tree() {
+  local root_pid="$1" output="$2" parent child start command seen_pid
+  local -a queue=()
+  local -a seen=()
+  : >"$output"
+  queue=("$root_pid")
+  while [[ "${#queue[@]}" -gt 0 ]]; do
+    parent="${queue[0]}"
+    queue=("${queue[@]:1}")
+    [[ "$parent" =~ ^[0-9]+$ ]] || continue
+    if [[ "${#seen[@]}" -gt 0 ]]; then
+      for seen_pid in "${seen[@]}"; do
+        [[ "$seen_pid" != "$parent" ]] || continue 2
+      done
+    fi
+    seen+=("$parent")
+    start="$(ps -o lstart= -p "$parent" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+    command="$(ps -o command= -p "$parent" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+    [[ -n "$start" && -n "$command" ]] && printf '%s\t%s\t%s\n' "$parent" "$start" "$command" >>"$output"
+    while read -r child; do
+      [[ "$child" =~ ^[0-9]+$ ]] && queue+=("$child")
+    done < <(ps -axo pid=,ppid= | awk -v parent="$parent" '$2 == parent {print $1}')
+  done
+}
+
+assert_real_process_snapshot_gone() {
+  local pid expected_start expected_command current_start current_command
+  while IFS=$'\t' read -r pid expected_start expected_command; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    if kill -0 "$pid" 2>/dev/null; then
+      current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+      current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+      if [[ "$current_start" == "$expected_start" && "$current_command" == "$expected_command" ]]; then
+        echo "real TERM fixture left owned PID alive: $pid" >&2
+        return 1
+      fi
+    fi
+  done <"$1"
+}
+
+assert_real_wrapper_identity() {
+  local pid="$1" expected_start="$2" expected_command="$3" current_start current_command
+  kill -0 "$pid" 2>/dev/null || return 1
+  current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  [[ "$current_start" == "$expected_start" && "$current_command" == "$expected_command" ]]
+}
+
 real_states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 real_tracked_paths=()
 for state in "${real_states[@]}"; do
@@ -335,22 +383,38 @@ for real_iteration in 1 2 3; do
     echo "real same-state transaction pause was not reached on iteration $real_iteration" >&2
     exit 1
   }
-  real_transaction_count="$(find "$real_transaction_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' | wc -l | tr -d ' ')"
-  real_capture_count="$(find "$real_temp_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_capture.*' | wc -l | tr -d ' ')"
-  [[ "$real_transaction_count" == "1" && "$real_capture_count" == "1" ]] || {
-    echo "real same-state pause did not expose transaction/capture roots: transaction=$real_transaction_count capture=$real_capture_count" >&2
-    exit 1
-  }
-  kill -TERM "$real_persist_pid" 2>/dev/null || true
-  sleep 0.05
-  kill -TERM "$real_persist_pid" 2>/dev/null || true
-  sleep 0.05
-  kill -TERM "$real_persist_pid" 2>/dev/null || true
+  real_same_state_pid="$(<"$real_marker")"
+  [[ "$real_same_state_pid" =~ ^[0-9]+$ ]] || { echo "real pause marker did not contain a PID" >&2; exit 1; }
+  real_same_state_start="$(ps -o lstart= -p "$real_same_state_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  real_same_state_command="$(ps -o command= -p "$real_same_state_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  [[ -n "$real_same_state_start" && -n "$real_same_state_command" ]] || { echo "real pause PID disappeared before identity snapshot" >&2; exit 1; }
+  real_process_snapshot="$fixture_root/real_process_snapshot_${real_iteration}.tsv"
+  snapshot_real_process_tree "$real_persist_pid" "$real_process_snapshot"
+  rg -q "^${real_same_state_pid}[[:space:]]" "$real_process_snapshot" || { echo "real pause PID is not an outer-runner descendant" >&2; exit 1; }
+  real_transaction_root="$(find "$real_transaction_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print -quit)"
+  real_capture_root="$(find "$real_temp_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_capture.*' -print -quit)"
+  real_baseline_home_count="$(find "$real_temp_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_baseline_home.*' | wc -l | tr -d ' ')"
+  real_after_home_count="$(find "$real_temp_parent" -mindepth 1 -maxdepth 1 -type d -name 'tsuri_title_exterior_after_home.*' | wc -l | tr -d ' ')"
+  [[ -d "$real_transaction_root/backup" && -d "$real_transaction_root/stage" && -d "$real_capture_root" ]] || { echo "real pause roots are incomplete" >&2; exit 1; }
+  [[ "$real_baseline_home_count" == "1" && "$real_after_home_count" == "1" ]] || { echo "real pause HOME roots are incomplete" >&2; exit 1; }
+  real_backup_count="$(find "$real_transaction_root/backup" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')"
+  real_stage_count="$(find "$real_transaction_root/stage" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')"
+  [[ "$real_backup_count" == "33" && "$real_stage_count" == "33" ]] || { echo "real pause transaction does not contain 33 backup/stage files: backup=$real_backup_count stage=$real_stage_count" >&2; exit 1; }
+  real_wrapper_start="$(ps -o lstart= -p "$real_persist_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  real_wrapper_command="$(ps -o command= -p "$real_persist_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+  [[ -n "$real_wrapper_start" && -n "$real_wrapper_command" ]] || { echo "real persist wrapper identity unavailable" >&2; exit 1; }
+  for term_index in 1 2 3; do
+    assert_real_wrapper_identity "$real_persist_pid" "$real_wrapper_start" "$real_wrapper_command" || { echo "wrapper identity changed before TERM $term_index" >&2; exit 1; }
+    kill -TERM "$real_persist_pid" 2>/dev/null || true
+    sleep 0.05
+  done
   real_status=0
   wait "$real_persist_pid" || real_status=$?
   set -e
   real_persist_pid=""
-  [[ "$real_status" != "0" ]] || { echo "real persist TERM fixture unexpectedly succeeded" >&2; exit 1; }
+  [[ "$real_status" == "143" ]] || { echo "real persist TERM fixture expected rc143, got $real_status" >&2; exit 1; }
+  ! rg -q 'could not verify' "$fixture_root/real_wrapper_${real_iteration}.log" || { echo "real persist log reports identity cleanup failure" >&2; exit 1; }
+  assert_real_process_snapshot_gone "$real_process_snapshot"
   [[ ! -e "$real_gate" ]] || unlink "$real_gate"
   for _attempt in $(seq 1 20); do
     [[ ! -e "$real_marker" ]] && break
