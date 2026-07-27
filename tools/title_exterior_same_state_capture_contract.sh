@@ -297,6 +297,7 @@ rollback_failure_dirs_before="$fixture_root/rollback_failure_dirs_before.txt"
 rollback_failure_dirs_after="$fixture_root/rollback_failure_dirs_after.txt"
 find "$transaction_parent" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort >"$rollback_failure_dirs_before"
 set +e
+TSURI_TITLE_EXTERIOR_CONTRACT_MODE=mid_publish \
 TSURI_TITLE_EXTERIOR_ROLLBACK_FAIL=1 TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES=5 \
 GODOT_BIN="$fake_godot" TSURI_TITLE_EXTERIOR_CONTRACT_PNG="$fixture_png" \
 	"$mutation_worktree/tools/title_exterior_same_state_capture.sh" >"$fixture_root/rollback_failure.log" 2>&1
