@@ -5,7 +5,18 @@ set -euo pipefail
 # deterministic same-state helper. It must never resurrect title_visual_qa's
 # retired live-after cp path, even when the old environment flag is present.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_visual_qa_persist_contract.XXXXXX)"
+early_fixture_cleanup() {
+  local status="$?"
+  trap - EXIT HUP INT TERM
+  if [[ -d "${fixture_root:-}" && ! -L "${fixture_root:-}" && "${fixture_root_created:-0}" == "1" ]]; then
+    find "$fixture_root" -depth -delete
+  fi
+  exit "$status"
+}
+fixture_root_created=1
+trap early_fixture_cleanup EXIT HUP INT TERM
 if [[ -n "${TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE:-}" ]]; then
   printf '%s\n' "$fixture_root" >"$TSURI_PERSIST_CONTRACT_FIXTURE_ROOT_FILE"
 fi
@@ -13,6 +24,8 @@ fixture_tools="$fixture_root/tools"
 fixture_evidence="$fixture_root/docs/qa/evidence/title"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$fixture_root/lock.trace"
+export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root"
+source "$ROOT/tools/title_exterior_evidence_lock.sh"
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 stale_child_log="$fixture_root/stale_child.log"
 stale_child_log_created=1
@@ -31,6 +44,7 @@ for state in "${states[@]}"; do
     "$fixture_evidence/2026-07-27_u04_shrink_${state}.png"
   )
 done
+
 tracked_paths+=(
   "$fixture_evidence/2026-07-27_u04_same_state_capture_manifest.txt"
   "$fixture_evidence/2026-07-27_u04_boot_splash_runtime.png"
@@ -83,8 +97,8 @@ untrack_owned_pid_file() {
 
 register_owned_pid() {
   local pid="$1" ppid pgid start command existing
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-  kill -0 "$pid" 2>/dev/null || return 0
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
   if [[ "${#owned_pids[@]}" -gt 0 ]]; then
     for existing in "${owned_pids[@]}"; do
       [[ "$existing" != "$pid" ]] || return 0
@@ -94,7 +108,7 @@ register_owned_pid() {
   pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
   start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
   command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
-  [[ "$ppid" =~ ^[0-9]+$ && "$pgid" =~ ^[0-9]+$ && -n "$start" && -n "$command" ]] || return 0
+  [[ "$ppid" =~ ^[0-9]+$ && "$pgid" =~ ^[0-9]+$ && -n "$start" && -n "$command" ]] || return 1
   owned_pids+=("$pid")
   owned_ppids+=("$ppid")
   owned_pgids+=("$pgid")
@@ -137,11 +151,14 @@ write_owned_pid_record() {
 
 register_owned_pid_file() {
   local path="$1" pid
-  [[ -s "$path" && -f "$path" && ! -L "$path" ]] || return 0
+  [[ -s "$path" && -f "$path" && ! -L "$path" ]] || return 1
   pid="$(<"$path")"
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-  register_owned_pid "$pid"
-  write_owned_pid_record "$pid" "$path"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  register_owned_pid "$pid" || return 1
+  write_owned_pid_record "$pid" "$path" || {
+    unregister_owned_pid "$pid"
+    return 1
+  }
 }
 
 register_owned_pid_file_for_cleanup() {
@@ -377,6 +394,9 @@ cleanup() {
   if [[ "$stale_child_log_created" == "1" && -e "$stale_child_log" && ! -L "$stale_child_log" ]]; then
     unlink "$stale_child_log"
   fi
+  if [[ "$exit_status" == "0" ]]; then
+    echo "title_exterior_visual_qa_persist_contract: deterministic delegation, no live cp, failure hash preservation pass"
+  fi
   trap - INT TERM
   exit "$exit_status"
 }
@@ -392,8 +412,21 @@ fi
 if rg -n 'TSURI_TITLE_VISUAL_QA_PERSIST|PERSIST_EVIDENCE|build_title_exterior_comparison|2026-07-27_u04_after_' \
   "$ROOT/tools/title_visual_qa.sh" >/dev/null; then
   echo "title_visual_qa.sh still contains a fixed-evidence persist path" >&2
-  exit 1
+  exit 125
 fi
+
+# A symlinked checkout path must resolve to the real repository before the
+# isolated-fixture lock exception is considered. It must not permit an
+# alternate lock to publish into the real canonical evidence directory.
+persist_repo_symlink="$fixture_root/repo_symlink"
+ln -s "$ROOT" "$persist_repo_symlink"
+set +e
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/symlink_lock/tsuri_title_exterior_evidence_publish.lock" \
+  "$persist_repo_symlink/tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/symlink_repo_rejected.log" 2>&1
+symlink_repo_status=$?
+set -e
+[[ "$symlink_repo_status" == "125" ]] || { echo "symlinked repository accepted an isolated lock override" >&2; exit 1; }
+rg -q 'cannot override the production evidence lock path' "$fixture_root/symlink_repo_rejected.log"
 if ! rg -n 'title_exterior_same_state_capture\.sh' "$ROOT/tools/title_exterior_visual_qa_persist.sh" >/dev/null; then
   echo "persist wrapper does not delegate to same-state capture" >&2
   exit 1
@@ -430,6 +463,7 @@ for state in "${states[@]}"; do
   printf 'comparison-%s\n' "$state" >"$fixture_evidence/2026-07-27_u04_before_after_${state}.png"
   printf 'shrink-%s\n' "$state" >"$fixture_evidence/2026-07-27_u04_shrink_${state}.png"
 done
+
 printf 'old-manifest\n' >"$fixture_evidence/2026-07-27_u04_same_state_capture_manifest.txt"
 printf 'old-boot\n' >"$fixture_evidence/2026-07-27_u04_boot_splash_runtime.png"
 printf 'old-icon-shrink\n' >"$fixture_evidence/2026-07-27_u04_product_icon_shrink.png"
@@ -693,7 +727,11 @@ find "$restore_failure_root" -depth -delete
 for target in "${tracked_paths[@]}"; do
   shasum -a 256 "$target"
 done >"$hashes_after"
-cmp -s "$hashes_before" "$hashes_after"
+if ! cmp -s "$hashes_before" "$hashes_after"; then
+  echo "restore failure fixture hash mismatch" >&2
+  diff -u "$hashes_before" "$hashes_after" >&2 || true
+  exit 1
+fi
 [[ -z "$(find "$restore_failure_backup_parent" -mindepth 1 -print -quit)" ]] || {
   echo "restore failure fixture left a non-owned backup root" >&2
   exit 1
@@ -772,6 +810,7 @@ set +e
 TSURI_PERSIST_CONTRACT_MODE=restore_barrier \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/outer_conflict_same_state.marker" \
+TSURI_PERSIST_CONTRACT_ROOT="$fixture_root" \
 TSURI_PERSIST_CONTRACT_RESTORE_MARKER="$outer_conflict_marker" \
 TSURI_PERSIST_CONTRACT_RESTORE_GATE="$outer_conflict_gate" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/outer_conflict_live.marker" \
@@ -812,6 +851,27 @@ outer_conflict_backup_root="$(find "$outer_conflict_backup_parent" -mindepth 1 -
 for target in "${tracked_paths[@]}"; do cmp -s "$outer_conflict_baseline/${target##*/}" "$outer_conflict_backup_root/${target##*/}" || { echo "outer backup differs from old bytes: $target" >&2; exit 1; }; done
 [[ -n "$(find "$outer_conflict_backup_root" -mindepth 2 -type f -print -quit)" ]] || { echo "outer restore did not retain staged recovery temp" >&2; exit 1; }
 [[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "outer restore conflict left lock residue" >&2; exit 1; }
+
+# The conflict intentionally leaves the new owner's batch in place. Prove its
+# hashes first, then restore this disposable fixture to the saved pre-conflict
+# baseline under a newly acquired owned lock before any later case runs.
+acquire_title_exterior_evidence_lock
+snapshot_title_exterior_evidence_lock
+lock_matches_snapshot
+for target in "${tracked_paths[@]}"; do
+  cp "$outer_conflict_baseline/${target##*/}" "$target"
+done
+for target in "${tracked_paths[@]}"; do
+  shasum -a 256 "$target"
+done >"$fixture_root/outer_conflict_restored_hashes.txt"
+cmp -s "$hashes_before" "$fixture_root/outer_conflict_restored_hashes.txt" || {
+  echo "outer conflict fixture could not restore its disposable baseline" >&2
+  release_title_exterior_evidence_lock
+  exit 1
+}
+release_title_exterior_evidence_lock
+find "$outer_conflict_backup_root" -depth -delete
+[[ ! -e "$outer_conflict_backup_root" ]] || { echo "outer conflict recovery root was not removed after safe fixture restore" >&2; exit 1; }
 
 # The fake same-state cases above do not create real transaction roots. This
 # fixture uses a clean detached worktree and the checked-in helper itself,
@@ -1060,7 +1120,12 @@ rg -q 'intentional same-state failure' "$fixture_root/failure.log"
 for target in "${tracked_paths[@]}"; do
   shasum -a 256 "$target"
 done >"$hashes_after"
-cmp -s "$hashes_before" "$hashes_after"
+if ! cmp -s "$hashes_before" "$hashes_after"; then
+  echo "same-state failure fixture hash mismatch" >&2
+  cat "$fixture_root/failure.log" >&2 || true
+  diff -u "$hashes_before" "$hashes_after" >&2 || true
+  exit 125
+fi
 [[ ! -e "$failure_live_marker" ]] || { echo "failure invoked retired live-after path" >&2; exit 1; }
 
 child_pid_file="$fixture_root/child.pid"
@@ -1405,8 +1470,7 @@ untrack_owned_pid_file "$stale_pid_file"
 # the early run receives TERM before its PID file is written and must still
 # end at 143 with no control-file or process residue.
 for pid_reuse_iteration in 1 2 3; do
-  pid_reuse_run_dir="$fixture_root/pid_reuse_${pid_reuse_iteration}"
-  mkdir -p "$pid_reuse_run_dir"
+  pid_reuse_run_dir="$(mktemp -d /private/tmp/tsuri_title_persist_pid_reuse_run.XXXXXX)"
   set +e
   TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$pid_reuse_run_dir" \
     "$fixture_tools/title_exterior_visual_qa_persist.sh" --pid-reuse-negative >"$fixture_root/pid_reuse_${pid_reuse_iteration}.log" 2>&1
@@ -1422,9 +1486,9 @@ for pid_reuse_iteration in 1 2 3; do
     echo "PID reuse direct-child fixture left control files" >&2
     exit 1
   }
+  find "$pid_reuse_run_dir" -depth -delete
 done
-pid_reuse_early_dir="$fixture_root/pid_reuse_early"
-mkdir -p "$pid_reuse_early_dir"
+pid_reuse_early_dir="$(mktemp -d /private/tmp/tsuri_title_persist_pid_reuse_early.XXXXXX)"
 set +e
 TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$pid_reuse_early_dir" \
 TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM=1 \
@@ -1440,12 +1504,12 @@ set -e
   echo "PID reuse early TERM fixture left control files" >&2
   exit 1
 }
+find "$pid_reuse_early_dir" -depth -delete
 
 # A pre-existing run-specific gate is never owned by this run. Both a regular
 # file and a symlink must survive while all child/control files are recovered.
 for preexisting_gate_kind in regular symlink; do
-  preexisting_gate_dir="$fixture_root/pid_reuse_preexisting_${preexisting_gate_kind}"
-  mkdir -p "$preexisting_gate_dir"
+  preexisting_gate_dir="$(mktemp -d /private/tmp/tsuri_title_pid_reuse_preexisting.XXXXXX)"
   set +e
   TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$preexisting_gate_dir" \
   TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM=1 \
@@ -1484,9 +1548,8 @@ done
 
 # The retired fixed basename is also treated as an unrelated pre-existing
 # file. A run-specific gate must neither adopt nor remove this legacy sentinel.
-legacy_gate_dir="$fixture_root/pid_reuse_legacy_sentinel"
+legacy_gate_dir="$(mktemp -d /private/tmp/tsuri_title_pid_reuse_legacy.XXXXXX)"
 legacy_gate="$legacy_gate_dir/tsuri_title_persist_pid_reuse_identity_ready"
-mkdir -p "$legacy_gate_dir"
 printf 'legacy sentinel must survive\n' >"$legacy_gate"
 set +e
 TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$legacy_gate_dir" \
@@ -1510,9 +1573,8 @@ find "$legacy_gate_dir" -depth -delete
 
 # Two early-term runs must derive distinct gates and leave each owned sandbox
 # empty; no global /private/tmp scan is used.
-parallel_early_a="$fixture_root/pid_reuse_parallel_early_a"
-parallel_early_b="$fixture_root/pid_reuse_parallel_early_b"
-mkdir -p "$parallel_early_a" "$parallel_early_b"
+parallel_early_a="$(mktemp -d /private/tmp/tsuri_title_persist_pid_reuse_parallel_a.XXXXXX)"
+parallel_early_b="$(mktemp -d /private/tmp/tsuri_title_persist_pid_reuse_parallel_b.XXXXXX)"
 set +e
 TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$parallel_early_a" \
 TSURI_TITLE_EXTERIOR_PID_REUSE_EARLY_TERM=1 \
@@ -1540,12 +1602,25 @@ for parallel_early_dir in "$parallel_early_a" "$parallel_early_b"; do
   find "$parallel_early_dir" -depth -delete
 done
 
+# A traversal that resolves outside the run root is rejected before any fixed
+# control basename is opened; the sentinel remains byte-identical.
+pid_reuse_traversal_root="$(mktemp -d /private/tmp/tsuri_title_pid_reuse_traversal.XXXXXX)"
+pid_reuse_traversal_sentinel="$pid_reuse_traversal_root/sentinel"
+printf 'traversal-sentinel-before\n' >"$pid_reuse_traversal_sentinel"
+set +e
+TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR="$pid_reuse_traversal_root/.." \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" --pid-reuse-negative >"$fixture_root/pid_reuse_traversal.log" 2>&1
+pid_reuse_traversal_status=$?
+set -e
+[[ "$pid_reuse_traversal_status" == "125" ]] || { echo "PID reuse traversal fixture expected rc125" >&2; exit 1; }
+cmp -s <(printf 'traversal-sentinel-before\n') "$pid_reuse_traversal_sentinel"
+find "$pid_reuse_traversal_root" -depth -delete
+
 # A live PID whose saved identity no longer matches is a safety failure, not a
 # successful empty cleanup. The production tri-state fixture retains recovery
 # backup and diagnostic log while refusing the kill, then reaps the owned PID
 # only after restoring its exact identity.
-identity_mismatch_dir="$fixture_root/identity_mismatch"
-mkdir -p "$identity_mismatch_dir"
+identity_mismatch_dir="$(mktemp -d /private/tmp/tsuri_title_exterior_identity_mismatch_run.XXXXXX)"
 set +e
 TSURI_TITLE_EXTERIOR_IDENTITY_MISMATCH_TEST_DIR="$identity_mismatch_dir" \
   "$fixture_tools/title_exterior_visual_qa_persist.sh" --identity-mismatch-negative >"$fixture_root/identity_mismatch.log" 2>&1
@@ -1566,8 +1641,7 @@ find "$identity_mismatch_dir" -depth -delete
 # basenames only. Pre-existing regular and symlink entries must be rejected
 # without following or truncating them.
 for identity_negative_kind in regular symlink; do
-  identity_negative_root="$fixture_root/identity_cleanup_negative_${identity_negative_kind}"
-  mkdir -p "$identity_negative_root"
+  identity_negative_root="$(mktemp -d /private/tmp/tsuri_title_identity_cleanup_negative.XXXXXX)"
   identity_negative_sentinel="$fixture_root/identity_negative_${identity_negative_kind}.sentinel"
   printf 'sentinel-before\n' >"$identity_negative_sentinel"
   if [[ "$identity_negative_kind" == regular ]]; then
@@ -1588,7 +1662,25 @@ for identity_negative_kind in regular symlink; do
   else
     [[ -L "$identity_negative_root/boot_output" ]] && cmp -s "$identity_negative_sentinel" "$identity_negative_root/boot_output"
   fi
+  find "$identity_negative_root" -depth -delete
+  unlink "$identity_negative_sentinel"
 done
+
+# The identity-cleanup branch applies the same physical-root boundary to its
+# recovery files; a traversal cannot reach the contract parent.
+identity_traversal_root="$(mktemp -d /private/tmp/tsuri_title_identity_cleanup_traversal.XXXXXX)"
+identity_traversal_sentinel="$identity_traversal_root/sentinel"
+printf 'identity-traversal-before\n' >"$identity_traversal_sentinel"
+set +e
+TSURI_PERSIST_CONTRACT_MODE=identity_mismatch_cleanup \
+TSURI_PERSIST_CONTRACT_ROOT="$identity_traversal_root/.." \
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+  "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/identity_traversal.log" 2>&1
+identity_traversal_status=$?
+set -e
+[[ "$identity_traversal_status" == "125" ]] || { echo "identity cleanup traversal fixture expected rc125" >&2; exit 1; }
+cmp -s <(printf 'identity-traversal-before\n') "$identity_traversal_sentinel"
+find "$identity_traversal_root" -depth -delete
 
 # Product writer TOCTOU barrier: the real product evidence builder must stage
 # its PNG, revalidate the inherited lock immediately before replace, and retain
@@ -1618,7 +1710,7 @@ done
 [[ -e "$product_barrier_marker" ]] || { echo "product publish barrier hook was not reached" >&2; kill -KILL "$product_barrier_pid" 2>/dev/null || true; wait "$product_barrier_pid" 2>/dev/null || true; exit 1; }
 release_title_exterior_evidence_lock
 (
-  unexport TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
+  unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
   source "$ROOT/tools/title_exterior_evidence_lock.sh"
   acquire_title_exterior_evidence_lock
   printf 'new-product-owner\n' >"$product_barrier_dir/2026-07-27_u04_product_icon_shrink.png"
@@ -1639,14 +1731,14 @@ set +e
 python3 "$ROOT/tools/build_title_exterior_product_evidence.py" "$ROOT/docs/qa/evidence/title" >"$fixture_root/canonical_product_rejected.log" 2>&1
 canonical_product_status=$?
 set -e
-[[ "$canonical_product_status" != "0" ]] || { echo "standalone canonical product evidence bypassed lock" >&2; exit 1; }
+[[ "$canonical_product_status" == "125" ]] || { echo "standalone canonical product evidence expected rc125, got $canonical_product_status" >&2; exit 1; }
+rg -q 'product evidence requires the inherited U-04 evidence lock|cannot override the production evidence lock path' "$fixture_root/canonical_product_rejected.log"
 test "$(shasum -a 256 "$ROOT/docs/qa/evidence/title/2026-07-27_u04_product_icon_shrink.png" | awk '{print $1}')" == "$canonical_product_hash_before"
 
 # Exercise the production cleanup trap, rather than terminate_managed_child in
 # isolation. An identity-mismatched live child must retain every diagnostic
 # artifact and recovery backup, return 125, and release only its own lock.
-identity_cleanup_root="$fixture_root/identity_cleanup_root"
-mkdir -p "$identity_cleanup_root"
+identity_cleanup_root="$(mktemp -d /private/tmp/tsuri_title_identity_cleanup_run.XXXXXX)"
 printf 'canonical identity-cleanup baseline\n' >"$fixture_root/identity_cleanup_canonical.marker"
 identity_cleanup_before_hashes="$fixture_root/identity_cleanup_before_hashes.txt"
 for target in "${tracked_paths[@]}"; do
@@ -1671,6 +1763,14 @@ identity_cleanup_pid_file="$identity_cleanup_root/child.pid"
 [[ -s "$identity_cleanup_pid_file" ]] || { echo "real identity cleanup did not record child PID" >&2; exit 1; }
 identity_cleanup_pid="$(<"$identity_cleanup_pid_file")"
 [[ "$identity_cleanup_pid" =~ ^[0-9]+$ ]] && kill -0 "$identity_cleanup_pid" 2>/dev/null || { echo "identity cleanup child was not retained for verified recovery" >&2; exit 1; }
+identity_cleanup_start="$(ps -o lstart= -p "$identity_cleanup_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+identity_cleanup_command="$(ps -o command= -p "$identity_cleanup_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+identity_cleanup_group="$(ps -o pgid= -p "$identity_cleanup_pid" 2>/dev/null | tr -d ' ' || true)"
+identity_cleanup_parent="$(ps -o ppid= -p "$identity_cleanup_pid" 2>/dev/null | tr -d ' ' || true)"
+[[ -n "$identity_cleanup_start" && -n "$identity_cleanup_command" && "$identity_cleanup_group" =~ ^[0-9]+$ && "$identity_cleanup_parent" =~ ^[0-9]+$ ]] || {
+  echo "identity cleanup child identity could not be captured" >&2
+  exit 125
+}
 [[ -s "$identity_cleanup_child_log" && -s "$identity_cleanup_output" && -s "$identity_cleanup_log" && -d "$identity_cleanup_home" && -s "$identity_cleanup_backup/marker" ]] || {
   echo "real identity cleanup did not retain all recovery artifacts" >&2
   exit 1
@@ -1679,9 +1779,30 @@ for target in "${tracked_paths[@]}"; do
   shasum -a 256 "$target"
 done >"$fixture_root/identity_cleanup_after_hashes.txt"
 cmp -s "$identity_cleanup_before_hashes" "$fixture_root/identity_cleanup_after_hashes.txt"
-kill -KILL "$identity_cleanup_pid" 2>/dev/null || true
-wait "$identity_cleanup_pid" 2>/dev/null || true
+identity_cleanup_current_start="$(ps -o lstart= -p "$identity_cleanup_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+identity_cleanup_current_command="$(ps -o command= -p "$identity_cleanup_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+identity_cleanup_current_group="$(ps -o pgid= -p "$identity_cleanup_pid" 2>/dev/null | tr -d ' ' || true)"
+identity_cleanup_current_parent="$(ps -o ppid= -p "$identity_cleanup_pid" 2>/dev/null | tr -d ' ' || true)"
+if [[ "$identity_cleanup_current_start" == "$identity_cleanup_start" && "$identity_cleanup_current_command" == "$identity_cleanup_command" && "$identity_cleanup_current_group" == "$identity_cleanup_group" && ("$identity_cleanup_current_parent" == "$identity_cleanup_parent" || "$identity_cleanup_current_parent" == "1") ]]; then
+  kill -KILL "$identity_cleanup_pid" 2>/dev/null || true
+else
+  echo "identity cleanup refused to signal a reused or unverifiable PID" >&2
+  exit 125
+fi
+for _attempt in $(seq 1 100); do
+  if ! kill -0 "$identity_cleanup_pid" 2>/dev/null; then
+    break
+  fi
+  identity_cleanup_state="$(ps -o stat= -p "$identity_cleanup_pid" 2>/dev/null | tr -d ' ' || true)"
+  [[ "$identity_cleanup_state" == Z* ]] && break
+  sleep 0.05
+done
+if kill -0 "$identity_cleanup_pid" 2>/dev/null && [[ "$(ps -o stat= -p "$identity_cleanup_pid" 2>/dev/null | tr -d ' ' || true)" != Z* ]]; then
+  echo "identity cleanup could not reap the verified child within the bounded window" >&2
+  exit 125
+fi
 [[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "identity cleanup released a lock it did not own or left residue" >&2; exit 1; }
+find "$identity_cleanup_root" -depth -delete
 
 # Terminate this contract itself while its nested supervisor fixture is live.
 # The child owns its exact root and PID files; no process-name or global /tmp
@@ -1764,5 +1885,3 @@ if [[ -e "$meta_root/contract.log" ]] && rg -q 'could not verify' "$meta_root/co
   exit 1
 fi
 find "$meta_root" -depth -delete
-
-echo "title_exterior_visual_qa_persist_contract: deterministic delegation, no live cp, failure hash preservation pass"

@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_LOGICAL="$(cd "$(dirname "$0")/.." && pwd -L)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
+fixture_lock_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-$ROOT}"
+if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && { [[ "$ROOT_LOGICAL" != "$ROOT" ]] || ! title_exterior_is_owned_fixture_root "$fixture_lock_root"; }; then
+	echo "canonical repository same-state capture cannot override the production evidence lock path" >&2
+	exit 125
+fi
 BASELINE_REF="7d3f159e70bcfea4f94d54871afe7c140c766007"
 GODOT_BIN="${GODOT_BIN:-/Applications/Godot.app/Contents/MacOS/Godot}"
 EVIDENCE_DIR="$ROOT/docs/qa/evidence/title"
@@ -36,8 +42,14 @@ pause_marker_device_inode=""
 pause_marker_owner=""
 pause_marker_content=""
 validate_pause_path() {
-	local kind="$1" requested="$2" parent base canonical
+	local kind="$1" requested="$2" parent base canonical pause_root
 	[[ -n "$requested" ]] || return 0
+	pause_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
+	[[ -n "$pause_root" ]] && title_exterior_is_owned_fixture_root "$pause_root" || {
+		echo "same-state pause $kind requires an owned physical fixture root" >&2
+		exit 125
+	}
+	pause_root="$(cd "$pause_root" && pwd -P)"
 	parent="$(dirname "$requested")"
 	base="$(basename "$requested")"
 	[[ "$base" != "." && "$base" != ".." && "$base" != "/" && "$base" != *"/"* ]] || {
@@ -55,7 +67,11 @@ validate_pause_path() {
 			echo "same-state pause $kind path is outside private tmp: $canonical" >&2
 			exit 1
 			;;
-	esac
+	 esac
+	[[ "$parent" == "$pause_root" && "$canonical" == "$pause_root" ]] || {
+		echo "same-state pause $kind must be a direct child of its owned fixture root: $requested" >&2
+		exit 125
+	}
 	if [[ "$kind" == marker ]]; then
 		[[ ! -e "$requested" && ! -L "$requested" ]] || {
 			echo "same-state pause marker must start absent and non-symlink: $requested" >&2
@@ -152,11 +168,65 @@ cleanup_capture() {
 		find "$transaction_root" -depth -delete
 	fi
 	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" ]]; then
-		current_marker_device_inode="$(stat -f '%d:%i' "$pause_marker" 2>/dev/null || true)"
-		current_marker_owner="$(stat -f '%Su' "$pause_marker" 2>/dev/null || true)"
-		current_marker_content="$(cat "$pause_marker" 2>/dev/null || true)"
-		if [[ -f "$pause_marker" && ! -L "$pause_marker" && "$current_marker_device_inode" == "$pause_marker_device_inode" && "$current_marker_owner" == "$pause_marker_owner" && "$current_marker_content" == "$pause_marker_content" ]]; then
-			unlink "$pause_marker"
+		if ! python3 - "$pause_marker" "$pause_marker_device_inode" "$pause_marker_owner" "$pause_marker_content" <<'PY'
+import os
+import pwd
+import sys
+
+path, expected_dev_inode, expected_owner, expected_content = sys.argv[1:]
+parent, name = os.path.split(path)
+directory_flags = os.O_RDONLY
+directory_flags |= getattr(os, "O_DIRECTORY", 0)
+directory_flags |= getattr(os, "O_NOFOLLOW", 0)
+try:
+    directory_fd = os.open(parent, directory_flags)
+    try:
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        file_fd = os.open(name, file_flags, dir_fd=directory_fd)
+        try:
+            stat_result = os.fstat(file_fd)
+            actual_dev_inode = f"{stat_result.st_dev}:{stat_result.st_ino}"
+            actual_owner = pwd.getpwuid(stat_result.st_uid).pw_name
+            content = b""
+            while True:
+                chunk = os.read(file_fd, 4096)
+                if not chunk:
+                    break
+                content += chunk
+            expected_bytes = (expected_content + "\n").encode()
+            if actual_dev_inode != expected_dev_inode or actual_owner != expected_owner or content != expected_bytes:
+                raise RuntimeError("marker identity/content mismatch")
+        finally:
+            os.close(file_fd)
+        quarantine = f".{name}.owned.{os.getpid()}"
+        if os.path.lexists(os.path.join(parent, quarantine)):
+            raise RuntimeError("marker quarantine path already exists")
+        # Isolate the already-verified directory entry before unlinking it.
+        # A concurrent replacement remains at the original name; it is never
+        # unlinked by this cleanup. The quarantined inode is revalidated.
+        os.rename(name, quarantine, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        quarantine_fd = os.open(quarantine, file_flags, dir_fd=directory_fd)
+        try:
+            quarantine_stat = os.fstat(quarantine_fd)
+            quarantine_content = b""
+            while True:
+                chunk = os.read(quarantine_fd, 4096)
+                if not chunk:
+                    break
+                quarantine_content += chunk
+            if f"{quarantine_stat.st_dev}:{quarantine_stat.st_ino}" != expected_dev_inode or pwd.getpwuid(quarantine_stat.st_uid).pw_name != expected_owner or quarantine_content != expected_bytes:
+                raise RuntimeError("marker quarantine identity/content mismatch")
+        finally:
+            os.close(quarantine_fd)
+        os.unlink(quarantine, dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+except (OSError, RuntimeError) as error:
+    print(f"safe pause marker unlink refused: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+		then
+			:
 		else
 			exit_status=125
 			echo "same-state pause marker ownership/content changed; refusing cleanup: $pause_marker" >&2

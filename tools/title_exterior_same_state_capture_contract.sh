@@ -3,7 +3,19 @@ set -euo pipefail
 
 # A failed capture must not publish a partially refreshed before/after batch.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_exterior_same_state_contractXXXXXX)"
+early_fixture_cleanup() {
+	local status="$?"
+	trap - EXIT HUP INT TERM
+	if [[ -d "${fixture_root:-}" && ! -L "${fixture_root:-}" && "${fixture_root_created:-0}" == "1" ]]; then
+		find "$fixture_root" -depth -delete
+	fi
+	exit "$status"
+}
+fixture_root_created=1
+trap early_fixture_cleanup EXIT HUP INT TERM
+export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root"
 mutation_worktree="$fixture_root/mutation_worktree"
 fake_godot="$fixture_root/fake_godot"
 evidence_dir="$mutation_worktree/docs/qa/evidence/title"
@@ -39,7 +51,8 @@ invalid_pause_marker_inode=""
 invalid_pause_marker_owner=""
 invalid_pause_parent=""
 cleanup() {
-	local worktree_cleanup_failed=0
+	local exit_status="$?" worktree_cleanup_failed=0
+	trap - EXIT HUP INT TERM
 	if [[ -e "$dirty_marker" ]]; then
 		unlink "$dirty_marker"
 	fi
@@ -71,8 +84,12 @@ cleanup() {
 		find "$fixture_root" -depth -delete
 	elif [[ "$worktree_cleanup_failed" == "1" ]]; then
 		echo "same-state contract fixture root retained for worktree recovery: $fixture_root" >&2
-		exit 125
+		exit_status=125
 	fi
+	if [[ "$exit_status" == "0" ]]; then
+		echo "title_exterior_same_state_capture_contract: failed capture leaves tracked before/after hashes unchanged"
+	fi
+	exit "$exit_status"
 }
 trap cleanup EXIT
 
@@ -82,6 +99,16 @@ export TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT="$transaction_parent"
 # Every fixture that can publish evidence runs in its own clean detached
 # worktree. The main checkout is a read-only subject of this contract.
 git -C "$ROOT" worktree add --detach "$mutation_worktree" HEAD >/dev/null
+
+same_state_repo_symlink="$fixture_root/repo_symlink"
+ln -s "$ROOT" "$same_state_repo_symlink"
+set +e
+TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$fixture_root/symlink_lock/tsuri_title_exterior_evidence_publish.lock" \
+	"$same_state_repo_symlink/tools/title_exterior_same_state_capture.sh" >"$fixture_root/symlink_repo_rejected.log" 2>&1
+same_state_symlink_status=$?
+set -e
+[[ "$same_state_symlink_status" == "125" ]] || { echo "symlinked same-state repository accepted an isolated lock override" >&2; exit 1; }
+rg -q 'cannot override the production evidence lock path' "$fixture_root/symlink_repo_rejected.log"
 
 main_tracked_paths=()
 for state in "${states[@]}"; do
@@ -156,7 +183,7 @@ TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER="$invalid_pause_marker" \
 invalid_marker_status=$?
 set -e
 [[ "$invalid_marker_status" != "0" ]] || { echo "invalid pause marker path unexpectedly succeeded" >&2; exit 1; }
-rg -q 'pause marker path is outside private tmp' "$fixture_root/invalid_marker.log"
+rg -q 'pause marker path is outside private tmp|requires an owned physical fixture root' "$fixture_root/invalid_marker.log"
 if [[ -e "$invalid_pause_marker" && ! -L "$invalid_pause_marker" && -f "$invalid_pause_marker" ]]; then
 	invalid_pause_marker_inode="$(stat -f '%i' "$invalid_pause_marker")"
 	invalid_pause_marker_owner="$(stat -f '%Su' "$invalid_pause_marker")"
@@ -176,7 +203,7 @@ for invalid_pause_path in "$direct_pause_marker" "$traversal_pause_marker"; do
 	invalid_pause_scope_status=$?
 	set -e
 	[[ "$invalid_pause_scope_status" != "0" ]] || { echo "shared/traversal pause marker unexpectedly succeeded" >&2; exit 1; }
-	rg -q 'pause marker path is outside private tmp' "$fixture_root/invalid_pause_scope.log"
+	rg -q 'pause marker path is outside private tmp|requires an owned physical fixture root|direct child' "$fixture_root/invalid_pause_scope.log"
 	[[ ! -e "$invalid_pause_path" ]] || { echo "invalid pause scope marker was created" >&2; exit 1; }
 done
 
@@ -254,6 +281,10 @@ cmp -s "$late_before_hashes" "$fixture_root/late_after_hashes.txt"
 	echo "late-writer fixture left evidence lock residue" >&2
 	exit 1
 }
+late_recovery_root="$(sed -n 's/.*preserving recovery transaction root: //p' "$fixture_root/late_writer.log" | tail -1 || true)"
+if [[ -n "$late_recovery_root" && -d "$late_recovery_root" ]]; then
+	find "$late_recovery_root" -depth -delete
+fi
 
 # True rollback race: the old child has a transaction/backup, the parent lock
 # is released, and a new owner publishes every canonical target before the old
@@ -317,7 +348,7 @@ for target in "${tracked_paths[@]}"; do
 	rg -q '^new-owner-publish$' "$target" || { echo "stale rollback clobbered new-owner target: $target" >&2; exit 1; }
 done
 cmp -s "$conflict_before_new_owner" <(for target in "${tracked_paths[@]}"; do shasum -a 256 "$target"; done)
-conflict_recovery_root="$(rg -o '/private/tmp/[^ ]+' "$fixture_root/conflict_old_writer.log" | tail -1 || true)"
+conflict_recovery_root="$(sed -n 's/.*preserving recovery transaction root: //p' "$fixture_root/conflict_old_writer.log" | tail -1 || true)"
 [[ -n "$conflict_recovery_root" && -d "$conflict_recovery_root/backup" ]] || {
 	echo "stale rollback fixture did not retain recovery backup" >&2
 	cat "$fixture_root/conflict_old_writer.log" >&2
@@ -341,6 +372,7 @@ acquire_title_exterior_evidence_lock
 lock_matches_owner
 git -C "$mutation_worktree" restore -- docs/qa/evidence/title
 release_title_exterior_evidence_lock
+find "$conflict_recovery_root" -depth -delete
 
 # Positive provenance fixture: run the real helper in a clean temporary
 # worktree, then inspect the manifest it actually emitted.
@@ -492,7 +524,11 @@ for target in "${tracked_paths[@]}"; do
 done >"$after_hashes"
 cmp -s "$before_hashes" "$after_hashes"
 find "$transaction_parent" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_transaction.*' -print | sort >"$rollback_failure_dirs_after"
-cmp -s "$rollback_failure_dirs_before" "$rollback_failure_dirs_after"
+if ! cmp -s "$rollback_failure_dirs_before" "$rollback_failure_dirs_after"; then
+	echo "rollback failure fixture changed its transaction directory set" >&2
+	diff -u "$rollback_failure_dirs_before" "$rollback_failure_dirs_after" >&2 || true
+	exit 1
+fi
 
 # Two direct same-state runs must be single-writer. The failing run may be
 # scheduled before or after success, but its rollback must never erase the
@@ -538,4 +574,3 @@ for target in "${main_tracked_paths[@]}"; do
 	shasum -a 256 "$target"
 done >"$fixture_root/main_after_hashes.txt"
 cmp -s "$main_before_hashes" "$fixture_root/main_after_hashes.txt"
-echo "title_exterior_same_state_capture_contract: failed capture leaves tracked before/after hashes unchanged"

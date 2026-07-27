@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import time
+import re
 from pathlib import Path
 
 from PIL import Image, ImageChops
@@ -16,6 +17,17 @@ from PIL import Image, ImageChops
 ROOT = Path(__file__).resolve().parents[1]
 ICON = ROOT / "assets/product/tsuri_quest_product_icon.png"
 SPLASH = ROOT / "assets/product/tsuri_quest_product_splash.png"
+
+
+def _is_owned_fixture_root(path: Path) -> bool:
+    if os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE") != "1":
+        return False
+    try:
+        if path.is_symlink() or path.resolve() != path or path.parent != Path("/private/tmp"):
+            return False
+        return path.name.startswith("tsuri_title_") and path.stat().st_uid == os.getuid()
+    except OSError:
+        return False
 
 
 def _assert_inherited_lock_owner() -> None:
@@ -89,8 +101,14 @@ def _pause_before_replace() -> None:
         return
     marker = Path(marker_name)
     gate = Path(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_GATE", ""))
-    parent = marker.parent.resolve()
-    if not str(parent).startswith("/private/tmp/tsuri_title_") or marker.exists() or marker.is_symlink() or not gate.is_file() or gate.is_symlink():
+    fixture_root_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
+    if not fixture_root_name:
+        raise RuntimeError("product publish pause requires an owned fixture root")
+    fixture_root_raw = Path(fixture_root_name)
+    fixture_root = Path(os.path.realpath(fixture_root_name))
+    parent = Path(os.path.realpath(marker.parent))
+    gate_parent = Path(os.path.realpath(gate.parent))
+    if not _is_owned_fixture_root(fixture_root_raw) or fixture_root_raw != fixture_root or marker.parent != fixture_root or gate.parent != fixture_root or parent != fixture_root or gate_parent != fixture_root or not re.fullmatch(r"[A-Za-z0-9._-]+", marker.name) or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name) or marker.exists() or marker.is_symlink() or not gate.is_file() or gate.is_symlink():
         raise RuntimeError("product publish pause files are invalid")
     fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
@@ -116,6 +134,13 @@ def main() -> int:
     lock_snapshot = _lock_snapshot()
     evidence_dir = Path(sys.argv[1]).resolve()
     canonical_evidence_dir = (ROOT / "docs/qa/evidence/title").resolve()
+    configured_lock = Path(os.environ.get(
+        "TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR",
+        "/private/tmp/tsuri_title_exterior_evidence_publish.lock",
+    )).resolve()
+    fixture_root_for_lock = Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", str(ROOT)))
+    if evidence_dir == canonical_evidence_dir and not _is_owned_fixture_root(fixture_root_for_lock) and configured_lock != Path("/private/tmp/tsuri_title_exterior_evidence_publish.lock"):
+        raise RuntimeError("canonical repository product evidence cannot override the production evidence lock path")
     if evidence_dir == canonical_evidence_dir and lock_snapshot is None:
         raise RuntimeError("product evidence requires the inherited U-04 evidence lock for the canonical directory")
     evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -169,4 +194,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except RuntimeError as error:
+        print(f"title_exterior_product_evidence: {error}", file=sys.stderr)
+        raise SystemExit(125)

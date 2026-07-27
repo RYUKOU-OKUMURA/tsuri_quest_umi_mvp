@@ -15,6 +15,17 @@ TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE=""
 
+title_exterior_is_owned_fixture_root() {
+	local requested="$1" canonical
+	[[ "${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE:-0}" == "1" ]] || return 1
+	[[ -d "$requested" && ! -L "$requested" ]] || return 1
+	canonical="$(cd "$requested" 2>/dev/null && pwd -P)" || return 1
+	[[ "$requested" == "$canonical" ]] || return 1
+	case "$canonical" in /private/tmp/tsuri_title_*) ;; *) return 1;; esac
+	[[ "$(dirname "$canonical")" == "/private/tmp" ]] || return 1
+	[[ "$(stat -f '%Su' "$canonical" 2>/dev/null || true)" == "$(id -un)" ]]
+}
+
 trace_title_exterior_evidence_lock() {
 	if [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE:-}" ]]; then
 		printf '%s pid=%s event=%s\n' "$(date +%s)" "$$" "$1" >>"$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE"
