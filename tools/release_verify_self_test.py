@@ -122,6 +122,7 @@ with tempfile.TemporaryDirectory() as temporary:
     for error in (resource_error, resource_error_with_suffix):
         assert unexplained_errors(error, "export_evidence", "tools/export_launch_verify.sh") == []
         assert unexplained_errors(error, "validation", "tools/validate_project.sh") == []
+        assert unexplained_errors(error, "save_system", "tools/save_system_verify.sh") == []
         for fixture in ("tools/fishing_harbor_return_smoke.tscn", "tools/fishing_spot_select_smoke.tscn", "tools/catch_fanfare_smoke.tscn", "tools/fishing_input_smoke.tscn", "tools/main_navigation_smoke.tscn"):
             assert unexplained_errors(error, "direct_scene", fixture) == []
         assert unexplained_errors(error, "export_evidence") == [error]
@@ -133,6 +134,7 @@ with tempfile.TemporaryDirectory() as temporary:
     for context, scope in (
         ("export_evidence", "tools/export_launch_verify.sh"),
         ("validation", "tools/validate_project.sh"),
+        ("save_system", "tools/save_system_verify.sh"),
         ("direct_scene", "tools/fishing_harbor_return_smoke.tscn"),
         ("direct_scene", "tools/fishing_spot_select_smoke.tscn"),
         ("direct_scene", "tools/catch_fanfare_smoke.tscn"),
@@ -167,6 +169,9 @@ with tempfile.TemporaryDirectory() as temporary:
     validation_resource_result = run([sys.executable, "-c", f"print({resource_error!r})"], root, os.environ.copy(), root / "resource-validation.log", "validation")
     assert validation_resource_result["error_scope"] == "tools/validate_project.sh"
     assert validation_resource_result["unexplained_errors"] == []
+    save_resource_result = run([sys.executable, "-c", f"print({resource_error!r})"], root, os.environ.copy(), root / "resource-save.log", "save_system", "tools/save_namespace_migration_smoke.tscn")
+    assert save_resource_result["error_scope"] == "tools/save_system_verify.sh"
+    assert save_resource_result["unexplained_errors"] == []
     command = ["sh", "-c", f"(sleep 1; touch '{marker}') & printf '\\377'; wait"]
     result = run(command, root, {**os.environ, "TSURI_RELEASE_TEST_TIMEOUT_SECONDS": "0.1", "TSURI_RELEASE_TERM_GRACE_SECONDS": "0.1"}, timeout_log)
     assert result["exit_code"] == 124 and result["timed_out"] and timeout_log.is_file()
