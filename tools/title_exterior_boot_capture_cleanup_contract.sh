@@ -42,12 +42,13 @@ chmod +x "$fake_godot"
 TSURI_BOOT_CAPTURE_MARKER="$marker" TSURI_BOOT_CAPTURE_HOME="$boot_home" GODOT_BIN="$fake_godot" \
   "$ROOT/tools/title_exterior_boot_capture.sh" >"$fixture_root/runner.log" 2>&1 &
 runner=$!
-for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+for _attempt in $(seq 1 200); do
   [[ -s "$marker" ]] && break
   sleep 0.05
 done
 if [[ ! -s "$marker" ]]; then
   echo "cleanup contract fake Godot did not start" >&2
+  sed -n '1,120p' "$fixture_root/runner.log" >&2 || true
   exit 1
 fi
 fake_pid="$(<"$marker")"
