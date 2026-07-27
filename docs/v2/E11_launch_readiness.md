@@ -2,7 +2,7 @@
 
 正本: `docs/30_v2_expansion_overview.md`（読む順: docs/30 §4 共通仕様 → 本doc）
 前提フェーズ: 実施時期は分割型（下記 §E11-0）。画面実装はE7完了後
-状態: E11実装側完了（SETTINGS-AUDIO、SLOT-DELETE UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04、3スロット、素材台帳基盤、Release Gate 0、ID-01、REL-01最小export回帰、LR-01 v1.0仕様判断、LR-05 preflight統合）。入力baselineは0件（13画面すべてfinding 0）。残りはPre-RC／RC／Launch Gateの受入・外部証拠。進行状況はdocs/30 §6、監査追加事項はdocs/45参照
+状態: E11実装側完了（SETTINGS-AUDIO、SLOT-DELETE UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04、3スロット、素材台帳基盤、Release Gate 0、ID-01、REL-01最小export回帰、LR-01 v1.0仕様判断、LR-05 preflight統合・remediation）。入力baselineは0件（13画面すべてfinding 0）。残りはPre-RC／RC／Launch Gateの受入・外部証拠。進行状況はdocs/30 §6、監査追加事項はdocs/45参照
 
 目的: ローンチ対象（E0〜E7＋E10）の外周——設定・セーブ保護・表示・入力・権利・export・製品外装——を販売品質にする。2026-07-10の横断監査結果はdocs/45を正とする。
 
@@ -65,9 +65,9 @@
 - RIGHTS-01A（出所・入力権利・icon・商標・権利者名）は素材差し替えへ発展し得るためRC固定前に完了する。RIGHTS-01B（notice / Godot由来license / OFL / 質問票の最終成果物確認）は固定したRC exportに対して行う
 - `docs/31_asset_ledger.md` の「要記入」をゼロにする（音源10件・AI生成画像の生成手段と商用条件）
 - タイトル「釣りクエスト」の商標調査
-- `LICENSE.md` の権利者名について、2026-07-18に所有者回答 `奥村 龍晃` または `OKUMURA RYUKOU` を受領した。公開表記は日本語＋ローマ字併記 `奥村 龍晃（OKUMURA RYUKOU）` を推奨するが、exact表記は未確定。予定適用範囲はoriginal source codeとdocumentationで、第三者component・font・service-generated output・project-owned visual/audio assetを除外する。exact表記、非公開原本を確認したU-05 canonical attestation、証拠index同期は未保存のため、placeholderとRIGHTS-01Aのpendingを維持し、証拠なしにcloseしない。U-01〜U-03 / U-05 / U-06 / U-08も外部証拠待ちで、U-04のみ差し替えiconの証拠統合済み
+- `LICENSE.md` の権利者名について、2026-07-18に所有者回答 `奥村 龍晃` または `OKUMURA RYUKOU` を受領した。公開表記は日本語＋ローマ字併記 `奥村 龍晃（OKUMURA RYUKOU）` を推奨するが、exact表記は未確定。予定適用範囲はoriginal source codeとdocumentationで、第三者component・font・service-generated output・project-owned visual/audio assetを除外する。exact表記、非公開原本を確認したU-05 canonical attestation、証拠index同期は未保存のため、placeholderとRIGHTS-01Aのpendingを維持し、証拠なしにcloseしない。U-01〜U-03 / U-05 / U-06 / U-08も外部証拠待ちで、U-04のみ差し替えiconの証拠と配布境界を統合済み
 - Godot・font・その他同梱依存を `THIRD_PARTY_NOTICES.md` 相当へ列挙し、必要なlicense本文が最終配布物に含まれることを確認
-- 現行 `assets/icon.svg` は2026-07-18に製品不採用を確定。`474b0f3e` で `assets/product/tsuri_quest_product_icon.png` へ差し替え、作者・作成手段・権利者・製品bytesの証拠を台帳・監査へ統合したためU-04は完了。U-01〜U-03 / U-05 / U-06 / U-08とRIGHTS-01Bは未完を維持
+- 現行 `assets/icon.svg` は2026-07-18に製品不採用を確定。`474b0f3e` で `assets/product/tsuri_quest_product_icon.png` へ差し替え、作者・作成手段・権利者・製品bytesの証拠を台帳・監査へ統合した。`38d02325`（worker source=`a740a25b`）でmacOS/iOS exportから旧source/importを除外し、fresh manifest/PCKの配布境界、version/ICNS、debug/releaseの`CFBundleShortVersionString`/`CFBundleVersion`=1.0.0を確認したためU-04配布境界は完了。U-01〜U-03 / U-05 / U-06 / U-08とRIGHTS-01B/U-07は未完を維持
 - 子供向けレーティング（IARC等。チャネル決定後にそのストアの手順で）
 
 ## E11-6. チャネル固有要件（§E11-7 の決定後に確定）
@@ -75,7 +75,7 @@
 - 対象OSごとの `export_presets.cfg` を追加し、debug / release exportを再現可能にする
 - ID-01の確定値を使って最小export spikeを行い、bundle IDの実配線、clean user dataでの起動・新規save・再起動読込、旧MVP namespaceコピーを確認する
 - launch candidateでは成果物hash、Godot版、対象OS、対象OS / チャネルで必要な署名 / 公証状態を記録する
-- `tools/release_verify.sh`相当で全smoke / audit、未説明ERROR、save移行、export起動を1コマンド化する。対象は固定本数を埋め込まず、manifest / 自動列挙で追加sceneを取りこぼさない。`c6eb9130` で本体前のpreflight（release verifier self-test → E11 harness → settings isolation）とprocess-group回収を統合し、self-testはexit 0。固定RCでの全runner実行は未完
+- `tools/release_verify.sh`相当で全smoke / audit、未説明ERROR、save移行、export起動を1コマンド化する。対象は固定本数を埋め込まず、manifest / 自動列挙で追加sceneを取りこぼさない。`c6eb9130` で本体前のpreflight（release verifier self-test → E11 harness → settings isolation）とprocess-group回収を統合し、`ec1157b6`で未説明ERROR/WARNING拒否、runner自身SIGTERMの子process group回収、初回TERM送信のBaseException保護を追加した。negative/interrupt fixtureとself-testはexit 0。固定RCでの全runner実行は未完
 
 | チャネル | 追加要件の例 |
 |---|---|
@@ -143,7 +143,7 @@ E11実装DoD:
 3. `save_system_verify.sh`: 3slot、旧save→slot 1、ID-01 namespace移行、future版guard、意味破損main→backup、書込失敗、旧依頼repair
 4. 1280×720 / 16:10 / 4:3の全画面runtime visual QAで`keep`＋黒帯を確認
 5. マウス＋キーボードのinitial focus・隣接遷移・決定・戻る・disabled skip・可視focusを全画面で確認
-6. 正式名 / v1.0.0 / icon / splashをruntime titleと最小export回帰で確認。`474b0f3e` でU-04の差し替えicon採否・証拠・製品配線を同一commitへ統合済み
+6. 正式名 / v1.0.0 / icon / splashをruntime titleと最小export回帰で確認。`474b0f3e` でU-04の差し替えicon採否・証拠・製品配線を統合し、`38d02325`で旧icon配布除外・version/ICNS・8状態同一条件証拠をremediation済み
 7. SAVE-02のセーブ失敗トーストと終了時「再試行 / 保存せず終了」を回帰確認
 8. settings smoke、save回帰、対象visual QA、`./tools/validate_project.sh`がgreen
 
@@ -165,3 +165,9 @@ release verifier最終実行、RIGHTS-01A/B全体、製品文書、性能/soak�
 | `git diff --check` | pass | 空出力・exit 0 |
 
 この実測はE11実装側と最小export回帰の完了根拠であり、固定RCの全verify、RIGHTS-01B、TARGET-01、Apple加入・証明書・署名・公証・staple、性能/soak、9セル、DOCS-RELEASE最終close、配布の完了根拠ではない。
+
+## E11-11. 2026-07-28最終remediation実測
+
+- **LR-05**: 元統合 `c6eb9130` に対する `ec1157b6` を確認。preflightはexit 0だけでなく未説明ERROR/WARNINGを拒否し、runner自身のSIGTERMでも子process groupを回収する。初回TERM送信を含むcleanupはBaseException保護内で、negative/interrupt fixtureとself-testはgreen。固定RC `--rc` と最終配布物verifyは未完
+- **E11-EXTERIOR / U-04**: 元統合 `474b0f3e` に対する `38d02325`（worker source=`a740a25b`、同一remediation内容）を確認。macOS/iOS exportから旧`assets/icon.svg(.import)`を除外し、fresh macOS release manifest/PCKで旧source/import/CTEX 0、新icon markerあり、ICNS維持、debug/release Info.plistの`CFBundleShortVersionString`/`CFBundleVersion`=1.0.0を確認した。`7d3f159e`基準の8状態before/afterを決定的mtimeで再captureし、3slot/occupiedを含む現行UI・slot内容・表示時刻の一致、boot通常runはrun固有、明示publisherのみatomic persist、並列fixtureをgreen確認した。U-04配布境界は完了として扱うがRIGHTS-01A全体／RIGHTS-01B/U-07は未完
+- **レビュー／QA**: 独立review P0〜P3 0。targeted QA、validate、save、title input、main navigation、exportはgreen。初回Godot signal11 runは証拠不採用とし、別fresh rootの成功runだけを採用した
