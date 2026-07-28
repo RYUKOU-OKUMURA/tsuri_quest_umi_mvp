@@ -4346,20 +4346,20 @@ if [[ "${1:-}" == "--term-ownership-fallback-worker" && ( "$#" -eq 3 || "$#" -eq
 	}
 	term_worker_cleanup() {
 		trap '' HUP INT TERM
-		local status="$1"
+		local status="$1" term_worker_decoy_state
 		set +e
 		term_worker_cleanup_saved_pair "$term_worker_inner_saved_pid" "$term_worker_inner_saved_start" "$term_worker_inner_saved_parent" "$term_worker_inner_saved_group" || status=125
 		term_worker_cleanup_saved_pair "$term_worker_outer_saved_pid" "$term_worker_outer_saved_start" "$term_worker_outer_saved_parent" "$term_worker_outer_saved_group" || status=125
 		if [[ "$term_worker_mode" == "immutable" ]]; then
-			if ! kill -0 "$term_worker_decoy_saved_pid" 2>/dev/null; then
+			term_worker_decoy_state="$(ps -o stat= -p "$term_worker_decoy_saved_pid" 2>/dev/null | tr -d ' ' || true)"
+			if ! kill -0 "$term_worker_decoy_saved_pid" 2>/dev/null || [[ -z "$term_worker_decoy_state" || "$term_worker_decoy_state" == Z* || "$(<"$term_worker_decoy_marker")" != "0" ]]; then
 				status=125
-			elif [[ "$(<"$term_worker_decoy_marker")" != "0" ]]; then
-				status=125
-			fi
-			if term_worker_cleanup_saved_pair "$term_worker_decoy_saved_pid" "$term_worker_decoy_saved_start" "$term_worker_decoy_saved_parent" "$term_worker_decoy_saved_group" && managed_identity_pair_retired "$term_worker_decoy_saved_pid" "$term_worker_decoy_saved_start" "$term_worker_decoy_saved_group"; then
-				wait "$term_worker_decoy_saved_pid" 2>/dev/null || true
 			else
-				status=125
+				if term_worker_cleanup_saved_pair "$term_worker_decoy_saved_pid" "$term_worker_decoy_saved_start" "$term_worker_decoy_saved_parent" "$term_worker_decoy_saved_group" && managed_identity_pair_retired "$term_worker_decoy_saved_pid" "$term_worker_decoy_saved_start" "$term_worker_decoy_saved_group"; then
+					wait "$term_worker_decoy_saved_pid" 2>/dev/null || true
+				else
+					status=125
+				fi
 			fi
 			if [[ "$status" == "0" ]]; then
 				echo "title_exterior_visual_qa_persist: identity immutable focus pass replaced=1 signal=0"
