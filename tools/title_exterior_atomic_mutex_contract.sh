@@ -57,47 +57,121 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; then
-    # Concern E: stage/evidenceが別directoryでも、協調helperのsame-dir publishを通す。
-    product_worktree="$fixture_root/same-state-worktree"
-    evidence_dir="$product_worktree/docs/qa/evidence/title"
-    lock_path="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
-    target_path="$evidence_dir/published 日本語 target.png"
-    product_log="$fixture_root/same-state.log"
+    # Concern E2: happy pathとcopy後/atomic前のTERM cleanupを実呼出しで固定する。
+    run_same_state_case() {
+        local case_name="$1" interrupt_case="$2"
+        local product_worktree="$fixture_root/${case_name}-worktree"
+        local evidence_dir="$product_worktree/docs/qa/evidence/title"
+        local lock_path="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
+        local target_path="$evidence_dir/published 日本語 target.png"
+        local unrelated_path="$evidence_dir/unrelated-entry.txt"
+        local product_log="$fixture_root/${case_name}-same-state.log"
+        local marker_path="$fixture_root/${case_name}-stage-before-atomic.marker"
+        local gate_path="$fixture_root/${case_name}-stage-before-atomic.gate"
+        local stage_pid_file="$fixture_root/${case_name}-stage-child.pid"
+        local child_pid child_status marker_seen python_pid
 
-    mkdir -p "$product_worktree/tools" "$evidence_dir"
-    cp "$ROOT/tools/title_exterior_same_state_capture.sh" "$product_worktree/tools/title_exterior_same_state_capture.sh"
-    cp "$ROOT/tools/title_exterior_evidence_lock.sh" "$product_worktree/tools/title_exterior_evidence_lock.sh"
-    cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
-    printf 'old evidence\n' >"$target_path"
-    chmod 644 "$target_path"
+        mkdir -p "$product_worktree/tools" "$evidence_dir"
+        cp "$ROOT/tools/title_exterior_same_state_capture.sh" "$product_worktree/tools/title_exterior_same_state_capture.sh"
+        cp "$ROOT/tools/title_exterior_evidence_lock.sh" "$product_worktree/tools/title_exterior_evidence_lock.sh"
+        cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
+        printf 'old evidence\n' >"$target_path"
+        chmod 644 "$target_path"
+        printf 'unrelated unchanged\n' >"$unrelated_path"
 
-    set +e
-    TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
-    TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
-    TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
-    TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
-    TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
-        "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1
-    same_state_status=$?
-    set -e
-
-    if [[ "$same_state_status" != 0 ]]; then
-        cat "$product_log" >&2
-        exit "$same_state_status"
-    fi
-    [[ "$same_state_status" == 0 ]]
-    rg -q 'same-state-focused: rc=0 stage-parent-separate=1 target=published residue=0 process=0' "$product_log"
-    cmp -s <(printf 'same-state focused payload\n') "$target_path"
-    python3 - "$target_path" <<'PY'
+        if [[ "$interrupt_case" == "1" ]]; then
+            : >"$gate_path"
+            set +e
+            TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+            TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+            TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
+            TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
+            TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+            TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_MARKER="$marker_path" \
+            TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_GATE="$gate_path" \
+            TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE="$stage_pid_file" \
+                "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 &
+            child_pid=$!
+            old_pid="$child_pid"
+            old_start="$(ps -o lstart= -p "$child_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+            old_group="$(ps -o pgid= -p "$child_pid" 2>/dev/null | tr -d ' ')"
+            old_parent="$(ps -o ppid= -p "$child_pid" 2>/dev/null | tr -d ' ')"
+            old_command="$(ps -o command= -p "$child_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+            marker_seen=1
+            for _wait in $(seq 1 200); do
+                if [[ -f "$marker_path" && ! -L "$marker_path" && -s "$stage_pid_file" ]]; then
+                    marker_seen=0
+                    break
+                fi
+                kill -0 "$child_pid" 2>/dev/null || break
+                sleep 0.02
+            done
+            [[ "$marker_seen" == 0 ]]
+            python_pid="$(<"$stage_pid_file")"
+            [[ "$python_pid" =~ ^[0-9]+$ ]]
+            ps -p "$python_pid" -o pid= >/dev/null
+            ps -p "$child_pid" -o pid= >/dev/null
+            kill -TERM "$python_pid"
+            child_status=0
+            wait "$child_pid" || child_status=$?
+            set -e
+            old_pid=""
+            unlink "$gate_path"
+            [[ "$child_status" != 0 ]]
+            [[ ! -e "$marker_path" && ! -L "$marker_path" ]]
+            ! kill -0 "$python_pid" 2>/dev/null
+            ! ps -p "$python_pid" -o pid= >/dev/null 2>&1
+            ! kill -0 "$child_pid" 2>/dev/null
+            ! ps -p "$child_pid" -o pid= >/dev/null 2>&1
+            cmp -s <(printf 'old evidence\n') "$target_path"
+            cmp -s <(printf 'unrelated unchanged\n') "$unrelated_path"
+            [[ -z "$(find "$evidence_dir" -name '.u04_same_state_stage.*' -print -quit)" ]]
+            [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]]
+            printf '%s: rc=%s stage-temp=residue0 target=unchanged unrelated=unchanged process=0\n' "$case_name" "$child_status"
+        else
+            set +e
+            TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+            TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+            TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
+            TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
+            TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+                "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 &
+            child_pid=$!
+            old_pid="$child_pid"
+            old_start="$(ps -o lstart= -p "$child_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+            old_group="$(ps -o pgid= -p "$child_pid" 2>/dev/null | tr -d ' ')"
+            old_parent="$(ps -o ppid= -p "$child_pid" 2>/dev/null | tr -d ' ')"
+            old_command="$(ps -o command= -p "$child_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+            child_status=0
+            wait "$child_pid" || child_status=$?
+            set -e
+            old_pid=""
+            if [[ "$child_status" != 0 ]]; then
+                cat "$product_log" >&2
+                return "$child_status"
+            fi
+            [[ "$child_status" == 0 ]]
+            ! kill -0 "$child_pid" 2>/dev/null
+            ! ps -p "$child_pid" -o pid= >/dev/null 2>&1
+            rg -q 'same-state-focused: rc=0 stage-parent-separate=1 target=published residue=0 process=0' "$product_log"
+            cmp -s <(printf 'same-state focused payload\n') "$target_path"
+            python3 - "$target_path" <<'PY'
 import os
 import stat
 import sys
 
 assert stat.S_IMODE(os.stat(sys.argv[1], follow_symlinks=False).st_mode) == 0o644
 PY
-[[ -z "$(find "$evidence_dir" -name '.u04_same_state_stage.*' -print -quit)" ]]
-[[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]]
-printf 'same-state-stage-minimal: rc=%s stage-parent-separate=1 publish=1 mode=0644 residue=0 process=0\n' "$same_state_status"
+            cmp -s <(printf 'unrelated unchanged\n') "$unrelated_path"
+            [[ -z "$(find "$evidence_dir" -name '.u04_same_state_stage.*' -print -quit)" ]]
+            [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]]
+            printf '%s: rc=%s stage-parent-separate=1 publish=1 mode=0644 residue=0 process=0\n' "$case_name" "$child_status"
+        fi
+    }
+
+    run_same_state_case same-state-happy 0
+    run_same_state_case same-state-term 1
+    printf 'same-state-stage-minimal: happy=0 term-nonzero=1 temp-residue=0 other-entry=unchanged process=0\n'
     exit 0
 fi
 

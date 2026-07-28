@@ -61,8 +61,6 @@ baseline_home=""
 after_home=""
 transaction_root=""
 transaction_committed=0
-focused_stage_temp=""
-focused_stage_temp_inode=""
 
 early_cleanup_capture() {
 	local exit_status="${1:-$?}"
@@ -158,192 +156,365 @@ atomic_replace_locked() {
 	python3 "$helper" "${args[@]}"
 }
 
-copy_stage_to_evidence() {
-	local source_path="$1" evidence_dir="$2" helper="$ROOT/tools/title_exterior_atomic_publish.py"
-	python3 - "$source_path" "$evidence_dir" "$helper" <<'PY'
+stage_and_atomic_replace_locked() {
+	local source_path="$1" target_path="$2" gate_path="${3:-}" helper="$ROOT/tools/title_exterior_atomic_publish.py"
+	local stage_child_pid_file="${TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE:-}" stage_pid stage_status=0
+	if [[ -n "$stage_child_pid_file" ]]; then
+		local stage_fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}" stage_pid_parent stage_pid_base
+		stage_pid_parent="$(dirname "$stage_child_pid_file")"
+		stage_pid_base="$(basename "$stage_child_pid_file")"
+		title_exterior_is_owned_fixture_root "$stage_fixture_root" || return 125
+		[[ "$stage_pid_parent" == "$stage_fixture_root" && "$stage_pid_base" =~ ^[A-Za-z0-9._-]+$ && ! -e "$stage_child_pid_file" && ! -L "$stage_child_pid_file" ]] || return 125
+	fi
+	python3 - \
+		"$source_path" "$target_path" "$gate_path" \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" \
+		"$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" \
+		"$helper" <<'PY' &
 import importlib.util
 import os
+import re
 import secrets
+import signal
 import stat
 import sys
+import time
 from pathlib import Path
 
-source_path = Path(sys.argv[1])
-evidence_path = Path(sys.argv[2])
-helper_path = Path(sys.argv[3]).resolve()
-spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", helper_path)
-module = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-spec.loader.exec_module(module)
 
-nofollow = getattr(os, "O_NOFOLLOW", 0)
-cloexec = getattr(os, "O_CLOEXEC", 0)
-source_parent_fd = -1
-source_fd = -1
-evidence_fd = -1
-temp_fd = -1
-temp_name = ""
-temp_identity = None
-staging_succeeded = False
+class _Interrupted(Exception):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"same-state staging interrupted ({signum})")
+        self.code = 128 + signum
 
-try:
-    source_parent_fd, source_parent_chain = module._open_stable_directory_chain(source_path.parent)
-    source_fd = os.open(
-        source_path.name,
-        os.O_RDONLY | nofollow | cloexec,
-        dir_fd=source_parent_fd,
-    )
-    source_stat = os.fstat(source_fd)
-    source_path_stat = os.stat(source_path.name, dir_fd=source_parent_fd, follow_symlinks=False)
-    source_mode = stat.S_IMODE(source_stat.st_mode)
+
+_pending_signum: int | None = None
+
+
+def _handle_signal(signum: int, _frame: object) -> None:
+    global _pending_signum
+    if _pending_signum is None:
+        _pending_signum = signum
+
+
+def _checkpoint() -> None:
+    global _pending_signum
+    if _pending_signum is not None:
+        signum = _pending_signum
+        _pending_signum = None
+        raise _Interrupted(signum)
+
+
+def _load_helper(path: Path):
+    spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", path.resolve())
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _assert_hook_entry(
+    fd: int,
+    path: Path,
+    expected: os.stat_result,
+    expected_mode: int,
+    label: str,
+) -> None:
+    fd_stat = os.fstat(fd)
+    path_stat = os.stat(path, follow_symlinks=False)
     if (
-        not stat.S_ISREG(source_stat.st_mode)
-        or source_stat.st_uid != os.getuid()
-        or source_mode & 0o022
-        or (source_stat.st_dev, source_stat.st_ino)
-        != (source_path_stat.st_dev, source_path_stat.st_ino)
+        not stat.S_ISREG(fd_stat.st_mode)
+        or fd_stat.st_uid != os.getuid()
+        or stat.S_IMODE(fd_stat.st_mode) != expected_mode
+        or (fd_stat.st_dev, fd_stat.st_ino) != (expected.st_dev, expected.st_ino)
+        or (path_stat.st_dev, path_stat.st_ino) != (expected.st_dev, expected.st_ino)
+        or stat.S_IMODE(path_stat.st_mode) != expected_mode
     ):
-        raise RuntimeError("same-state stage source must be an owned regular file")
-    module._assert_stable_directory_chain(source_parent_fd, source_path.parent, source_parent_chain)
+        raise RuntimeError(f"same-state {label} identity changed")
 
-    evidence_fd, expected_chain = module._open_stable_directory_chain(evidence_path)
-    evidence_stat = os.fstat(evidence_fd)
-    evidence_path_stat = os.stat(evidence_path, follow_symlinks=False)
-    if (
-        not stat.S_ISDIR(evidence_stat.st_mode)
-        or evidence_stat.st_uid != os.getuid()
-        or (evidence_stat.st_dev, evidence_stat.st_ino)
-        != (evidence_path_stat.st_dev, evidence_path_stat.st_ino)
-    ):
-        raise RuntimeError("same-state evidence directory identity changed before staging")
-    module._assert_stable_directory_chain(evidence_fd, evidence_path, expected_chain)
 
-    for _ in range(100):
-        candidate = f".u04_same_state_stage.{os.getpid()}.{secrets.token_hex(8)}"
-        try:
-            temp_fd = os.open(
-                candidate,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
-                0o600,
-                dir_fd=evidence_fd,
-            )
-            temp_name = candidate
-            break
-        except FileExistsError:
-            continue
-    else:
-        raise RuntimeError("same-state evidence staging temp could not be created")
-
-    temp_stat = os.fstat(temp_fd)
-    temp_identity = (temp_stat.st_dev, temp_stat.st_ino)
-    os.fchmod(temp_fd, source_mode)
-    copied_size = 0
-    with os.fdopen(temp_fd, "wb") as destination:
-        temp_fd = -1
-        with os.fdopen(os.dup(source_fd), "rb") as source:
-            while True:
-                chunk = source.read(1024 * 1024)
-                if not chunk:
-                    break
-                destination.write(chunk)
-                copied_size += len(chunk)
-        destination.flush()
-        os.fsync(destination.fileno())
-    temp_stat = os.stat(temp_name, dir_fd=evidence_fd, follow_symlinks=False)
-    current_source_stat = os.fstat(source_fd)
-    current_source_path_stat = os.stat(source_path.name, dir_fd=source_parent_fd, follow_symlinks=False)
-    if (
-        not stat.S_ISREG(temp_stat.st_mode)
-        or temp_stat.st_uid != os.getuid()
-        or stat.S_IMODE(temp_stat.st_mode) != source_mode
-        or temp_stat.st_size != copied_size
-        or copied_size != source_stat.st_size
-        or (temp_stat.st_dev, temp_stat.st_ino) != temp_identity
-        or (current_source_stat.st_dev, current_source_stat.st_ino)
-        != (source_stat.st_dev, source_stat.st_ino)
-        or current_source_stat.st_size != source_stat.st_size
-        or (current_source_path_stat.st_dev, current_source_path_stat.st_ino)
-        != (source_stat.st_dev, source_stat.st_ino)
-    ):
-        raise RuntimeError("same-state evidence staging temp identity/owner/mode/size changed")
-    module._assert_stable_directory_chain(source_parent_fd, source_path.parent, source_parent_chain)
-    os.fsync(evidence_fd)
-    module._assert_stable_directory_chain(evidence_fd, evidence_path, expected_chain)
-    staging_succeeded = True
-    print(f"{temp_name}\t{temp_stat.st_dev}:{temp_stat.st_ino}")
-finally:
-    if temp_fd >= 0:
-        os.close(temp_fd)
-    if not staging_succeeded and temp_name and temp_identity is not None and evidence_fd >= 0:
-        try:
-            current = os.stat(temp_name, dir_fd=evidence_fd, follow_symlinks=False)
-            if (
-                stat.S_ISREG(current.st_mode)
-                and current.st_uid == os.getuid()
-                and (current.st_dev, current.st_ino) == temp_identity
-            ):
-                os.unlink(temp_name, dir_fd=evidence_fd)
-                os.fsync(evidence_fd)
-        except FileNotFoundError:
-            pass
-    if source_fd >= 0:
-        os.close(source_fd)
-    if source_parent_fd >= 0:
-        os.close(source_parent_fd)
-    if evidence_fd >= 0:
-        os.close(evidence_fd)
-PY
-}
-
-remove_owned_stage_temp() {
-	local temp_path="$1" expected_inode="$2"
-	[[ -n "$temp_path" && -n "$expected_inode" ]] || return 0
-	python3 - "$temp_path" "$expected_inode" <<'PY'
-import os
-import stat
-import sys
-from pathlib import Path
-
-temp_path = Path(sys.argv[1])
-expected_inode = sys.argv[2]
-nofollow = getattr(os, "O_NOFOLLOW", 0)
-cloexec = getattr(os, "O_CLOEXEC", 0)
-parent_fd = -1
-entry_fd = -1
-try:
-    parent_fd = os.open(
-        temp_path.parent,
-        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec,
-    )
+def _create_stage_pause() -> tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None:
+    marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_MARKER", "")
+    if not marker_name:
+        return None
+    marker = Path(os.path.abspath(marker_name))
+    gate = Path(os.path.abspath(os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_GATE", "")))
+    fixture_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
+    fixture_root = Path(os.path.abspath(fixture_name))
     try:
-        entry_fd = os.open(temp_path.name, os.O_RDONLY | nofollow | cloexec, dir_fd=parent_fd)
-    except FileNotFoundError:
-        raise SystemExit(0)
-    entry_stat = os.fstat(entry_fd)
-    path_stat = os.stat(temp_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        fixture_stat = os.stat(fixture_root, follow_symlinks=False)
+    except OSError:
+        fixture_stat = None
     if (
-        not stat.S_ISREG(entry_stat.st_mode)
-        or entry_stat.st_uid != os.getuid()
-        or (entry_stat.st_dev, entry_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
-        or f"{entry_stat.st_dev}:{entry_stat.st_ino}" != expected_inode
+        os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE") != "1"
+        or not fixture_root.is_dir()
+        or fixture_root.is_symlink()
+        or fixture_root.parent != Path("/private/tmp")
+        or not fixture_root.name.startswith("tsuri_title_")
+        or fixture_stat is None
+        or not stat.S_ISDIR(fixture_stat.st_mode)
+        or fixture_stat.st_uid != os.getuid()
+        or stat.S_IMODE(fixture_stat.st_mode) != 0o700
+        or marker.parent != fixture_root
+        or gate.parent != fixture_root
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", marker.name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name)
+        or marker.exists()
+        or marker.is_symlink()
+        or not gate.is_file()
+        or gate.is_symlink()
     ):
-        raise SystemExit(125)
-    os.unlink(temp_path.name, dir_fd=parent_fd)
-finally:
-    if entry_fd >= 0:
-        os.close(entry_fd)
-    if parent_fd >= 0:
-        os.close(parent_fd)
-PY
-}
+        raise RuntimeError("same-state staging pause files are invalid")
+    marker_fd = -1
+    gate_fd = -1
+    try:
+        marker_fd = os.open(
+            marker,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        os.fsync(marker_fd)
+        marker_stat = os.fstat(marker_fd)
+        _assert_hook_entry(marker_fd, marker, marker_stat, 0o600, "stage marker")
+        gate_fd = os.open(
+            gate,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        gate_stat = os.fstat(gate_fd)
+        if stat.S_IMODE(gate_stat.st_mode) & 0o022:
+            raise RuntimeError("same-state stage gate is group/other writable")
+        _assert_hook_entry(gate_fd, gate, gate_stat, stat.S_IMODE(gate_stat.st_mode), "stage gate")
+        return marker, marker_stat, marker_fd, gate, gate_fd, gate_stat
+    except Exception:
+        if gate_fd >= 0:
+            os.close(gate_fd)
+        if marker_fd >= 0:
+            os.close(marker_fd)
+        raise
 
-bind_staged_temp_record() {
-	local record="$1" name inode
-	name="${record%%$'\t'*}"
-	inode="${record#*$'\t'}"
-	[[ "$record" == *$'\t'* && -n "$name" && "$inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
-	focused_stage_temp="$EVIDENCE_DIR/$name"
-	focused_stage_temp_inode="$inode"
+
+def _wait_stage_pause(pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None) -> None:
+    if pause_info is None:
+        _checkpoint()
+        return
+    marker, marker_stat, marker_fd, gate, gate_fd, gate_stat = pause_info
+    for _ in range(600):
+        _checkpoint()
+        _assert_hook_entry(marker_fd, marker, marker_stat, 0o600, "stage marker")
+        if not gate.exists() and not gate.is_symlink():
+            return
+        _assert_hook_entry(gate_fd, gate, gate_stat, stat.S_IMODE(gate_stat.st_mode), "stage gate")
+        time.sleep(0.05)
+    raise RuntimeError("same-state staging pause gate timed out")
+
+
+def main() -> int:
+    source_path = Path(sys.argv[1])
+    target_path = Path(sys.argv[2])
+    gate = Path(sys.argv[3]) if sys.argv[3] else None
+    lock_path = Path(sys.argv[4])
+    token_path = Path(sys.argv[5])
+    mutex_path = Path(sys.argv[6])
+    expected_pid = sys.argv[7]
+    expected_token = sys.argv[8]
+    expected_inode = sys.argv[9]
+    expected_token_inode = sys.argv[10]
+    helper_path = Path(sys.argv[11])
+    module = _load_helper(helper_path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    source_parent_fd = -1
+    source_fd = -1
+    evidence_fd = -1
+    temp_fd = -1
+    temp_name = ""
+    temp_identity: tuple[int, int] | None = None
+    pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None = None
+    published = False
+
+    try:
+        source_parent_fd, source_chain = module._open_stable_directory_chain(source_path.parent)
+        source_fd = os.open(source_path.name, os.O_RDONLY | nofollow | cloexec, dir_fd=source_parent_fd)
+        source_stat = os.fstat(source_fd)
+        source_path_stat = os.stat(source_path.name, dir_fd=source_parent_fd, follow_symlinks=False)
+        source_mode = stat.S_IMODE(source_stat.st_mode)
+        if (
+            not stat.S_ISREG(source_stat.st_mode)
+            or source_stat.st_uid != os.getuid()
+            or source_mode & 0o022
+            or (source_stat.st_dev, source_stat.st_ino)
+            != (source_path_stat.st_dev, source_path_stat.st_ino)
+        ):
+            raise RuntimeError("same-state stage source must be an owned non-writable regular file")
+        module._assert_stable_directory_chain(source_parent_fd, source_path.parent, source_chain)
+
+        evidence_fd, target_chain = module._open_stable_directory_chain(target_path.parent)
+        target_stat = os.fstat(evidence_fd)
+        target_path_stat = os.stat(target_path.parent, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(target_stat.st_mode)
+            or target_stat.st_uid != os.getuid()
+            or (target_stat.st_dev, target_stat.st_ino)
+            != (target_path_stat.st_dev, target_path_stat.st_ino)
+        ):
+            raise RuntimeError("same-state evidence directory identity changed before staging")
+        module._assert_stable_directory_chain(evidence_fd, target_path.parent, target_chain)
+
+        for _ in range(100):
+            candidate = f".u04_same_state_stage.{os.getpid()}.{secrets.token_hex(8)}"
+            try:
+                temp_fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+                    0o600,
+                    dir_fd=evidence_fd,
+                )
+                temp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise RuntimeError("same-state evidence staging temp could not be created")
+
+        temp_stat = os.fstat(temp_fd)
+        temp_identity = (temp_stat.st_dev, temp_stat.st_ino)
+        os.fchmod(temp_fd, source_mode)
+        copied_size = 0
+        with os.fdopen(temp_fd, "wb") as destination:
+            temp_fd = -1
+            with os.fdopen(os.dup(source_fd), "rb") as source:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    destination.write(chunk)
+                    copied_size += len(chunk)
+                    _checkpoint()
+            destination.flush()
+            os.fsync(destination.fileno())
+        temp_stat = os.stat(temp_name, dir_fd=evidence_fd, follow_symlinks=False)
+        current_source_stat = os.fstat(source_fd)
+        current_source_path_stat = os.stat(source_path.name, dir_fd=source_parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(temp_stat.st_mode)
+            or temp_stat.st_uid != os.getuid()
+            or stat.S_IMODE(temp_stat.st_mode) != source_mode
+            or temp_stat.st_size != copied_size
+            or copied_size != source_stat.st_size
+            or (temp_stat.st_dev, temp_stat.st_ino) != temp_identity
+            or (current_source_stat.st_dev, current_source_stat.st_ino)
+            != (source_stat.st_dev, source_stat.st_ino)
+            or current_source_stat.st_size != source_stat.st_size
+            or (current_source_path_stat.st_dev, current_source_path_stat.st_ino)
+            != (source_stat.st_dev, source_stat.st_ino)
+        ):
+            raise RuntimeError("same-state evidence staging temp identity/owner/mode/size changed")
+        module._assert_stable_directory_chain(source_parent_fd, source_path.parent, source_chain)
+        os.fsync(evidence_fd)
+        module._assert_stable_directory_chain(evidence_fd, target_path.parent, target_chain)
+        _checkpoint()
+
+        pause_info = _create_stage_pause()
+        _wait_stage_pause(pause_info)
+        module._assert_stable_directory_chain(evidence_fd, target_path.parent, target_chain)
+        _checkpoint()
+
+        module.atomic_replace(
+            target_path.parent / temp_name,
+            target_path,
+            lock_path,
+            token_path,
+            expected_pid,
+            expected_token,
+            expected_inode,
+            expected_token_inode,
+            gate,
+            mutex_path,
+            source_dir_fd=evidence_fd,
+            target_dir_fd=evidence_fd,
+            source_name=temp_name,
+            target_name=target_path.name,
+            target_dir_path=target_path.parent,
+            expected_target_dir_inode=target_chain[-1][1],
+            expected_target_dir_chain=target_chain,
+        )
+        _checkpoint()
+        published = True
+        return 0
+    finally:
+        cleanup_errors: list[Exception] = []
+        try:
+            if pause_info is not None:
+                try:
+                    module.safe_remove_marker(
+                        pause_info[0],
+                        f"{pause_info[1].st_dev}:{pause_info[1].st_ino}",
+                        os.getuid(),
+                        b"",
+                    )
+                except Exception as error:
+                    cleanup_errors.append(error)
+            if not published and temp_name and temp_identity is not None and evidence_fd >= 0:
+                try:
+                    current = os.stat(temp_name, dir_fd=evidence_fd, follow_symlinks=False)
+                    if (
+                        stat.S_ISREG(current.st_mode)
+                        and current.st_uid == os.getuid()
+                        and (current.st_dev, current.st_ino) == temp_identity
+                    ):
+                        os.unlink(temp_name, dir_fd=evidence_fd)
+                        os.fsync(evidence_fd)
+                except FileNotFoundError:
+                    pass
+                except Exception as error:
+                    cleanup_errors.append(error)
+            if cleanup_errors:
+                raise RuntimeError("same-state staging cleanup failed") from cleanup_errors[0]
+        finally:
+            if temp_fd >= 0:
+                os.close(temp_fd)
+            if source_fd >= 0:
+                os.close(source_fd)
+            if source_parent_fd >= 0:
+                os.close(source_parent_fd)
+            if evidence_fd >= 0:
+                os.close(evidence_fd)
+            if pause_info is not None:
+                os.close(pause_info[4])
+                os.close(pause_info[2])
+
+
+for _signal in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(_signal, _handle_signal)
+try:
+    result = main()
+    _checkpoint()
+    raise SystemExit(result)
+except _Interrupted as error:
+    print(str(error), file=sys.stderr)
+    raise SystemExit(error.code)
+except Exception as error:
+    print(f"same-state staging/publish failed: {error}", file=sys.stderr)
+    raise SystemExit(125)
+PY
+	stage_pid=$!
+	if [[ -n "$stage_child_pid_file" ]]; then
+		printf '%s\n' "$stage_pid" >"$stage_child_pid_file" || {
+			kill -TERM "$stage_pid" 2>/dev/null || true
+			wait "$stage_pid" 2>/dev/null || true
+			return 125
+		}
+	fi
+	wait "$stage_pid" || stage_status=$?
+	if [[ -n "$stage_child_pid_file" ]]; then
+		unlink "$stage_child_pid_file" 2>/dev/null || true
+	fi
+	return "$stage_status"
 }
 
 rollback_transaction() {
@@ -402,14 +573,6 @@ cleanup_capture() {
 	trap - EXIT ERR
 	trap '' HUP INT TERM
 	set +e
-	if [[ -n "$focused_stage_temp" ]]; then
-		if ! remove_owned_stage_temp "$focused_stage_temp" "$focused_stage_temp_inode"; then
-			exit_status=125
-			echo "same-state staging temp identity changed; refusing cleanup: $focused_stage_temp" >&2
-		fi
-		focused_stage_temp=""
-		focused_stage_temp_inode=""
-	fi
 	if [[ "$transaction_committed" != "1" ]]; then
 		if ! rollback_transaction; then
 			exit_status=125
@@ -452,21 +615,16 @@ snapshot_title_exterior_evidence_lock || {
 }
 
 if [[ "${TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED:-0}" == "1" ]]; then
-	focused_stage_root="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_same_state_focused.XXXXXX")"
-	capture_root="$focused_stage_root"
+	focused_stage_root="$capture_root"
 	focused_source="$focused_stage_root/stage 日本語 file.png"
 	focused_target="$EVIDENCE_DIR/published 日本語 target.png"
 	[[ "$focused_stage_root" != "$EVIDENCE_DIR" ]] || exit 125
 	printf 'same-state focused payload\n' >"$focused_source"
 	chmod 644 "$focused_source"
-	staged_temp_record="$(copy_stage_to_evidence "$focused_source" "$EVIDENCE_DIR")"
-	bind_staged_temp_record "$staged_temp_record" || exit 125
-	if ! atomic_replace_locked "$focused_stage_temp" "$focused_target"; then
+	if ! stage_and_atomic_replace_locked "$focused_source" "$focused_target"; then
 		echo "same-state focused publish refused at atomic replace boundary" >&2
 		exit 125
 	fi
-	focused_stage_temp=""
-	focused_stage_temp_inode=""
 	cmp -s "$focused_source" "$focused_target"
 	[[ ! -e "$EVIDENCE_DIR/.u04_same_state_stage."* ]]
 	transaction_committed=1
@@ -647,23 +805,11 @@ for target in "${transaction_targets[@]}"; do
 		barrier_gate="${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_GATE:-}"
 		title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || exit 125
 	fi
-	if ! staged_temp_record="$(copy_stage_to_evidence "$transaction_root/stage/${target##*/}" "$EVIDENCE_DIR")"; then
-		[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || true
-		echo "same-state staging refused before atomic replace" >&2
-		exit 125
-	fi
-	if ! bind_staged_temp_record "$staged_temp_record"; then
-		[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || true
-		echo "same-state staging identity record was malformed" >&2
-		exit 125
-	fi
-	if ! atomic_replace_locked "$focused_stage_temp" "$target" "$barrier_gate"; then
+	if ! stage_and_atomic_replace_locked "$transaction_root/stage/${target##*/}" "$target" "$barrier_gate"; then
 		[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || true
 		echo "same-state publish refused at atomic replace boundary" >&2
 		exit 125
 	fi
-	focused_stage_temp=""
-	focused_stage_temp_inode=""
 	[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || exit 125
 	publish_move_count=$((publish_move_count + 1))
 	if [[ "${TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES:-}" == "$publish_move_count" ]]; then
