@@ -89,6 +89,28 @@ def _has_symlink_component(path: Path) -> bool:
     return False
 
 
+def _open_stable_directory(path: Path) -> tuple[int, str]:
+    """Open every directory component without following a symlink."""
+
+    absolute_path = Path(os.path.abspath(path))
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    directory_fd = -1
+    try:
+        directory_fd = os.open(os.sep, flags)
+        for component in absolute_path.parts[1:]:
+            next_fd = os.open(component, flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = next_fd
+        directory_stat = os.fstat(directory_fd)
+        if not stat.S_ISDIR(directory_stat.st_mode):
+            raise LockBoundaryError("atomic publish parent is not a directory")
+        return directory_fd, f"{directory_stat.st_dev}:{directory_stat.st_ino}"
+    except Exception:
+        if directory_fd >= 0:
+            os.close(directory_fd)
+        raise
+
+
 def _create_fixture_marker(path: Path, content: bytes = b"ready\n") -> None:
     parent = path.parent
     if (
@@ -533,6 +555,31 @@ def _assert_stable_publish_directory(
         raise LockBoundaryError("evidence output directory identity changed before or after atomic replace")
 
 
+def _assert_stable_publish_source(
+    source_fd: int,
+    source_dir_fd: int,
+    source_name: str,
+    expected_source: os.stat_result,
+) -> None:
+    fd_stat = os.fstat(source_fd)
+    try:
+        path_stat = os.stat(source_name, dir_fd=source_dir_fd, follow_symlinks=False)
+    except OSError as error:
+        raise LockBoundaryError("atomic publish source path became unavailable") from error
+    expected_identity = (expected_source.st_dev, expected_source.st_ino)
+    if (
+        not stat.S_ISREG(fd_stat.st_mode)
+        or fd_stat.st_uid != expected_source.st_uid
+        or stat.S_IMODE(fd_stat.st_mode) != stat.S_IMODE(expected_source.st_mode)
+        or (fd_stat.st_dev, fd_stat.st_ino) != expected_identity
+        or not stat.S_ISREG(path_stat.st_mode)
+        or path_stat.st_uid != expected_source.st_uid
+        or stat.S_IMODE(path_stat.st_mode) != stat.S_IMODE(expected_source.st_mode)
+        or (path_stat.st_dev, path_stat.st_ino) != expected_identity
+    ):
+        raise LockBoundaryError("atomic publish source identity changed before rename")
+
+
 def atomic_replace(
     source: Path,
     target: Path,
@@ -555,89 +602,50 @@ def atomic_replace(
     expected_target_dir_inode: str | None = None,
 ) -> None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if source_dir_fd is None or target_dir_fd is None:
-        if source.is_symlink() or not source.is_file():
-            raise LockBoundaryError(f"atomic publish source is not a regular file: {source}")
-    else:
-        if not source_name or not target_name or target_dir_path is None or expected_target_dir_inode is None:
-            raise LockBoundaryError("dir-fd atomic publish is missing its stable directory identity")
+    if (
+        source_dir_fd is None
+        or target_dir_fd is None
+        or not source_name
+        or not target_name
+        or target_dir_path is None
+        or expected_target_dir_inode is None
+    ):
+        raise LockBoundaryError("atomic publish requires stable source/target directory handles")
+    source_fd = -1
+    try:
         try:
-            source_fd = os.open(source_name, os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0), dir_fd=source_dir_fd)
-            try:
-                source_stat = os.fstat(source_fd)
-            finally:
-                os.close(source_fd)
+            source_fd = os.open(
+                source_name,
+                os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=source_dir_fd,
+            )
+            source_stat = os.fstat(source_fd)
         except OSError as error:
             raise LockBoundaryError("atomic publish source became unavailable through its stable directory") from error
         if not stat.S_ISREG(source_stat.st_mode):
             raise LockBoundaryError("atomic publish source is not a regular file")
-    if lock_path.is_symlink() or token_path.is_symlink():
-        raise LockBoundaryError("evidence lock path or token is a symlink")
-    if token_path != _default_token_path(lock_path):
-        raise LockBoundaryError("evidence lock token path must be lock-path.owner_token")
-    mutex_path = _default_mutex_path(lock_path)
-    if gate is not None:
-        # Do not hold the lock inode while a test barrier is waiting. Holding
-        # flock here would block the new owner that the barrier is intended to
-        # admit, deadlocking the old writer before the final revalidation.
-        deadline = time.monotonic() + timeout_seconds
-        while gate.exists() or gate.is_symlink():
-            if time.monotonic() >= deadline:
-                raise LockBoundaryError("atomic publish barrier gate timed out")
-            time.sleep(0.05)
-    mutex_fd = _lock_mutex(mutex_path)
-    lock_fd = -1
-    try:
-        try:
-            lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
-        except OSError as error:
-            raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        _same_identity(
-            lock_path,
-            token_path,
-            lock_fd,
-            expected_pid,
-            expected_token,
-            expected_inode,
-            expected_token_inode,
-        )
+        if lock_path.is_symlink() or token_path.is_symlink():
+            raise LockBoundaryError("evidence lock path or token is a symlink")
+        if token_path != _default_token_path(lock_path):
+            raise LockBoundaryError("evidence lock token path must be lock-path.owner_token")
+        mutex_path = _default_mutex_path(lock_path)
         if gate is not None:
-            # The lock may have been replaced while the gate was held. Also
-            # reject a gate that was recreated during the final boundary.
-            if gate.exists() or gate.is_symlink():
-                raise LockBoundaryError("atomic publish barrier gate was recreated before atomic replace")
-            _same_identity(
-                lock_path,
-                token_path,
-                lock_fd,
-                expected_pid,
-                expected_token,
-                expected_inode,
-                expected_token_inode,
-            )
-        if critical_gate is not None:
-            gate_parent = critical_gate.parent
-            if (
-                critical_gate.is_symlink()
-                or not critical_gate.is_file()
-                or gate_parent.resolve(strict=True) != gate_parent
-                or gate_parent.parent != Path("/private/tmp")
-                or not gate_parent.name.startswith("tsuri_title_")
-                or os.stat(gate_parent, follow_symlinks=False).st_uid != os.getuid()
-            ):
-                raise LockBoundaryError("atomic critical gate is not an owned fixture file")
-            if critical_ready is not None:
-                _create_fixture_marker(critical_ready)
-            # This hook is test-only and is deliberately inside the shared
-            # companion mutex.  A competing acquire/release cannot cross this
-            # point until the gate is released, which proves that the final
-            # identity check and replace share one critical section.
+            # Do not hold the lock inode while a test barrier is waiting. Holding
+            # flock here would block the new owner that the barrier is intended to
+            # admit, deadlocking the old writer before the final revalidation.
             deadline = time.monotonic() + timeout_seconds
-            while critical_gate.exists() or critical_gate.is_symlink():
+            while gate.exists() or gate.is_symlink():
                 if time.monotonic() >= deadline:
-                    raise LockBoundaryError("atomic critical barrier gate timed out")
+                    raise LockBoundaryError("atomic publish barrier gate timed out")
                 time.sleep(0.05)
+        mutex_fd = _lock_mutex(mutex_path)
+        lock_fd = -1
+        try:
+            try:
+                lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
+            except OSError as error:
+                raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
             _same_identity(
                 lock_path,
                 token_path,
@@ -647,21 +655,67 @@ def atomic_replace(
                 expected_inode,
                 expected_token_inode,
             )
-        if source_dir_fd is not None and target_dir_fd is not None:
+            if gate is not None:
+                # The lock may have been replaced while the gate was held. Also
+                # reject a gate that was recreated during the final boundary.
+                if gate.exists() or gate.is_symlink():
+                    raise LockBoundaryError("atomic publish barrier gate was recreated before atomic replace")
+                _same_identity(
+                    lock_path,
+                    token_path,
+                    lock_fd,
+                    expected_pid,
+                    expected_token,
+                    expected_inode,
+                    expected_token_inode,
+                )
+            if critical_gate is not None:
+                gate_parent = critical_gate.parent
+                if (
+                    critical_gate.is_symlink()
+                    or not critical_gate.is_file()
+                    or gate_parent.resolve(strict=True) != gate_parent
+                    or gate_parent.parent != Path("/private/tmp")
+                    or not gate_parent.name.startswith("tsuri_title_")
+                    or os.stat(gate_parent, follow_symlinks=False).st_uid != os.getuid()
+                ):
+                    raise LockBoundaryError("atomic critical gate is not an owned fixture file")
+                if critical_ready is not None:
+                    _create_fixture_marker(critical_ready)
+                # This hook is test-only and is deliberately inside the shared
+                # companion mutex.  A competing acquire/release cannot cross this
+                # point until the gate is released, which proves that the final
+                # identity check and replace share one critical section.
+                deadline = time.monotonic() + timeout_seconds
+                while critical_gate.exists() or critical_gate.is_symlink():
+                    if time.monotonic() >= deadline:
+                        raise LockBoundaryError("atomic critical barrier gate timed out")
+                    time.sleep(0.05)
+                _same_identity(
+                    lock_path,
+                    token_path,
+                    lock_fd,
+                    expected_pid,
+                    expected_token,
+                    expected_inode,
+                    expected_token_inode,
+                )
+            _assert_stable_publish_source(source_fd, source_dir_fd, source_name, source_stat)
             _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_inode)
             os.rename(source_name, target_name, src_dir_fd=source_dir_fd, dst_dir_fd=target_dir_fd)
             os.fsync(target_dir_fd)
             _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_inode)
-        else:
-            os.replace(source, target)
-    except (OSError, LockBoundaryError) as error:
-        if isinstance(error, LockBoundaryError):
-            raise
-        raise LockBoundaryError(f"atomic evidence replace failed: {error}") from error
+        except (OSError, LockBoundaryError) as error:
+            if isinstance(error, LockBoundaryError):
+                raise
+            raise LockBoundaryError(f"atomic evidence replace failed: {error}") from error
+        finally:
+            if lock_fd >= 0:
+                os.close(lock_fd)
+            _unlock_mutex(mutex_fd)
     finally:
-        if lock_fd >= 0:
-            os.close(lock_fd)
-        _unlock_mutex(mutex_fd)
+        if source_fd >= 0:
+            os.close(source_fd)
 
 
 def safe_remove_marker(
@@ -975,21 +1029,37 @@ def main() -> int:
         if args.source is None or args.target is None or any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
             print("atomic replace requires source and target", file=sys.stderr)
             return 2
-        atomic_replace(
-            args.source,
-            args.target,
-            args.lock_path,
-            args.token_path,
-            args.expected_pid,
-            args.expected_token,
-            args.expected_inode,
-            args.expected_token_inode,
-            args.gate,
-            mutex_path,
-            args.critical_gate,
-            args.critical_ready,
-        )
-        return 0
+        source_dir_fd = -1
+        target_dir_fd = -1
+        try:
+            source_dir_fd, _ = _open_stable_directory(args.source.parent)
+            target_dir_fd, target_dir_inode = _open_stable_directory(args.target.parent)
+            atomic_replace(
+                args.source,
+                args.target,
+                args.lock_path,
+                args.token_path,
+                args.expected_pid,
+                args.expected_token,
+                args.expected_inode,
+                args.expected_token_inode,
+                args.gate,
+                mutex_path,
+                args.critical_gate,
+                args.critical_ready,
+                source_dir_fd=source_dir_fd,
+                target_dir_fd=target_dir_fd,
+                source_name=args.source.name,
+                target_name=args.target.name,
+                target_dir_path=args.target.parent,
+                expected_target_dir_inode=target_dir_inode,
+            )
+            return 0
+        finally:
+            if target_dir_fd >= 0:
+                os.close(target_dir_fd)
+            if source_dir_fd >= 0:
+                os.close(source_dir_fd)
     if any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
         print("atomic release requires saved owner identity", file=sys.stderr)
         return 2
