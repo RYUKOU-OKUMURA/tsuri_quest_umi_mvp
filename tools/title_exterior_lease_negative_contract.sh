@@ -95,7 +95,7 @@ run_term_ownership_focus() {
     set -e
     cat "$term_ownership_focus_log"
     [[ "$focus_status" == "0" ]] || return 125
-    rg -q '^title_exterior_visual_qa_persist: term ownership focus pass graceful=143 fallback=0 term_outer=1 inner_term=0 kill_outer=1 kill_inner=1$' "$term_ownership_focus_log" || return 125
+    rg -q '^title_exterior_visual_qa_persist: term ownership focus pass graceful=143 fallback=0 trace=exact$' "$term_ownership_focus_log" || return 125
     trap - EXIT
     cleanup_term_ownership_focus
     term_ownership_focus_log=""
@@ -104,6 +104,39 @@ run_term_ownership_focus() {
 
 if [[ "${1:-}" == "--term-ownership-focus" ]]; then
     run_term_ownership_focus
+    exit $?
+fi
+
+term_ownership_negative_focus_log=""
+cleanup_term_ownership_negative_focus() {
+    if [[ -n "$term_ownership_negative_focus_log" && -e "$term_ownership_negative_focus_log" && ! -L "$term_ownership_negative_focus_log" ]]; then
+        unlink "$term_ownership_negative_focus_log" 2>/dev/null || true
+    fi
+}
+
+run_term_ownership_negative_focus() {
+    local focus_status before_roots after_roots
+    rg -q -- '--term-ownership-negative-focus' "$ROOT/tools/title_exterior_visual_qa_persist.sh" || return 125
+    before_roots="$(find /private/tmp -maxdepth 1 -name 'tsuri_title_persist_term_negative_focus.*' -print | sort)"
+    term_ownership_negative_focus_log="$(mktemp /private/tmp/tsuri_title_lease_term_ownership_negative.XXXXXX)"
+    trap cleanup_term_ownership_negative_focus EXIT
+    set +e
+    "$ROOT/tools/title_exterior_visual_qa_persist.sh" --term-ownership-negative-focus >"$term_ownership_negative_focus_log" 2>&1
+    focus_status="$?"
+    set -e
+    cat "$term_ownership_negative_focus_log"
+    [[ "$focus_status" == "0" ]] || return 125
+    rg -q '^title_exterior_visual_qa_persist: term ownership negative focus pass ppid1=reaped reclass=unregistered signal_failure=125 ledger=reset$' "$term_ownership_negative_focus_log" || return 125
+    after_roots="$(find /private/tmp -maxdepth 1 -name 'tsuri_title_persist_term_negative_focus.*' -print | sort)"
+    [[ "$before_roots" == "$after_roots" ]] || return 125
+    trap - EXIT
+    cleanup_term_ownership_negative_focus
+    term_ownership_negative_focus_log=""
+    echo "title_exterior_lease_negative_contract: term ownership negative focus pass rc=0 roots=0"
+}
+
+if [[ "${1:-}" == "--term-ownership-negative-focus" ]]; then
+    run_term_ownership_negative_focus
     exit $?
 fi
 
