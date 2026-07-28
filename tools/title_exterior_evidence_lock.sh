@@ -193,7 +193,7 @@ lock_matches_snapshot() {
 
 acquire_title_exterior_evidence_lock() {
 	local attempts=0 acquire_status helper_path acquire_output
-	local acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra parsed_output
+	local acquired_first_line acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra parsed_output
 	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
 	validate_title_exterior_evidence_lock_path
 	if [[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" == "1" ]] && lock_matches_owner; then
@@ -220,16 +220,13 @@ acquire_title_exterior_evidence_lock() {
 		fi
 		sleep 0.1
 	done
-	if [[ "$acquire_output" == *$'\n'* || "$acquire_output" == *$'\r'* ]]; then
-		echo "外装evidence lock取得結果に余分な行があります" >&2
+	acquired_first_line="${acquire_output%%$'\n'*}"
+	IFS=$'\t' read -r acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra <<<"$acquired_first_line"
+	parsed_output="${acquired_pid}"$'\t'"${acquired_token}"$'\t'"${acquired_inode}"$'\t'"${acquired_token_inode}"
+	if [[ "$acquired_pid" != "$$" || ! "$acquired_token" =~ ^[0-9a-f]{32}$ || ! "$acquired_inode" =~ ^[0-9]+:[0-9]+$ || ! "$acquired_token_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+		echo "外装evidence lock取得結果のowner/token/inodeが不正です。helper経由でreleaseします" >&2
 		return 125
 	fi
-	IFS=$'\t' read -r acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra <<<"$acquire_output"
-	parsed_output="${acquired_pid}"$'\t'"${acquired_token}"$'\t'"${acquired_inode}"$'\t'"${acquired_token_inode}"
-	[[ -z "$acquired_extra" && "$parsed_output" == "$acquire_output" ]] || {
-		echo "外装evidence lock取得結果は4フィールド固定ではありません" >&2
-		return 125
-	}
 	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$acquired_pid"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$acquired_token"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID="$acquired_pid"
@@ -237,9 +234,13 @@ acquire_title_exterior_evidence_lock() {
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE="$acquired_inode"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE="$acquired_token_inode"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=1
-	if [[ "$acquired_pid" != "$$" || ! "$acquired_token" =~ ^[0-9a-f]{32}$ || ! "$acquired_inode" =~ ^[0-9]+:[0-9]+$ || ! "$acquired_token_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
-		echo "外装evidence lock取得結果のowner/token/inodeが不正です。helper経由でreleaseします" >&2
-		release_title_exterior_evidence_lock || true
+	if [[ -z "$acquired_extra" && "$parsed_output" == "$acquire_output" ]]; then
+		:
+	else
+		echo "外装evidence lock取得結果は4フィールド固定ではありません。helper経由でreleaseします" >&2
+		if ! release_title_exterior_evidence_lock; then
+			echo "外装evidence lock取得結果のrollbackに失敗しました。lock/tokenを残してrc125にします" >&2
+		fi
 		return 125
 	fi
 	# A standalone helper may arrive with stale inherited lock variables from a
