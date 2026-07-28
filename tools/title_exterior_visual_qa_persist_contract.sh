@@ -654,6 +654,9 @@ product.write_text("product-icon-shrink\n", encoding="utf-8")
 Path(os.environ["TSURI_PERSIST_CONTRACT_PRODUCT_MARKER"]).write_text("product-evidence\n", encoding="utf-8")
 FAKE_PRODUCT_EVIDENCE
 
+export TSURI_PERSIST_CONTRACT_LOCK_HELPER="$fixture_tools/title_exterior_evidence_lock.sh"
+export TSURI_PERSIST_CONTRACT_REENTRY_MARKER="$fixture_root/lock_reentry.marker"
+
 # Meta-fixture: this process is deliberately terminated while its own nested
 # wrapper/inner/leaf topology is live. Its registry must reap the descendants
 # before removing its fixture root. The normal contract invokes this branch in
@@ -721,9 +724,6 @@ if [[ "${TSURI_PERSIST_CONTRACT_META_ONLY:-0}" == "1" ]]; then
   untrack_owned_pid_file "$meta_leaf_pid_file"
   exit 0
 fi
-
-export TSURI_PERSIST_CONTRACT_LOCK_HELPER="$fixture_tools/title_exterior_evidence_lock.sh"
-export TSURI_PERSIST_CONTRACT_REENTRY_MARKER="$fixture_root/lock_reentry.marker"
 
 hashes_before="$fixture_root/hashes_before.txt"
 hashes_after="$fixture_root/hashes_after.txt"
