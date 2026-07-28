@@ -391,6 +391,8 @@ process_contract = subprocess.run(
 )
 assert process_contract.returncode == 0, process_contract
 assert b"process-contract-focus pass prefix-residue=0" in process_contract.stdout, process_contract.stdout
+assert b"title_exterior_process_handoff_contract: nested handoff env isolated" in process_contract.stdout, process_contract.stdout
+assert b"title_exterior_process_handoff_contract: shebang transition verified" in process_contract.stdout, process_contract.stdout
 expected_process_contract_diagnostics = (
     b"persist cleanup refused TERM for an unverifiable outer runner",
     b"export_command_runner: handoff record already exists:",

@@ -1790,7 +1790,9 @@ import sys
 print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
 PY
 			)"
-			if [[ "$handoff_pid" =~ ^[0-9]+$ && "$handoff_pgid" =~ ^[0-9]+$ && "$handoff_ppid" == "$managed_child_pid" && "$handoff_lease" == "$managed_lease_path" && "$handoff_lease_id" == "$managed_lease_identity" && "$(process_start_identity "$handoff_pid")" == "$handoff_start" && "$(process_group_id "$handoff_pid")" == "$handoff_pgid" && "$(process_parent_id "$handoff_pid")" == "$handoff_ppid" && "$(process_command_identity "$handoff_pid")" == "$handoff_command" ]]; then
+			# The command is mutable across a legitimate shebang/exec transition;
+			# PID/start/PPID/PGID and exact lease capability are the ownership boundary.
+			if [[ "$handoff_pid" =~ ^[0-9]+$ && "$handoff_pgid" =~ ^[0-9]+$ && "$handoff_ppid" == "$managed_child_pid" && "$handoff_lease" == "$managed_lease_path" && "$handoff_lease_id" == "$managed_lease_identity" && "$(process_start_identity "$handoff_pid")" == "$handoff_start" && "$(process_group_id "$handoff_pid")" == "$handoff_pgid" && "$(process_parent_id "$handoff_pid")" == "$handoff_ppid" ]]; then
 				snapshot_managed_process "$handoff_pid"
 				managed_handoff_seen=1
 				break

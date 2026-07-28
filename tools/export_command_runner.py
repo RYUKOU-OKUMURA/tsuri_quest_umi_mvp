@@ -24,6 +24,7 @@ DEFAULT_TERM_GRACE_SECONDS = 1.0
 HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 OWNER_LEASE_PATH_ENV = "TSURI_TITLE_GUARD_OWNER_LEASE_PATH"
 OWNER_LEASE_ID_ENV = "TSURI_TITLE_GUARD_OWNER_LEASE_ID"
+HANDOFF_RECORD_ENV = "TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD"
 OWNER_LEASE_FD = 9
 
 
@@ -1348,6 +1349,12 @@ def run_command(
     if not command:
         raise ValueError("command must not be empty")
 
+    # The handoff record belongs to this runner generation only.  Keep the
+    # captured value for our single publish, but do not let a managed child
+    # (and a nested runner it starts) republish the same record.
+    handoff_record = os.environ.get(HANDOFF_RECORD_ENV)
+    child_environment = os.environ.copy()
+    child_environment.pop(HANDOFF_RECORD_ENV, None)
     lease_configuration = _owner_lease_configuration()
     owner_lease_fd = open_owner_lease()
     process: subprocess.Popen[bytes] | None = None
@@ -1464,6 +1471,7 @@ def run_command(
                     command,
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
+                    env=child_environment,
                     start_new_session=True,
                     preexec_fn=_unblock_handled_signals_in_child,
                     **({"pass_fds": (owner_lease_fd,)} if owner_lease_fd is not None else {}),
@@ -1478,7 +1486,6 @@ def run_command(
                 signal.pthread_sigmask(signal.SIG_SETMASK, reservation_mask)
                 coordinator.phase = "idle"
 
-            handoff_record = os.environ.get("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD")
             if handoff_record:
                 publish_handoff_record(Path(handoff_record), process, saved_identity)
             try:
