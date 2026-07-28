@@ -61,6 +61,11 @@ baseline_home=""
 after_home=""
 transaction_root=""
 transaction_committed=0
+active_stage_pid=""
+active_stage_start=""
+active_stage_parent=""
+active_stage_pgid=""
+active_stage_command=""
 
 early_cleanup_capture() {
 	local exit_status="${1:-$?}"
@@ -156,9 +161,143 @@ atomic_replace_locked() {
 	python3 "$helper" "${args[@]}"
 }
 
+register_stage_child() {
+	local pid="$1" current_start current_parent current_pgid current_command previous_start="" previous_parent="" previous_pgid=""
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
+	for _register_try in $(seq 1 20); do
+		if kill -0 "$pid" 2>/dev/null; then
+			current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
+			current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+			current_pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
+			current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+			if [[ -n "$current_start" && "$current_parent" == "$$" && -n "$current_pgid" && -n "$current_command" && "$current_start" == "$previous_start" && "$current_parent" == "$previous_parent" && "$current_pgid" == "$previous_pgid" ]]; then
+				active_stage_pid="$pid"
+				active_stage_start="$current_start"
+				active_stage_parent="$current_parent"
+				active_stage_pgid="$current_pgid"
+				active_stage_command="$current_command"
+				return 0
+			fi
+			previous_start="$current_start"
+			previous_parent="$current_parent"
+			previous_pgid="$current_pgid"
+		fi
+		sleep 0.01
+	done
+	return 125
+}
+
+stage_child_identity_matches() {
+	local allow_zombie="${1:-0}" current_start current_parent current_pgid current_state
+	[[ -n "$active_stage_pid" ]] || return 1
+	kill -0 "$active_stage_pid" 2>/dev/null || return 1
+	current_start="$(ps -o lstart= -p "$active_stage_pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
+	current_parent="$(ps -o ppid= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
+	current_pgid="$(ps -o pgid= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
+	current_state="$(ps -o stat= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
+	[[ "$current_start" == "$active_stage_start" && "$current_parent" == "$active_stage_parent" && "$current_parent" == "$$" && "$current_pgid" == "$active_stage_pgid" && ( "$allow_zombie" == "1" || "$current_state" != *Z* ) ]]
+}
+
+stage_child_is_zombie() {
+	local current_state
+	[[ -n "$active_stage_pid" ]] || return 1
+	kill -0 "$active_stage_pid" 2>/dev/null || return 1
+	current_state="$(ps -o stat= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
+	[[ "$current_state" == *Z* ]]
+}
+
+stage_child_zombie_identity_matches() {
+	local current_start current_pgid current_state
+	[[ -n "$active_stage_pid" ]] || return 1
+	kill -0 "$active_stage_pid" 2>/dev/null || return 1
+	current_start="$(ps -o lstart= -p "$active_stage_pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
+	current_pgid="$(ps -o pgid= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
+	current_state="$(ps -o stat= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
+	[[ "$current_start" == "$active_stage_start" && "$current_pgid" == "$active_stage_pgid" && "$current_state" == *Z* ]]
+}
+
+clear_stage_child() {
+	active_stage_pid=""
+	active_stage_start=""
+	active_stage_parent=""
+	active_stage_pgid=""
+	active_stage_command=""
+}
+
+cleanup_active_stage_child() {
+	local pid="$active_stage_pid" current_command
+	[[ -n "$pid" ]] || return 0
+	if ! kill -0 "$pid" 2>/dev/null; then
+		wait "$pid" 2>/dev/null || true
+		clear_stage_child
+		return 0
+	fi
+	if stage_child_is_zombie; then
+		if stage_child_identity_matches 1 || stage_child_zombie_identity_matches; then
+			wait "$pid" 2>/dev/null || true
+			clear_stage_child
+			return 0
+		fi
+		current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+		echo "same-state active stage zombie identity mismatch; preserving diagnostics: pid=$pid command=$current_command" >&2
+		return 125
+	fi
+	if ! stage_child_identity_matches; then
+		current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+		echo "same-state active stage child identity mismatch; preserving diagnostics: pid=$pid start=$active_stage_start ppid=$active_stage_parent pgid=$active_stage_pgid command=$current_command" >&2
+		return 125
+	fi
+	kill -TERM "$pid" 2>/dev/null || true
+	for _wait in $(seq 1 100); do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid" 2>/dev/null || true
+			clear_stage_child
+			return 0
+		fi
+		if stage_child_is_zombie; then
+			if stage_child_identity_matches 1 || stage_child_zombie_identity_matches; then
+				wait "$pid" 2>/dev/null || true
+				clear_stage_child
+				return 0
+			fi
+			current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+			echo "same-state active stage zombie changed identity; preserving diagnostics: pid=$pid command=$current_command" >&2
+			return 125
+		fi
+		sleep 0.02
+	done
+	if ! stage_child_identity_matches; then
+		echo "same-state active stage child changed while terminating; preserving diagnostics: pid=$pid" >&2
+		return 125
+	fi
+	kill -KILL "$pid" 2>/dev/null || true
+	wait "$pid" 2>/dev/null || true
+	if kill -0 "$pid" 2>/dev/null; then
+		echo "same-state active stage child remained live; preserving diagnostics: pid=$pid" >&2
+		return 125
+	fi
+	clear_stage_child
+}
+
+cleanup_stage_child_pid_file() {
+	local pid_file="${TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE:-}" fixture_root_path pid_parent pid_base
+	[[ -n "$pid_file" ]] || return 0
+	fixture_root_path="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
+	title_exterior_is_owned_fixture_root "$fixture_root_path" || return 125
+	pid_parent="$(dirname "$pid_file")"
+	pid_base="$(basename "$pid_file")"
+	[[ "$pid_parent" == "$fixture_root_path" && "$pid_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 125
+	[[ ! -e "$pid_file" && ! -L "$pid_file" ]] && return 0
+	[[ -f "$pid_file" && ! -L "$pid_file" ]] || return 125
+	unlink "$pid_file"
+}
+
 stage_and_atomic_replace_locked() {
 	local source_path="$1" target_path="$2" gate_path="${3:-}" helper="$ROOT/tools/title_exterior_atomic_publish.py"
 	local stage_child_pid_file="${TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE:-}" stage_pid stage_status=0
+	# This background Python child is owned by this cooperative helper; arbitrary
+	# same-UID mutators are outside the contract. Its PID/start/ppid/pgid identity
+	# remains globally tracked until wait/reap completes.
 	if [[ -n "$stage_child_pid_file" ]]; then
 		local stage_fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}" stage_pid_parent stage_pid_base
 		stage_pid_parent="$(dirname "$stage_child_pid_file")"
@@ -210,6 +349,11 @@ def _checkpoint() -> None:
         raise _Interrupted(signum)
 
 
+def _discard_pending_after_commit() -> None:
+    global _pending_signum
+    _pending_signum = None
+
+
 def _load_helper(path: Path):
     spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", path.resolve())
     module = importlib.util.module_from_spec(spec)
@@ -238,12 +382,15 @@ def _assert_hook_entry(
         raise RuntimeError(f"same-state {label} identity changed")
 
 
-def _create_stage_pause() -> tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None:
-    marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_MARKER", "")
+def _create_stage_pause(
+    marker_env: str,
+    gate_env: str,
+) -> tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None:
+    marker_name = os.environ.get(marker_env, "")
     if not marker_name:
         return None
     marker = Path(os.path.abspath(marker_name))
-    gate = Path(os.path.abspath(os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_GATE", "")))
+    gate = Path(os.path.abspath(os.environ.get(gate_env, "")))
     fixture_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
     fixture_root = Path(os.path.abspath(fixture_name))
     try:
@@ -298,13 +445,18 @@ def _create_stage_pause() -> tuple[Path, os.stat_result, int, Path, int, os.stat
         raise
 
 
-def _wait_stage_pause(pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None) -> None:
+def _wait_stage_pause(
+    pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None,
+    interruptible: bool = True,
+) -> None:
     if pause_info is None:
-        _checkpoint()
+        if interruptible:
+            _checkpoint()
         return
     marker, marker_stat, marker_fd, gate, gate_fd, gate_stat = pause_info
     for _ in range(600):
-        _checkpoint()
+        if interruptible:
+            _checkpoint()
         _assert_hook_entry(marker_fd, marker, marker_stat, 0o600, "stage marker")
         if not gate.exists() and not gate.is_symlink():
             return
@@ -335,6 +487,7 @@ def main() -> int:
     temp_name = ""
     temp_identity: tuple[int, int] | None = None
     pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None = None
+    post_pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None = None
     published = False
 
     try:
@@ -419,7 +572,10 @@ def main() -> int:
         module._assert_stable_directory_chain(evidence_fd, target_path.parent, target_chain)
         _checkpoint()
 
-        pause_info = _create_stage_pause()
+        pause_info = _create_stage_pause(
+            "TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_MARKER",
+            "TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_GATE",
+        )
         _wait_stage_pause(pause_info)
         module._assert_stable_directory_chain(evidence_fd, target_path.parent, target_chain)
         _checkpoint()
@@ -443,22 +599,31 @@ def main() -> int:
             expected_target_dir_inode=target_chain[-1][1],
             expected_target_dir_chain=target_chain,
         )
-        _checkpoint()
+        # atomic_replace's return is the publication linearization point:
+        # pending signals after this assignment are commit-wins and cannot turn
+        # a changed target into a nonzero child result.
         published = True
+        post_pause_info = _create_stage_pause(
+            "TSURI_TITLE_EXTERIOR_STAGE_AFTER_ATOMIC_MARKER",
+            "TSURI_TITLE_EXTERIOR_STAGE_AFTER_ATOMIC_GATE",
+        )
+        _wait_stage_pause(post_pause_info, interruptible=False)
+        _discard_pending_after_commit()
         return 0
     finally:
         cleanup_errors: list[Exception] = []
         try:
-            if pause_info is not None:
-                try:
-                    module.safe_remove_marker(
-                        pause_info[0],
-                        f"{pause_info[1].st_dev}:{pause_info[1].st_ino}",
-                        os.getuid(),
-                        b"",
-                    )
-                except Exception as error:
-                    cleanup_errors.append(error)
+            for current_pause in (pause_info, post_pause_info):
+                if current_pause is not None:
+                    try:
+                        module.safe_remove_marker(
+                            current_pause[0],
+                            f"{current_pause[1].st_dev}:{current_pause[1].st_ino}",
+                            os.getuid(),
+                            b"",
+                        )
+                    except Exception as error:
+                        cleanup_errors.append(error)
             if not published and temp_name and temp_identity is not None and evidence_fd >= 0:
                 try:
                     current = os.stat(temp_name, dir_fd=evidence_fd, follow_symlinks=False)
@@ -484,16 +649,16 @@ def main() -> int:
                 os.close(source_parent_fd)
             if evidence_fd >= 0:
                 os.close(evidence_fd)
-            if pause_info is not None:
-                os.close(pause_info[4])
-                os.close(pause_info[2])
+            for current_pause in (pause_info, post_pause_info):
+                if current_pause is not None:
+                    os.close(current_pause[4])
+                    os.close(current_pause[2])
 
 
 for _signal in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(_signal, _handle_signal)
 try:
     result = main()
-    _checkpoint()
     raise SystemExit(result)
 except _Interrupted as error:
     print(str(error), file=sys.stderr)
@@ -503,14 +668,19 @@ except Exception as error:
     raise SystemExit(125)
 PY
 	stage_pid=$!
+	if ! register_stage_child "$stage_pid"; then
+		kill -TERM "$stage_pid" 2>/dev/null || true
+		wait "$stage_pid" 2>/dev/null || true
+		return 125
+	fi
 	if [[ -n "$stage_child_pid_file" ]]; then
 		printf '%s\n' "$stage_pid" >"$stage_child_pid_file" || {
-			kill -TERM "$stage_pid" 2>/dev/null || true
-			wait "$stage_pid" 2>/dev/null || true
+			cleanup_active_stage_child || true
 			return 125
 		}
 	fi
 	wait "$stage_pid" || stage_status=$?
+	clear_stage_child
 	if [[ -n "$stage_child_pid_file" ]]; then
 		unlink "$stage_child_pid_file" 2>/dev/null || true
 	fi
@@ -568,11 +738,25 @@ rollback_transaction() {
 }
 
 cleanup_capture() {
-	local exit_status="$?"
+	local exit_status="${1:-$?}"
 	local rollback_failed=0
+	local child_cleanup_failed=0
 	trap - EXIT ERR
 	trap '' HUP INT TERM
 	set +e
+	if ! cleanup_active_stage_child; then
+		child_cleanup_failed=1
+		exit_status=125
+		echo "same-state active stage child cleanup failed; preserving diagnostic root: $capture_root" >&2
+	fi
+	if [[ "$child_cleanup_failed" == "1" ]]; then
+		trap - HUP INT TERM
+		exit "$exit_status"
+	fi
+	if ! cleanup_stage_child_pid_file; then
+		exit_status=125
+		echo "same-state active stage child pid file cleanup failed; preserving diagnostic root: $capture_root" >&2
+	fi
 	if [[ "$transaction_committed" != "1" ]]; then
 		if ! rollback_transaction; then
 			exit_status=125
@@ -601,13 +785,14 @@ cleanup_capture() {
 		fi
 	fi
 	release_title_exterior_evidence_lock
-	trap - INT TERM
+	trap - HUP INT TERM
 	exit "$exit_status"
 }
 trap cleanup_capture EXIT
 trap 'exit 1' ERR
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'cleanup_capture 129' HUP
+trap 'cleanup_capture 130' INT
+trap 'cleanup_capture 143' TERM
 acquire_title_exterior_evidence_lock
 snapshot_title_exterior_evidence_lock || {
 	echo "same-state capture could not snapshot evidence lock identity" >&2

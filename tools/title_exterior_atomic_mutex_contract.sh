@@ -57,17 +57,17 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; then
-    # Concern E2: happy pathとcopy後/atomic前のTERM cleanupを実呼出しで固定する。
+    # Concern E3: 協調helperのchild identity cleanupと、signalのinterrupt/commit線形化を固定する。
     run_same_state_case() {
-        local case_name="$1" interrupt_case="$2"
+        local case_name="$1" case_mode="$2" signal_name="${3:-}" expected_status="${4:-0}"
         local product_worktree="$fixture_root/${case_name}-worktree"
         local evidence_dir="$product_worktree/docs/qa/evidence/title"
         local lock_path="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
         local target_path="$evidence_dir/published 日本語 target.png"
         local unrelated_path="$evidence_dir/unrelated-entry.txt"
         local product_log="$fixture_root/${case_name}-same-state.log"
-        local marker_path="$fixture_root/${case_name}-stage-before-atomic.marker"
-        local gate_path="$fixture_root/${case_name}-stage-before-atomic.gate"
+        local marker_path="$fixture_root/${case_name}-stage.marker"
+        local gate_path="$fixture_root/${case_name}-stage.gate"
         local stage_pid_file="$fixture_root/${case_name}-stage-child.pid"
         local child_pid child_status marker_seen python_pid
 
@@ -79,18 +79,46 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
         chmod 644 "$target_path"
         printf 'unrelated unchanged\n' >"$unrelated_path"
 
-        if [[ "$interrupt_case" == "1" ]]; then
+        if [[ "$case_mode" == "pre" || "$case_mode" == "post" ]]; then
             : >"$gate_path"
             set +e
-            TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
-            TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
-            TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
-            TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
-            TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
-            TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_MARKER="$marker_path" \
-            TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_GATE="$gate_path" \
-            TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE="$stage_pid_file" \
-                "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 &
+            if [[ "$case_mode" == "pre" ]]; then
+                TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+                TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+                TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
+                TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
+                TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_MARKER="$marker_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_GATE="$gate_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE="$stage_pid_file" \
+                    python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
+import os
+import signal
+import sys
+
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, signal.SIG_DFL)
+os.execv(sys.argv[1], [sys.argv[1]])
+PY
+            else
+                TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+                TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+                TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
+                TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
+                TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_AFTER_ATOMIC_MARKER="$marker_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_AFTER_ATOMIC_GATE="$gate_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE="$stage_pid_file" \
+                    python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
+import os
+import signal
+import sys
+
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, signal.SIG_DFL)
+os.execv(sys.argv[1], [sys.argv[1]])
+PY
+            fi
             child_pid=$!
             old_pid="$child_pid"
             old_start="$(ps -o lstart= -p "$child_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
@@ -111,23 +139,39 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
             [[ "$python_pid" =~ ^[0-9]+$ ]]
             ps -p "$python_pid" -o pid= >/dev/null
             ps -p "$child_pid" -o pid= >/dev/null
-            kill -TERM "$python_pid"
+            if [[ "$case_mode" == "pre" ]]; then
+                kill -s "$signal_name" "$child_pid"
+            else
+                kill -TERM "$python_pid"
+                unlink "$gate_path"
+            fi
             child_status=0
             wait "$child_pid" || child_status=$?
             set -e
             old_pid=""
-            unlink "$gate_path"
-            [[ "$child_status" != 0 ]]
+            [[ "$case_mode" == "post" && "$child_status" == 0 || "$case_mode" == "pre" && "$child_status" == "$expected_status" ]]
+            [[ ! -e "$stage_pid_file" && ! -L "$stage_pid_file" ]]
+            if [[ "$case_mode" == "pre" ]]; then
+                unlink "$gate_path"
+            fi
             [[ ! -e "$marker_path" && ! -L "$marker_path" ]]
             ! kill -0 "$python_pid" 2>/dev/null
             ! ps -p "$python_pid" -o pid= >/dev/null 2>&1
             ! kill -0 "$child_pid" 2>/dev/null
             ! ps -p "$child_pid" -o pid= >/dev/null 2>&1
-            cmp -s <(printf 'old evidence\n') "$target_path"
+            if [[ "$case_mode" == "pre" ]]; then
+                cmp -s <(printf 'old evidence\n') "$target_path"
+            else
+                cmp -s <(printf 'same-state focused payload\n') "$target_path"
+            fi
             cmp -s <(printf 'unrelated unchanged\n') "$unrelated_path"
             [[ -z "$(find "$evidence_dir" -name '.u04_same_state_stage.*' -print -quit)" ]]
             [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]]
-            printf '%s: rc=%s stage-temp=residue0 target=unchanged unrelated=unchanged process=0\n' "$case_name" "$child_status"
+            if [[ "$case_mode" == "pre" ]]; then
+                printf '%s: rc=%s interrupt-wins target=unchanged stage-temp=0 lock=0 process=0\n' "$case_name" "$child_status"
+            else
+                printf '%s: rc=%s commit-wins target=published stage-temp=0 lock=0 process=0\n' "$case_name" "$child_status"
+            fi
         else
             set +e
             TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
@@ -169,9 +213,12 @@ PY
         fi
     }
 
-    run_same_state_case same-state-happy 0
-    run_same_state_case same-state-term 1
-    printf 'same-state-stage-minimal: happy=0 term-nonzero=1 temp-residue=0 other-entry=unchanged process=0\n'
+    run_same_state_case same-state-happy happy || exit 1
+    run_same_state_case same-state-hup pre HUP 129 || exit 1
+    run_same_state_case same-state-int pre INT 130 || exit 1
+    run_same_state_case same-state-term pre TERM 143 || exit 1
+    run_same_state_case same-state-post-term post TERM 0 || exit 1
+    printf 'same-state-stage-minimal: happy=0 wrapper-hup=129 wrapper-int=130 wrapper-term=143 child-post-term=0 interrupt-wins=1 commit-wins=1 temp-lock-process-residue=0\n'
     exit 0
 fi
 
