@@ -271,16 +271,6 @@ def positive_finite(value: str, label: str) -> float:
     return parsed
 
 
-def _group_exists(process_group_id: int) -> bool:
-    try:
-        os.killpg(process_group_id, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _process_field(process_id: int, field: str) -> str:
     try:
         return subprocess.check_output(
@@ -301,7 +291,7 @@ def _process_identity(process_id: int) -> dict[str, str] | None:
         return None
     if not start or not command or not process_group:
         return None
-    return {"start": start, "command": command, "pgid": process_group}
+    return {"pid": str(process_id), "start": start, "command": command, "pgid": process_group}
 
 
 def _process_identity_matches(process_id: int, expected: dict[str, str]) -> bool:
@@ -309,11 +299,130 @@ def _process_identity_matches(process_id: int, expected: dict[str, str]) -> bool
     return current is not None and all(current[key] == expected[key] for key in ("start", "command", "pgid"))
 
 
-def _signal_group(process_group_id: int, signum: int) -> None:
+def _process_is_zombie(process_id: int) -> bool:
+    return _process_field(process_id, "stat").startswith("Z")
+
+
+def _process_group_members(process_group_id: int) -> list[dict[str, str]]:
     try:
-        os.killpg(process_group_id, signum)
-    except ProcessLookupError:
-        pass
+        output = subprocess.check_output(
+            ["ps", "-axo", "pid=,pgid="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise OwnerLeaseError("child process group could not be inspected") from error
+    members: list[dict[str, str]] = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        try:
+            process_id, current_group = (int(field) for field in fields)
+        except ValueError:
+            continue
+        if current_group != process_group_id:
+            continue
+        identity = _process_identity(process_id)
+        if identity is None:
+            if _process_is_zombie(process_id) or _candidate_churn(process_id):
+                continue
+            raise OwnerLeaseError("child process group member identity was unavailable")
+        members.append(identity)
+    return members
+
+
+def _identity_key(identity: dict[str, str]) -> tuple[str, str, str, str]:
+    return identity["pid"], identity["start"], identity["command"], identity["pgid"]
+
+
+def _with_process_id(identity: dict[str, str]) -> dict[str, str]:
+    return {"pid": str(identity["pid"]), **identity}
+
+
+def _merge_process_group_members(
+    process_group_id: int,
+    saved_members: list[dict[str, str]],
+) -> None:
+    saved_pids = {identity["pid"] for identity in saved_members}
+    for identity in _process_group_members(process_group_id):
+        if identity["pid"] in saved_pids:
+            continue
+        saved_members.append(_with_process_id(identity))
+        saved_pids.add(identity["pid"])
+
+
+def _wait_for_process_exit(
+    process: subprocess.Popen[bytes],
+    timeout_seconds: float,
+    saved_members: list[dict[str, str]],
+    process_group_id: int,
+) -> int:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        _merge_process_group_members(process_group_id, saved_members)
+        return_code = process.poll()
+        if return_code is not None:
+            _merge_process_group_members(process_group_id, saved_members)
+            return process.wait()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise subprocess.TimeoutExpired(process.args, timeout_seconds)
+        time.sleep(min(0.02, remaining))
+
+
+def _verified_group_members(
+    process_group_id: int,
+    saved_members: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    saved_keys = {_identity_key(identity) for identity in saved_members}
+    current_members = _process_group_members(process_group_id)
+    for identity in current_members:
+        if _identity_key(_with_process_id(identity)) not in saved_keys:
+            raise OwnerLeaseError("child process group member identity was not reserved")
+    return [_with_process_id(identity) for identity in current_members if not _process_is_zombie(int(identity["pid"]))]
+
+
+def _signal_saved_process(identity: dict[str, str], signum: int) -> None:
+    process_id = int(identity["pid"])
+    pidfd: int | None = None
+    if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
+        try:
+            pidfd = os.pidfd_open(process_id, 0)
+        except ProcessLookupError:
+            return
+        except OSError as error:
+            if _candidate_churn(process_id):
+                return
+            raise OwnerLeaseError("saved child pidfd could not be opened") from error
+    try:
+        if not _process_identity_matches(process_id, identity):
+            return
+        try:
+            if pidfd is not None and hasattr(os, "pidfd_send_signal"):
+                os.pidfd_send_signal(pidfd, signum)
+            else:
+                os.kill(process_id, signum)
+        except ProcessLookupError:
+            return
+        except PermissionError as error:
+            raise OwnerLeaseError("saved child process could not be signaled") from error
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def _signal_saved_group_members(
+    process_group_id: int,
+    saved_members: list[dict[str, str]],
+    signum: int,
+) -> None:
+    for identity in _verified_group_members(process_group_id, saved_members):
+        _signal_saved_process(identity, signum)
+
+
+def _saved_group_is_empty(process_group_id: int, saved_members: list[dict[str, str]]) -> bool:
+    return not _verified_group_members(process_group_id, saved_members)
 
 
 def _lease_holders_except_runner(lease_configuration: tuple[str, str]) -> list[OwnerLeaseHolder]:
@@ -386,17 +495,14 @@ def _wait_for_lease_exit(
 
 
 def _wait_for_group_exit(
-    process: subprocess.Popen[bytes],
     process_group_id: int,
+    saved_members: list[dict[str, str]],
     timeout_seconds: float,
 ) -> bool:
     deadline = time.monotonic() + timeout_seconds
     while True:
-        process.poll()
-        if not _group_exists(process_group_id):
+        if _saved_group_is_empty(process_group_id, saved_members):
             return True
-        if process.returncode is not None:
-            return False
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             return False
@@ -408,29 +514,26 @@ def terminate_process_group(
     grace_seconds: float,
     saved_identity: dict[str, str],
     lease_configuration: tuple[str, str] | None,
+    saved_members: list[dict[str, str]],
 ) -> bool:
-    """Terminate only an identity-proven session or verified lease holders."""
-    if lease_configuration is not None:
-        if not _lease_holders_except_runner(lease_configuration):
-            return True
-        _signal_lease_holders(lease_configuration, signal.SIGTERM)
-        if _wait_for_lease_exit(lease_configuration, grace_seconds):
-            return True
-        _signal_lease_holders(lease_configuration, signal.SIGKILL)
-        return _wait_for_lease_exit(lease_configuration, grace_seconds)
-
+    """Terminate only saved session members and independently verified lease holders."""
     process_group_id = int(saved_identity["pgid"])
-    if not _group_exists(process_group_id):
+    lease_holders = _lease_holders_except_runner(lease_configuration) if lease_configuration else []
+    if _saved_group_is_empty(process_group_id, saved_members) and not lease_holders:
         return True
-    if not _process_identity_matches(process.pid, saved_identity):
-        return False
-    _signal_group(process_group_id, signal.SIGTERM)
-    if _wait_for_group_exit(process, process_group_id, grace_seconds):
+    _signal_saved_group_members(process_group_id, saved_members, signal.SIGTERM)
+    if lease_configuration is not None:
+        _signal_lease_holders(lease_configuration, signal.SIGTERM)
+    if _wait_for_group_exit(process_group_id, saved_members, grace_seconds) and (
+        lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds)
+    ):
         return True
-    if not _process_identity_matches(process.pid, saved_identity):
-        return False
-    _signal_group(process_group_id, signal.SIGKILL)
-    return _wait_for_group_exit(process, process_group_id, grace_seconds)
+    _signal_saved_group_members(process_group_id, saved_members, signal.SIGKILL)
+    if lease_configuration is not None:
+        _signal_lease_holders(lease_configuration, signal.SIGKILL)
+    return _wait_for_group_exit(process_group_id, saved_members, grace_seconds) and (
+        lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds)
+    )
 
 
 def _open_log(log_path: Path):
@@ -538,6 +641,7 @@ def run_command(
     owner_lease_fd = open_owner_lease()
     process: subprocess.Popen[bytes] | None = None
     saved_identity: dict[str, str] | None = None
+    saved_members: list[dict[str, str]] = []
     previous_handlers: dict[int, signal.Handlers] = {}
 
     def handle_signal(signum: int, _frame) -> NoReturn:
@@ -559,16 +663,22 @@ def run_command(
                 saved_identity = _process_identity(process.pid)
                 if saved_identity is None:
                     raise OwnerLeaseError("child process identity was unavailable")
+                saved_members.append(saved_identity)
                 handoff_record = os.environ.get("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD")
                 if handoff_record:
                     publish_handoff_record(Path(handoff_record), process)
                 try:
-                    return_code = process.wait(timeout=timeout_seconds)
+                    return_code = _wait_for_process_exit(
+                        process,
+                        timeout_seconds,
+                        saved_members,
+                        int(saved_identity["pgid"]),
+                    )
                 except subprocess.TimeoutExpired:
                     for signum in HANDLED_SIGNALS:
                         signal.signal(signum, signal.SIG_IGN)
                     cleanup_succeeded = terminate_process_group(
-                        process, grace_seconds, saved_identity, lease_configuration
+                        process, grace_seconds, saved_identity, lease_configuration, saved_members
                     )
                     _append_diagnostic(log_file, f"timeout after {timeout_seconds:g}s")
                     if cleanup_succeeded:
@@ -578,17 +688,14 @@ def run_command(
                         return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
                 else:
                     original_return_code = return_code
+                    surviving_processes = _verified_group_members(
+                        int(saved_identity["pgid"]), saved_members
+                    )
                     if lease_configuration is not None:
-                        surviving_processes = _lease_holders_except_runner(lease_configuration)
-                    else:
-                        surviving_processes = (
-                            [process.pid]
-                            if _group_exists(int(saved_identity["pgid"]))
-                            else []
-                        )
+                        surviving_processes += _lease_holders_except_runner(lease_configuration)
                     if surviving_processes:
                         cleanup_succeeded = terminate_process_group(
-                            process, grace_seconds, saved_identity, lease_configuration
+                            process, grace_seconds, saved_identity, lease_configuration, saved_members
                         )
                         if cleanup_succeeded:
                             _append_diagnostic(
@@ -611,7 +718,7 @@ def run_command(
                 cleanup_succeeded = True
                 if process is not None and saved_identity is not None:
                     cleanup_succeeded = terminate_process_group(
-                        process, grace_seconds, saved_identity, lease_configuration
+                        process, grace_seconds, saved_identity, lease_configuration, saved_members
                     )
                 signal_name = signal.Signals(interrupted.signum).name
                 _append_diagnostic(log_file, f"interrupted by {signal_name}")
@@ -628,12 +735,19 @@ def run_command(
                 signal.signal(signum, signal.SIG_IGN)
             if process is not None and saved_identity is not None:
                 try:
+                    needs_cleanup = bool(
+                        _verified_group_members(int(saved_identity["pgid"]), saved_members)
+                    )
                     if lease_configuration is not None:
-                        needs_cleanup = bool(_lease_holders_except_runner(lease_configuration))
-                    else:
-                        needs_cleanup = _group_exists(int(saved_identity["pgid"]))
+                        needs_cleanup = needs_cleanup or bool(_lease_holders_except_runner(lease_configuration))
                     if needs_cleanup:
-                        terminate_process_group(process, grace_seconds, saved_identity, lease_configuration)
+                        terminate_process_group(
+                            process,
+                            grace_seconds,
+                            saved_identity,
+                            lease_configuration,
+                            saved_members,
+                        )
                 except OwnerLeaseError:
                     pass
             for signum, previous_handler in previous_handlers.items():

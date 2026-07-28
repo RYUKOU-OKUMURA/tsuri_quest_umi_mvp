@@ -1289,6 +1289,83 @@ PY
 	exit 0
 fi
 
+if [[ "${1:-}" == "--same-session-close-fds-focus" && "$#" -eq 1 ]]; then
+	same_session_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_same_session_focus.XXXXXX)"
+	same_session_focus_script="$same_session_focus_root/close_fds_child.py"
+	same_session_focus_pid="$same_session_focus_root/pid"
+	same_session_focus_status=125
+	cat >"$same_session_focus_script" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+pid_path = Path(sys.argv[1])
+child = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+    ],
+    close_fds=True,
+)
+pid_path.write_text(str(child.pid), encoding="utf-8")
+time.sleep(2.5)
+PY
+	cleanup_same_session_focus() {
+		local exit_status="$?" cleanup_status=0
+		trap - EXIT HUP INT TERM
+		set +e
+		if [[ -n "$managed_child_pid" || -n "$managed_lease_path" ]]; then
+			terminate_managed_child
+			cleanup_status=$?
+		fi
+		if [[ "$cleanup_status" != "0" ]]; then
+			exit_status=125
+			echo "same-session close_fds focus cleanup failed; preserving recovery state" >&2
+			exit "$exit_status"
+		fi
+		if [[ -d "$same_session_focus_root" && ! -L "$same_session_focus_root" ]]; then
+			find "$same_session_focus_root" -depth -delete
+		fi
+		exit "$exit_status"
+	}
+	trap cleanup_same_session_focus EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	set +e
+	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$same_session_focus_root" \
+	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=5 \
+	TSURI_EXPORT_COMMAND_RUNNER_TEST_SAME_SESSION_CLOSE_FDS=1 \
+	run_managed python3 "$same_session_focus_script" "$same_session_focus_pid"
+	same_session_focus_status=$?
+	set -e
+	[[ -s "$same_session_focus_pid" ]] || {
+		echo "same-session close_fds focus did not publish child PID" >&2
+		exit 125
+	}
+	same_session_focus_pid_value="$(<"$same_session_focus_pid")"
+	[[ "$same_session_focus_status" == "125" ]] || {
+		echo "same-session close_fds focus expected rc125, got $same_session_focus_status" >&2
+		exit 1
+	}
+	for _same_session_attempt in $(seq 1 100); do
+		if ! kill -0 "$same_session_focus_pid_value" 2>/dev/null; then
+			break
+		fi
+		sleep 0.02
+	done
+	if kill -0 "$same_session_focus_pid_value" 2>/dev/null; then
+		echo "same-session close_fds focus left a live PID: $same_session_focus_pid_value" >&2
+		exit 125
+	fi
+	echo "title_exterior_visual_qa_persist: same-session close_fds path pass rc=$same_session_focus_status"
+	exit 0
+fi
+
 if [[ "${1:-}" == "--late-descendant-focus" && "$#" -eq 1 ]]; then
 	# Narrow test-only selector. It never enters evidence publish and uses only
 	# its own /private/tmp sandbox to exercise owned ancestry, live same-PGID

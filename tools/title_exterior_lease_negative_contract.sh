@@ -74,3 +74,14 @@ finally:
 
 print("title_exterior_lease_negative_contract: stale holder start mismatch refused signal")
 PY
+
+same_session_log="$(mktemp /private/tmp/tsuri_title_lease_same_session_contract.XXXXXX)"
+set +e
+"$ROOT/tools/title_exterior_visual_qa_persist.sh" --same-session-close-fds-focus >"$same_session_log" 2>&1
+same_session_status=$?
+set -e
+cat "$same_session_log"
+rg -q '^title_exterior_visual_qa_persist: same-session close_fds path pass rc=125$' "$same_session_log"
+[[ "$same_session_status" == "0" ]]
+unlink "$same_session_log"
+echo "title_exterior_lease_negative_contract: production run_managed close_fds fallback pass"
