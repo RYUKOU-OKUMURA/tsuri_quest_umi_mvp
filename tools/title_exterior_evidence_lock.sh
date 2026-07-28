@@ -56,11 +56,6 @@ title_exterior_is_owned_fixture_worktree() {
 title_exterior_create_durable_anchor() {
 	local anchor="$1" record="$2" output
 	[[ -n "$anchor" && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
-	if ! (set -C; : >"$anchor"); then
-		return 125
-	fi
-	chmod 600 "$anchor" || return 125
-	printf '%s\n' "$record" >"$anchor" || return 125
 	output="$(python3 - "$anchor" "$record" "$(id -u)" <<'PY'
 import os
 import stat
@@ -70,16 +65,26 @@ from pathlib import Path
 path = Path(sys.argv[1])
 expected = sys.argv[2]
 uid = int(sys.argv[3])
-parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+parent_fd = os.open(path.parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
 fd = -1
 try:
-    fd = os.open(path.name, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
+    payload = (expected + "\n").encode("ascii")
+    written = 0
+    while written < len(payload):
+        written += os.write(fd, payload[written:])
     value = os.fstat(fd)
     path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
     if (not stat.S_ISREG(value.st_mode) or value.st_uid != uid or stat.S_IMODE(value.st_mode) != 0o600
             or value.st_nlink != 1 or path_value.st_nlink != 1
-            or (value.st_dev, value.st_ino) != (path_value.st_dev, path_value.st_ino)
-            or os.pread(fd, 4096, 0).decode("ascii").rstrip("\n") != expected):
+            or (value.st_dev, value.st_ino) != (path_value.st_dev, path_value.st_ino)):
+        raise SystemExit(125)
+    os.lseek(fd, 0, os.SEEK_SET)
+    if os.read(fd, len(payload)).decode("ascii").rstrip("\n") != expected:
         raise SystemExit(125)
     os.fsync(fd)
     os.fsync(parent_fd)
@@ -244,10 +249,14 @@ anchor, expected_anchor, nonce, temp, marker, uid_text = sys.argv[1:]
 uid = int(uid_text)
 anchor_path = Path(anchor)
 expected_anchor = tuple(int(part) for part in expected_anchor.split(":", 1))
-parent_fd = os.open(anchor_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+	directory_flag = getattr(os, "O_DIRECTORY", 0)
+	nofollow = getattr(os, "O_NOFOLLOW", 0)
+	nonblock = getattr(os, "O_NONBLOCK", 0)
+	cloexec = getattr(os, "O_CLOEXEC", 0)
+	parent_fd = os.open(anchor_path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
 anchor_fd = -1
 try:
-    anchor_fd = os.open(anchor_path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+	anchor_fd = os.open(anchor_path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     a = os.fstat(anchor_fd)
     ap = os.stat(anchor_path.name, dir_fd=parent_fd, follow_symlinks=False)
     if ((a.st_dev, a.st_ino) != expected_anchor or (ap.st_dev, ap.st_ino) != expected_anchor
@@ -255,22 +264,33 @@ try:
             or a.st_nlink != 1 or ap.st_nlink != 1):
         raise SystemExit(125)
     fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
-    if len(fields) != 5 or fields[0] != "READY" or fields[1] != nonce or fields[2] != Path(temp).name:
-        raise SystemExit(125)
-    expected_entry = tuple(int(part) for part in fields[3].split(":", 1))
-    for entry in (marker, temp):
+	if len(fields) != 7 or fields[0] not in {"READY", "LINKED"} or fields[1] != nonce or fields[2] != Path(temp).name:
+		raise SystemExit(125)
+	expected_entry = tuple(int(part) for part in fields[3].split(":", 1))
+	expected_content = fields[4]
+	if fields[5] != str(uid) or fields[6] not in {"1", "2"}:
+		raise SystemExit(125)
+	entries = (temp, marker) if fields[0] == "LINKED" else (marker, temp)
+	removed = 0
+	for entry in entries:
         if not entry:
             continue
         path = Path(entry)
         fd = -1
         try:
-            fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+			fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
             value = os.fstat(fd)
             path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-            if ((value.st_dev, value.st_ino) != expected_entry or (path_value.st_dev, path_value.st_ino) != expected_entry
-                    or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or value.st_nlink < 1):
-                raise SystemExit(125)
-            os.unlink(path.name, dir_fd=parent_fd)
+			expected_nlink = int(fields[6]) - removed
+			if ((value.st_dev, value.st_ino) != expected_entry or (path_value.st_dev, path_value.st_ino) != expected_entry
+				or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or value.st_nlink != expected_nlink
+				or path_value.st_nlink != expected_nlink):
+				raise SystemExit(125)
+			content = os.read(fd, 4096).decode("ascii").rstrip("\n")
+			if content != expected_content:
+				raise SystemExit(125)
+			os.unlink(path.name, dir_fd=parent_fd)
+			removed += 1
         except FileNotFoundError:
             pass
         finally:
@@ -316,11 +336,15 @@ content = sys.argv[2]
 anchor = Path(sys.argv[3])
 nonce = sys.argv[4]
 expected_anchor = tuple(int(part) for part in sys.argv[5].split(":", 1))
-parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+	directory_flag = getattr(os, "O_DIRECTORY", 0)
+	nofollow = getattr(os, "O_NOFOLLOW", 0)
+	nonblock = getattr(os, "O_NONBLOCK", 0)
+	cloexec = getattr(os, "O_CLOEXEC", 0)
+	parent_fd = os.open(path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
 fd = -1
 anchor_fd = -1
 try:
-    anchor_fd = os.open(anchor.name, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+		anchor_fd = os.open(anchor.name, os.O_RDWR | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     anchor_stat = os.fstat(anchor_fd)
     anchor_path_stat = os.stat(anchor.name, dir_fd=parent_fd, follow_symlinks=False)
     if ((anchor_stat.st_dev, anchor_stat.st_ino) != expected_anchor
@@ -329,7 +353,7 @@ try:
         raise SystemExit(125)
     fd = os.open(
         path.name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+		os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
         0o600,
         dir_fd=parent_fd,
     )
@@ -338,12 +362,13 @@ try:
     if (
         not stat.S_ISREG(fd_stat.st_mode)
         or stat.S_IMODE(fd_stat.st_mode) != 0o600
-        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+		or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+		or fd_stat.st_nlink != 1 or path_stat.st_nlink != 1
     ):
         raise SystemExit(125)
     os.ftruncate(anchor_fd, 0)
     os.lseek(anchor_fd, 0, os.SEEK_SET)
-    os.write(anchor_fd, f"READY\t{nonce}\t{path.name}\t{fd_stat.st_dev}:{fd_stat.st_ino}\t{content}".encode("ascii"))
+	os.write(anchor_fd, f"READY\t{nonce}\t{path.name}\t{fd_stat.st_dev}:{fd_stat.st_ino}\t{content}\t{os.getuid()}\t1".encode("ascii"))
     os.fsync(anchor_fd)
     os.fsync(parent_fd)
     gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE", "")
@@ -351,7 +376,7 @@ try:
         gate = Path(gate_name)
         if gate.parent != path.parent or gate.is_symlink() or not gate.is_file():
             raise SystemExit(125)
-        gate_fd = os.open(gate.name, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+		gate_fd = os.open(gate.name, os.O_WRONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
         try:
             os.ftruncate(gate_fd, 0)
             os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
@@ -373,6 +398,67 @@ PY
 )" || return 125
 	[[ "$output" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 		title_exterior_barrier_marker_inode="$output"
+}
+
+title_exterior_bind_barrier_linked() {
+	local anchor="$1" anchor_inode="$2" nonce="$3" temp="$4" marker="$5" output
+	output="$(python3 - "$anchor" "$anchor_inode" "$nonce" "$temp" "$marker" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+anchor, expected_anchor, nonce, temp, marker, uid_text = sys.argv[1:]
+uid = int(uid_text)
+pair = tuple(int(part) for part in expected_anchor.split(":", 1))
+parent = Path(anchor).parent
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+parent_fd = os.open(parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+anchor_fd = temp_fd = marker_fd = -1
+try:
+    anchor_fd = os.open(Path(anchor).name, os.O_RDWR | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    anchor_stat = os.fstat(anchor_fd)
+    anchor_path = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
+    fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
+    if ((anchor_stat.st_dev, anchor_stat.st_ino) != pair or (anchor_path.st_dev, anchor_path.st_ino) != pair
+            or not stat.S_ISREG(anchor_stat.st_mode) or anchor_stat.st_uid != uid
+            or stat.S_IMODE(anchor_stat.st_mode) != 0o600 or anchor_stat.st_nlink != 1
+            or len(fields) != 7 or fields[0] != "READY" or fields[1] != nonce
+            or fields[2] != Path(temp).name or fields[5] != str(uid) or fields[6] != "1"):
+        raise SystemExit(125)
+    temp_fd = os.open(Path(temp).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    marker_fd = os.open(Path(marker).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    temp_stat = os.fstat(temp_fd)
+    marker_stat = os.fstat(marker_fd)
+    temp_path = os.stat(Path(temp).name, dir_fd=parent_fd, follow_symlinks=False)
+    marker_path = os.stat(Path(marker).name, dir_fd=parent_fd, follow_symlinks=False)
+    identity = (temp_stat.st_dev, temp_stat.st_ino)
+    if ((temp_stat.st_dev, temp_stat.st_ino) != (marker_stat.st_dev, marker_stat.st_ino)
+            or identity != (temp_path.st_dev, temp_path.st_ino)
+            or identity != (marker_path.st_dev, marker_path.st_ino)
+            or not stat.S_ISREG(temp_stat.st_mode) or temp_stat.st_uid != uid
+            or temp_stat.st_nlink != 2 or marker_stat.st_nlink != 2
+            or temp_path.st_nlink != 2 or marker_path.st_nlink != 2
+            or os.read(temp_fd, 4096).decode("ascii").rstrip("\n") != fields[4]):
+        raise SystemExit(125)
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    os.write(anchor_fd, f"LINKED\t{nonce}\t{Path(temp).name}\t{identity[0]}:{identity[1]}\t{fields[4]}\t{uid}\t2".encode("ascii"))
+    os.fsync(anchor_fd)
+    os.fsync(parent_fd)
+    print(f"{identity[0]}:{identity[1]}")
+finally:
+    for fd in (marker_fd, temp_fd, anchor_fd):
+        if fd >= 0:
+            os.close(fd)
+    os.close(parent_fd)
+PY
+	)" || return 125
+	[[ "$output" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	title_exterior_barrier_marker_inode="$output"
 }
 
 title_exterior_prepare_barrier_marker() {
@@ -415,9 +501,11 @@ title_exterior_prepare_barrier_marker() {
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_anchor_inode" || return 125
 	title_exterior_barrier_marker_owner="$(stat -f '%Su' "$title_exterior_barrier_marker_tmp" 2>/dev/null || true)"
 	[[ -n "$title_exterior_barrier_marker_inode" && "$title_exterior_barrier_marker_owner" == "$(id -un)" ]] || return 1
-	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE || return 1
 	ln "$title_exterior_barrier_marker_tmp" "$marker" || return 1
 	[[ "$(stat -f '%d:%i' "$marker" 2>/dev/null || true)" == "$title_exterior_barrier_marker_inode" ]] || return 1
+	title_exterior_bind_barrier_linked \
+		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
+		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$marker" || return 125
 	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE || return 1
 	title_exterior_remove_barrier_entries_from_anchor \
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \

@@ -62,7 +62,7 @@ def _token_entry_from_dir(parent_fd: int, token_name: str) -> tuple[os.stat_resu
         or stat.S_IMODE(token_entry.st_mode) != 0o600
     ):
         raise LockBoundaryError("evidence lock token is not an owned 0600 regular file")
-    token_fd = os.open(token_name, os.O_RDONLY | nofollow | cloexec, dir_fd=parent_fd)
+    token_fd = os.open(token_name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec, dir_fd=parent_fd)
     try:
         token_stat = os.fstat(token_fd)
         path_stat = os.stat(token_name, dir_fd=parent_fd, follow_symlinks=False)
@@ -412,7 +412,11 @@ def _open_owned_staging_anchor(
     """
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    anchor_fd = os.open(anchor_path.name, os.O_RDWR | nofollow | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+    anchor_fd = os.open(
+        anchor_path.name,
+        os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+        dir_fd=parent_fd,
+    )
     try:
         anchor_stat = os.fstat(anchor_fd)
         anchor_path_stat = os.stat(anchor_path.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -427,22 +431,40 @@ def _open_owned_staging_anchor(
         ):
             raise LockBoundaryError("staging lease identity changed")
         payload = os.pread(anchor_fd, 4096, 0).decode("ascii").strip().split("\t")
-        if len(payload) not in {3, 4} or payload[1] != owner_nonce or payload[2] != staging_name:
+        if payload[1] != owner_nonce or payload[2] != staging_name:
             raise LockBoundaryError("staging lease record is not for this nonce/name")
-        if payload[0] not in {"PENDING", "READY", "WRITTEN"}:
+        expected_lengths = {"PENDING": 3, "READY": 8, "WRITTEN": 8, "LINKED": 9}
+        if payload[0] not in expected_lengths or len(payload) != expected_lengths[payload[0]]:
             raise LockBoundaryError("staging lease state is invalid")
+        if payload[0] != "PENDING":
+            if payload[4:7] != [str(os.getuid()), "0600", "1"]:
+                raise LockBoundaryError("staging lease metadata is invalid")
         return anchor_fd
     except Exception:
         os.close(anchor_fd)
         raise
 
 
-def _write_staging_anchor(anchor_fd: int, state: str, owner_nonce: str, staging_name: str, identity: str = "") -> None:
-    if state not in {"PENDING", "READY", "WRITTEN"}:
+def _write_staging_anchor(
+    anchor_fd: int,
+    state: str,
+    owner_nonce: str,
+    staging_name: str,
+    identity: str = "",
+    lock_identity: str = "",
+    token_identity: str = "",
+) -> None:
+    if state not in {"PENDING", "READY", "WRITTEN", "LINKED"}:
         raise LockBoundaryError("invalid staging lease state")
     record = f"{state}\t{owner_nonce}\t{staging_name}"
-    if identity:
-        record += f"\t{identity}"
+    if state != "PENDING":
+        if not identity or not lock_identity:
+            raise LockBoundaryError("staging lease identities are incomplete")
+        record += f"\t{identity}\t{os.getuid()}\t0600\t1\t{lock_identity}"
+        if state == "LINKED":
+            if not token_identity:
+                raise LockBoundaryError("linked staging lease token identity is missing")
+            record += f"\t{token_identity}"
     os.ftruncate(anchor_fd, 0)
     os.lseek(anchor_fd, 0, os.SEEK_SET)
     os.write(anchor_fd, (record + "\n").encode("ascii"))
@@ -453,7 +475,7 @@ def _remove_exact_entry(parent_fd: int, name: str, expected_identity: tuple[int,
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = -1
     try:
-        fd = os.open(name, os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+        fd = os.open(name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
         current = os.fstat(fd)
         path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if (
@@ -487,7 +509,7 @@ def _remove_owned_token_staging_temp(
     fd = -1
     try:
         try:
-            fd = os.open(staging_name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            fd = os.open(staging_name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
         except FileNotFoundError:
             if staging_anchor is not None:
                 anchor_fd = _open_owned_staging_anchor(
@@ -515,7 +537,7 @@ def _remove_owned_token_staging_temp(
             )
             try:
                 lease = os.pread(anchor_fd, 4096, 0).decode("ascii").strip().split("\t")
-                if len(lease) != 4 or lease[3] != f"{fd_stat.st_dev}:{fd_stat.st_ino}":
+                if len(lease) not in {8, 9} or lease[0] not in {"READY", "WRITTEN", "LINKED"} or lease[3] != f"{fd_stat.st_dev}:{fd_stat.st_ino}" or lease[4:7] != [str(os.getuid()), "0600", "1"]:
                     return False
             finally:
                 os.close(anchor_fd)
@@ -557,6 +579,8 @@ def acquire_lock_once(
         raise LockBoundaryError("evidence lock owner pid is not this helper's ancestor")
     if not _valid_owner_nonce(owner_nonce):
         raise LockBoundaryError("evidence lock owner nonce is not a 128-bit hex value")
+    if staging_anchor is None or not staging_anchor_identity:
+        raise LockBoundaryError("durable staging anchor identity is required")
     mutex_fd = _lock_mutex(mutex_path)
     owner_token = owner_nonce
     parent_fd = -1
@@ -574,7 +598,7 @@ def acquire_lock_once(
             return
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            lock_fd = os.open(lock_path.name, os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+            lock_fd = os.open(lock_path.name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
             try:
                 current = os.fstat(lock_fd)
                 current_pid = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
@@ -584,7 +608,7 @@ def acquire_lock_once(
                 os.close(lock_fd)
             if token_created and token_identity is not None:
                 try:
-                    token_fd = os.open(token_path.name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+                    token_fd = os.open(token_path.name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
                     try:
                         token_stat = os.fstat(token_fd)
                         token_value = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
@@ -607,7 +631,7 @@ def acquire_lock_once(
     try:
         if lock_path.is_symlink() or token_path.is_symlink():
             raise LockBoundaryError("evidence lock or token is a symlink")
-        parent_fd = os.open(lock_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        parent_fd = os.open(lock_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         if staging_anchor is not None:
             parsed_anchor_identity = None
             if staging_anchor_identity:
@@ -687,14 +711,28 @@ def acquire_lock_once(
             ):
                 raise LockBoundaryError("staging identity is invalid")
             if anchor_fd >= 0:
-                _write_staging_anchor(anchor_fd, "READY", owner_nonce, temp_name, f"{staging_stat.st_dev}:{staging_stat.st_ino}")
+                _write_staging_anchor(
+                    anchor_fd,
+                    "READY",
+                    owner_nonce,
+                    temp_name,
+                    f"{staging_stat.st_dev}:{staging_stat.st_ino}",
+                    f"{lock_stat.st_dev}:{lock_stat.st_ino}",
+                )
                 os.fsync(parent_fd)
             os.fchmod(fd, 0o600)
             _wait_acquire_gate("TSURI_TITLE_EXTERIOR_LOCK_AFTER_STAGING_CREATE_GATE")
             os.write(fd, (owner_token + "\n").encode("utf-8"))
             os.fsync(fd)
             if anchor_fd >= 0:
-                _write_staging_anchor(anchor_fd, "WRITTEN", owner_nonce, temp_name, f"{staging_stat.st_dev}:{staging_stat.st_ino}")
+                _write_staging_anchor(
+                    anchor_fd,
+                    "WRITTEN",
+                    owner_nonce,
+                    temp_name,
+                    f"{staging_stat.st_dev}:{staging_stat.st_ino}",
+                    f"{lock_stat.st_dev}:{lock_stat.st_ino}",
+                )
                 os.fsync(parent_fd)
         finally:
             os.close(fd)
@@ -702,6 +740,18 @@ def acquire_lock_once(
         token_created = True
         token_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
         token_identity = (token_stat.st_dev, token_stat.st_ino)
+        if token_stat.st_nlink != 2:
+            raise LockBoundaryError("token hardlink identity is not bound to staging")
+        _write_staging_anchor(
+            anchor_fd,
+            "LINKED",
+            owner_nonce,
+            temp_name,
+            f"{staging_identity[0]}:{staging_identity[1]}",
+            f"{lock_stat.st_dev}:{lock_stat.st_ino}",
+            f"{token_identity[0]}:{token_identity[1]}",
+        )
+        os.fsync(parent_fd)
         _token_entry_from_dir(parent_fd, token_path.name)
         _wait_acquire_gate("TSURI_TITLE_EXTERIOR_LOCK_AFTER_TOKEN_GATE")
         print(f"{owner_pid}\t{owner_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_stat.st_dev}:{token_stat.st_ino}")
@@ -713,20 +763,27 @@ def acquire_lock_once(
         rollback_owned_lock(lock_identity if lock_created else None)
         raise
     finally:
-        if temp_name:
-            if parent_fd >= 0 and not _remove_owned_token_staging_temp(
+        primary_active = sys.exc_info()[0] is not None
+        cleanup_error: Exception | None = None
+        try:
+            if parent_fd >= 0 and temp_name and not _remove_owned_token_staging_temp(
                 parent_fd, token_path, owner_nonce, staging_identity, staging_anchor, anchor_identity
             ):
-                raise LockBoundaryError("staging cleanup identity is no longer provable")
-            if staging_anchor is not None and anchor_identity is not None and not _remove_exact_entry(
+                cleanup_error = LockBoundaryError("staging cleanup identity is no longer provable")
+            if cleanup_error is None and parent_fd >= 0 and staging_anchor is not None and anchor_identity is not None and not _remove_exact_entry(
                 parent_fd, staging_anchor.name, anchor_identity, os.getuid()
             ):
-                raise LockBoundaryError("staging lease cleanup identity is no longer provable")
+                cleanup_error = LockBoundaryError("staging lease cleanup identity is no longer provable")
+        except Exception as error:
+            cleanup_error = error
+        finally:
             if parent_fd >= 0:
                 os.close(parent_fd)
             if anchor_fd >= 0:
                 os.close(anchor_fd)
             _unlock_mutex(mutex_fd)
+        if cleanup_error is not None and not primary_active:
+            raise cleanup_error
 
 
 def rollback_acquired_lock(
@@ -750,6 +807,8 @@ def rollback_acquired_lock(
         raise LockBoundaryError("evidence lock rollback requires its direct caller pid")
     if not _valid_owner_nonce(owner_nonce):
         raise LockBoundaryError("evidence lock rollback requires the exact owner nonce")
+    if staging_anchor is None or not staging_anchor_identity:
+        raise LockBoundaryError("durable staging anchor identity is required for rollback")
     mutex_fd = _lock_mutex(mutex_path)
     lock_fd = -1
     try:

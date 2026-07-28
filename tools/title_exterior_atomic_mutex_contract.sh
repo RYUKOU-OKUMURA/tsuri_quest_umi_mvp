@@ -25,6 +25,7 @@ old_parent=""
 old_command=""
 new_start=""
 new_group=""
+new_sid=""
 new_parent=""
 new_command=""
 harness_cleanup_allowed=0
@@ -62,33 +63,40 @@ import stat
 import sys
 from pathlib import Path
 
-before = {line.split("\t", 1)[0] for line in Path(sys.argv[1]).read_text(encoding="ascii").splitlines() if line}
+before = {line.split("\t", 1)[0]: line.split("\t", 1)[1] for line in Path(sys.argv[1]).read_text(encoding="ascii").splitlines() if line}
 root = Path(sys.argv[2])
-after = set()
+after = {}
 for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
     current_path = Path(current)
     dirs[:] = sorted(dirs)
     files[:] = sorted(files)
     for name in dirs + files:
-        after.add((current_path / name).relative_to(root).as_posix())
-unknown = sorted(after - before)
-if unknown:
-    print("unknown namespace residue: " + ",".join(unknown), file=sys.stderr)
+        path = current_path / name
+        value = os.lstat(path)
+        kind = "d" if stat.S_ISDIR(value.st_mode) else "l" if stat.S_ISLNK(value.st_mode) else "f" if stat.S_ISREG(value.st_mode) else "?"
+        relative = path.relative_to(root).as_posix()
+        after[relative] = f"{kind}\t{value.st_dev}:{value.st_ino}\t{value.st_uid}\t{stat.S_IMODE(value.st_mode):04o}\t{value.st_nlink}"
+changed = sorted(set(before) ^ set(after))
+changed.extend(sorted(path for path in set(before) & set(after) if before[path] != after[path]))
+if changed:
+    print("namespace tuple mismatch: " + ",".join(changed), file=sys.stderr)
     raise SystemExit(125)
 PY
 }
 
 record_owned_process() {
-    local prefix="$1" pid="$2" sample_start sample_parent sample_group previous=""
+    local prefix="$1" pid="$2" sample_start sample_parent sample_group sample_sid previous=""
     [[ "$pid" =~ ^[0-9]+$ ]] || return 125
     for _stable_try in $(seq 1 200); do
         sample_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
         sample_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
         sample_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
-        if [[ -n "$sample_start" && "$sample_parent" == "$$" && -n "$sample_group" && "$sample_start" == "$previous" ]]; then
+        sample_sid="$(ps -o sid= -p "$pid" 2>/dev/null | tr -d ' ')"
+        if [[ -n "$sample_start" && "$sample_parent" == "$$" && -n "$sample_group" && -n "$sample_sid" && "$sample_start" == "$previous" ]]; then
             printf -v "${prefix}_start" '%s' "$sample_start"
             printf -v "${prefix}_parent" '%s' "$sample_parent"
             printf -v "${prefix}_group" '%s' "$sample_group"
+            printf -v "${prefix}_sid" '%s' "$sample_sid"
             printf -v "${prefix}_command" '%s' "$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/[[:space:]][[:space:]]*/ /g;s/ *$//')"
             return 0
         fi
@@ -330,6 +338,7 @@ with open(sys.argv[1], "wb") as output:
     child.wait()
 PY
         new_pid=$!; record_owned_process new "$new_pid" || return 125
+        [[ "$new_pid" == "$new_group" && "$new_pid" == "$new_sid" ]] || return 125
         set +e; assert_owned_group_gone "$new_pid" "$new_group"; local live_rc=$?; set -e
         [[ "$live_rc" == 1 ]] || return 125
         kill -TERM -- "-$new_group" 2>/dev/null || true; wait "$new_pid" 2>/dev/null || child_status=$?; assert_owned_group_gone "$new_pid" "$new_group" || return 125; new_pid=""
