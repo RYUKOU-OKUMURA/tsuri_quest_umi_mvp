@@ -1056,6 +1056,31 @@ def run_command(
     saved_members: list[dict[str, str]] = []
     secondary_configuration: tuple[str, str] | None = None
     previous_handlers: dict[int, signal.Handlers] = {}
+    process_reaped = False
+    return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+
+    def reap_process() -> int:
+        nonlocal process_reaped
+        if process is None:
+            raise ChildProcessError("managed process was not spawned")
+        if process_reaped:
+            return process.returncode if process.returncode is not None else 0
+        result = process.wait()
+        process_reaped = True
+        return result
+
+    def emergency_cleanup_if_unreaped() -> bool:
+        nonlocal process_reaped
+        if process is None or process_reaped:
+            return False
+        cleanup_result = _emergency_cleanup_reserved_child(
+            process,
+            grace_seconds,
+            lease_configuration,
+            secondary_configuration,
+        )
+        process_reaped = True
+        return cleanup_result
 
     def handle_signal(signum: int, _frame) -> NoReturn:
         raise CommandInterrupted(signum)
@@ -1104,21 +1129,11 @@ def run_command(
                                 except OwnerLeaseError:
                                     cleanup_succeeded = False
                                 if not cleanup_succeeded:
-                                    cleanup_succeeded = _emergency_cleanup_reserved_child(
-                                        process,
-                                        grace_seconds,
-                                        lease_configuration,
-                                        secondary_configuration,
-                                    )
+                                    cleanup_succeeded = emergency_cleanup_if_unreaped()
                                 if cleanup_succeeded:
-                                    process.wait()
+                                    reap_process()
                             else:
-                                _emergency_cleanup_reserved_child(
-                                    process,
-                                    grace_seconds,
-                                    lease_configuration,
-                                    secondary_configuration,
-                                )
+                                emergency_cleanup_if_unreaped()
                         raise
                 finally:
                     if reservation_mask is not None:
@@ -1148,7 +1163,7 @@ def run_command(
                     )
                     _append_diagnostic(log_file, f"timeout after {timeout_seconds:g}s")
                     if cleanup_succeeded:
-                        process.wait()
+                        reap_process()
                         return_code = TIMEOUT_EXIT_CODE
                     else:
                         _append_diagnostic(log_file, "failed to clean process group after timeout")
@@ -1172,7 +1187,7 @@ def run_command(
                             secondary_configuration,
                         )
                         if cleanup_succeeded:
-                            original_return_code = process.wait()
+                            original_return_code = reap_process()
                             _append_diagnostic(
                                 log_file,
                                 f"cleaned surviving owned process after command exit {original_return_code}",
@@ -1188,7 +1203,7 @@ def run_command(
                             )
                             return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
                     else:
-                        return_code = process.wait()
+                        return_code = reap_process()
             except CommandInterrupted as interrupted:
                 for signum in HANDLED_SIGNALS:
                     signal.signal(signum, signal.SIG_IGN)
@@ -1208,12 +1223,17 @@ def run_command(
                 _append_diagnostic(log_file, f"interrupted by {signal_name}")
                 if cleanup_succeeded:
                     if process is not None:
-                        process.wait()
+                        reap_process()
                     return_code = 128 + interrupted.signum
                 else:
                     _append_diagnostic(log_file, "failed to clean process group after interrupt")
                     return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
             except OwnerLeaseError as error:
+                if process is not None and saved_identity is not None and not process_reaped:
+                    try:
+                        emergency_cleanup_if_unreaped()
+                    except OwnerLeaseError as cleanup_error:
+                        error = OwnerLeaseError(f"{error}; emergency cleanup failed: {cleanup_error}")
                 _append_diagnostic(log_file, str(error))
                 return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
         finally:
@@ -1242,9 +1262,13 @@ def run_command(
                             secondary_configuration,
                         )
                         if cleanup_succeeded:
-                            process.wait()
-                except OwnerLeaseError:
-                    pass
+                            reap_process()
+                except OwnerLeaseError as error:
+                    if not process_reaped:
+                        try:
+                            emergency_cleanup_if_unreaped()
+                        except OwnerLeaseError:
+                            pass
             for signum, previous_handler in previous_handlers.items():
                 signal.signal(signum, previous_handler)
 

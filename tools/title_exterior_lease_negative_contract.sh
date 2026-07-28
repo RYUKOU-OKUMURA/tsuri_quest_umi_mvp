@@ -3,6 +3,96 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 
+run_post_spawn_inspection_focus() {
+    local post_spawn_root post_spawn_pid_path post_spawn_log post_spawn_script
+    local post_spawn_status post_spawn_pid post_spawn_state
+    post_spawn_root="$(mktemp -d /private/tmp/tsuri_title_lease_post_spawn_error.XXXXXX)"
+    post_spawn_cleanup() {
+        [[ -d "$post_spawn_root" && ! -L "$post_spawn_root" ]] && find "$post_spawn_root" -depth -delete
+    }
+    trap post_spawn_cleanup EXIT
+    post_spawn_pid_path="$post_spawn_root/child.pid"
+    post_spawn_log="$post_spawn_root/runner.log"
+    post_spawn_script="$post_spawn_root/child.py"
+    cat >"$post_spawn_script" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+descendant = subprocess.Popen(
+    [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+    close_fds=True,
+)
+Path(os.environ["TSURI_POST_SPAWN_CHILD_PID_PATH"]).write_text(str(descendant.pid), encoding="utf-8")
+time.sleep(30)
+PY
+    set +e
+    TSURI_POST_SPAWN_CHILD_PID_PATH="$post_spawn_pid_path" \
+        python3 - "$ROOT/tools/export_command_runner.py" "$post_spawn_log" "$post_spawn_script" <<'PY'
+import importlib.util
+from pathlib import Path
+import sys
+
+module_path, log_path, script_path = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("post_spawn_owner_error_runner", module_path)
+assert spec is not None and spec.loader is not None
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+original_verified_group_members = module._verified_group_members
+state = {"raised": False}
+
+def fail_once(process_group_id, saved_members, saved_identity):
+    if not state["raised"]:
+        state["raised"] = True
+        raise module.OwnerLeaseError("synthetic post-spawn inspection failure")
+    return original_verified_group_members(process_group_id, saved_members, saved_identity)
+
+module._verified_group_members = fail_once
+result = module.run_command(
+    ["python3", script_path],
+    timeout_seconds=5.0,
+    grace_seconds=0.1,
+    log_path=Path(log_path),
+    echo=False,
+)
+assert state["raised"]
+raise SystemExit(result)
+PY
+    post_spawn_status=$?
+    set -e
+    cat "$post_spawn_log"
+    [[ "$post_spawn_status" == "125" ]]
+    [[ -s "$post_spawn_pid_path" ]]
+    post_spawn_pid="$(<"$post_spawn_pid_path")"
+    for _post_spawn_attempt in $(seq 1 100); do
+        if ! kill -0 "$post_spawn_pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.02
+    done
+    if kill -0 "$post_spawn_pid" 2>/dev/null; then
+        post_spawn_state="$(ps -o stat= -p "$post_spawn_pid" 2>/dev/null | tr -d ' ' || true)"
+        [[ "$post_spawn_state" == Z* ]] || {
+            echo "title_exterior_lease_negative_contract: post-spawn child residue: $post_spawn_pid" >&2
+            return 125
+        }
+    fi
+    echo "title_exterior_lease_negative_contract: post-spawn inspection emergency cleanup pass rc=125"
+    post_spawn_cleanup
+    trap - EXIT
+}
+
+if [[ "${1:-}" == "--post-spawn-inspection-focus" ]]; then
+    run_post_spawn_inspection_focus
+    exit $?
+fi
+
 python3 - "$ROOT/tools/export_command_runner.py" <<'PY'
 import importlib.util
 import os
@@ -133,3 +223,5 @@ if kill -0 "$no_lease_pid" 2>/dev/null; then
 fi
 find "$no_lease_root" -depth -delete
 echo "title_exterior_lease_negative_contract: leader-exit no-lease boundary pass"
+
+run_post_spawn_inspection_focus
