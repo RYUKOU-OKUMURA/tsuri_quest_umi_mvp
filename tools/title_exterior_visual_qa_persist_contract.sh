@@ -13,11 +13,7 @@ early_fixture_cleanup() {
   local status="${1:-$?}"
   trap - EXIT HUP INT TERM
   if [[ -d "${fixture_root:-}" && ! -L "${fixture_root:-}" && "${fixture_root_created:-0}" == "1" ]]; then
-    if [[ "${TSURI_PERSIST_CONTRACT_KEEP_FIXTURE:-0}" == "1" ]]; then
-      echo "persist contract retained fixture root: $fixture_root" >&2
-    else
-      find "$fixture_root" -depth -delete
-    fi
+    find "$fixture_root" -depth -delete
   fi
   exit "$status"
 }
@@ -442,19 +438,6 @@ cleanup() {
     done
   fi
   [[ "$pid_adoption_failed" == "0" ]] || exit_status=125
-  if [[ "${TSURI_PERSIST_CONTRACT_DEBUG_CLEANUP:-0}" == "1" && -n "${fixture_root:-}" ]]; then
-    : >"$fixture_root/cleanup_debug.txt"
-    for index in "${!owned_pids[@]}"; do
-      identity_state=0
-      owned_process_identity_state "$index" || identity_state=$?
-      printf 'index=%s pid=%s ppid=%s pgid=%s start=%s command=%s state=%s current_ppid=%s current_pgid=%s current_start=%s current_command=%s\n' \
-        "$index" "${owned_pids[$index]}" "${owned_ppids[$index]}" "${owned_pgids[$index]}" "${owned_starts[$index]}" "${owned_commands[$index]}" "$identity_state" \
-        "$(ps -o ppid= -p "${owned_pids[$index]}" 2>/dev/null | tr -d ' ' || true)" \
-        "$(ps -o pgid= -p "${owned_pids[$index]}" 2>/dev/null | tr -d ' ' || true)" \
-        "$(ps -o lstart= -p "${owned_pids[$index]}" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)" \
-        "$(ps -o command= -p "${owned_pids[$index]}" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)" >>"$fixture_root/cleanup_debug.txt"
-    done
-  fi
   if ! cleanup_owned_processes; then
     exit_status=125
   fi
@@ -464,7 +447,7 @@ cleanup() {
       echo "persist contract could not remove real fixture worktree; retaining fixture root: $real_worktree" >&2
     fi
   fi
-  if [[ "$exit_status" != "125" && -d "$fixture_root" && "${TSURI_PERSIST_CONTRACT_KEEP_FIXTURE:-0}" != "1" ]]; then
+  if [[ "$exit_status" != "125" && -d "$fixture_root" ]]; then
     find "$fixture_root" -depth -delete
   elif [[ -d "$fixture_root" ]]; then
     echo "persist contract cleanup retained fixture root for diagnosis: $fixture_root" >&2
