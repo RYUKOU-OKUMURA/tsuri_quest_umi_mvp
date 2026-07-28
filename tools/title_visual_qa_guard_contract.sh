@@ -1897,10 +1897,19 @@ run_pending_wait_focus_case() {
   if [[ -z "$runner_pid" ]] || ! register_test_pid "$runner_pid" || ! test_pid_matches 1; then terminate_test_pids || true; exit 125; fi
   kill -s "$signal_name" "$guard_pid"; kill -s "$signal_name" "$guard_pid" 2>/dev/null || true; kill -s "$signal_name" "$guard_pid" 2>/dev/null || true
   for _attempt in {1..100}; do [[ -f "$marker" ]] && break; sleep 0.02; done
-  if [[ ! -f "$marker" ]] || ! create_hook_entry "$hook_dir" wait.release; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
+  if [[ ! -f "$marker" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    exit 1
+  fi
   for _attempt in {1..100}; do [[ -f "$ready" && -s "$pid_path" ]] && break; sleep 0.02; done
   if [[ ! -f "$ready" || ! -s "$pid_path" ]] || ! register_guard_tree "$guard_pid" "$pid_path"; then
     cat "$log_path" >&2 || true; terminate_test_pids || true; exit 125
+  fi
+  if ! create_hook_entry "$hook_dir" wait.release; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    exit 125
   fi
   if wait "$guard_pid"; then status=0; else status=$?; fi
   if [[ "$status" -ne "$expected_status" ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
