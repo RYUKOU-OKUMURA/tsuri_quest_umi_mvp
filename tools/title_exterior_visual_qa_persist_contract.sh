@@ -1135,6 +1135,240 @@ with log_path.open("w", encoding="utf-8") as log:
 status_path.write_text(str(return_code) + "\n", encoding="utf-8")
 REAL_LAUNCHER
 real_source_png="$real_worktree/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
+real_diagnostic=""
+real_diagnostic_started_ns=""
+real_handoff_roots_before=""
+real_monotonic_ns() {
+  python3 -c 'import time; print(time.monotonic_ns())'
+}
+record_real_handoff_roots() {
+  local destination="$1" wrapper_pid="$2" baseline_path="$3" mode="$4"
+  python3 - "$destination" "$wrapper_pid" "$baseline_path" "$mode" <<'PY'
+import glob
+import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
+
+destination, wrapper_pid, baseline_path, mode = sys.argv[1:]
+baseline = set()
+if mode == "monitor" and baseline_path:
+    try:
+        with open(baseline_path, encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if record.get("kind") == "root":
+                    baseline.add(record.get("path"))
+    except FileNotFoundError:
+        pass
+
+def emit(stream, **record):
+    stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+def lstat_record(path, label):
+    try:
+        value = os.lstat(path)
+    except OSError as exc:
+        return {"label": label, "path": path, "error": f"{type(exc).__name__}:{exc}"}
+    try:
+        owner = pwd.getpwuid(value.st_uid).pw_name
+    except KeyError:
+        owner = str(value.st_uid)
+    return {
+        "label": label,
+        "path": path,
+        "realpath": os.path.realpath(path),
+        "owner": owner,
+        "dev": value.st_dev,
+        "ino": value.st_ino,
+        "nlink": value.st_nlink,
+        "size": value.st_size,
+        "mode": stat.filemode(value.st_mode),
+        "type": "symlink" if stat.S_ISLNK(value.st_mode) else "directory" if stat.S_ISDIR(value.st_mode) else "regular-or-other",
+    }
+
+def ps_row(pid):
+    if not str(pid).isdigit():
+        return None
+    result = subprocess.run(
+        ["ps", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command=", "-p", str(pid)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    line = result.stdout.strip()
+    if not line:
+        return None
+    fields = line.split(None, 4)
+    if len(fields) != 5:
+        return {"raw": line}
+    start_and_command = fields[4].split(None, 5)
+    if len(start_and_command) != 6:
+        return {"raw": line}
+    return {
+        "pid": fields[0],
+        "ppid": fields[1],
+        "pgid": fields[2],
+        "stat": fields[3],
+        "start": " ".join(start_and_command[:5]),
+        "command": start_and_command[5],
+    }
+
+def parent_chain(pid):
+    chain = []
+    seen = set()
+    current = str(pid)
+    while current.isdigit() and current not in seen:
+        seen.add(current)
+        chain.append(current)
+        row = ps_row(current)
+        if not row or not str(row.get("ppid", "")).isdigit() or row["ppid"] == current:
+            break
+        current = row["ppid"]
+    return chain
+
+def bounded_nofollow_read(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return None, f"{type(exc).__name__}:{exc}"
+    try:
+        data = os.read(fd, 65537)
+    except OSError as exc:
+        return None, f"{type(exc).__name__}:{exc}"
+    finally:
+        os.close(fd)
+    return data, "truncated" if len(data) > 65536 else "ok"
+
+append = mode == "monitor"
+with open(destination, "a" if append else "w", encoding="utf-8") as stream:
+    paths = sorted(glob.glob("/private/tmp/tsuri_title_persist_handoff.*"))
+    for root in paths:
+        if append and root in baseline:
+            continue
+        emit(stream, kind="root", path=root, linked=False, snapshot=mode)
+        emit(stream, kind="lstat", **lstat_record(root, "handoff_root"))
+        if mode == "baseline" or not os.path.isdir(root) or os.path.islink(root):
+            continue
+        handoff = os.path.join(root, "handoff.json")
+        lease = os.path.join(root, "owner.lease")
+        raw, read_status = bounded_nofollow_read(handoff)
+        payload = None
+        if raw is not None:
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                payload = None
+        candidate_pid = payload.get("pid") if isinstance(payload, dict) else ""
+        candidate_ppid = payload.get("ppid") if isinstance(payload, dict) else ""
+        chain = parent_chain(candidate_pid)
+        linked = bool(wrapper_pid and (str(wrapper_pid) in chain or str(candidate_ppid) == str(wrapper_pid)))
+        if not linked:
+            emit(stream, kind="excluded", path=root, wrapper_pid=wrapper_pid, candidate_pid=candidate_pid, candidate_ppid=candidate_ppid, chain=chain, reason="no wrapper-linked descendant chain")
+            continue
+        emit(stream, kind="root", path=root, linked=True, snapshot=mode)
+        emit(stream, kind="lstat", **lstat_record(root, "handoff_root"))
+        emit(stream, kind="lstat", **lstat_record(lease, "owner_lease"))
+        emit(stream, kind="lstat", **lstat_record(handoff, "handoff_json"))
+        emit(stream, kind="handoff_json", path=handoff, read_status=read_status, raw=(raw.decode("utf-8", "replace") if raw is not None else None))
+        fields = payload if isinstance(payload, dict) else {}
+        actual = ps_row(candidate_pid)
+        expected = {key: fields.get(key, "") for key in ("pid", "start", "ppid", "pgid", "command", "lease", "lease_id")}
+        comparable = ("pid", "start", "ppid", "pgid", "command")
+        emit(stream, kind="handoff_schema", path=handoff, fields=sorted(fields), expected=expected)
+        emit(stream, kind="handoff_identity_compare", path=handoff, expected=expected, actual=actual, matches={key: bool(actual and str(actual.get(key, "")) == str(expected.get(key, ""))) for key in comparable})
+PY
+}
+record_real_process_tree() {
+  local destination="$1" root_pid="$2" wrapper_pid="$3"
+  python3 - "$destination" "$root_pid" "$wrapper_pid" <<'PY'
+import json
+import subprocess
+import sys
+
+destination, root_pid, wrapper_pid = sys.argv[1:]
+if not root_pid.isdigit():
+    raise SystemExit(0)
+result = subprocess.run(
+    ["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart=,command="],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+    check=False,
+)
+rows = {}
+children = {}
+for line in result.stdout.splitlines():
+    fields = line.strip().split(None, 4)
+    if len(fields) != 5 or not fields[0].isdigit() or not fields[1].isdigit():
+        continue
+    start_and_command = fields[4].split(None, 5)
+    if len(start_and_command) != 6:
+        continue
+    row = {
+        "pid": fields[0],
+        "ppid": fields[1],
+        "pgid": fields[2],
+        "stat": fields[3],
+        "start": " ".join(start_and_command[:5]),
+        "command": start_and_command[5],
+    }
+    rows[row["pid"]] = row
+    children.setdefault(row["ppid"], []).append(row["pid"])
+queue = [root_pid]
+seen = set()
+with open(destination, "a", encoding="utf-8") as stream:
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        row = rows.get(pid)
+        if row:
+            if pid == wrapper_pid:
+                label = "wrapper"
+            elif "export_command_runner.py" in row["command"]:
+                label = "runner"
+            elif pid == root_pid:
+                label = "launcher"
+            else:
+                label = "inner"
+            stream.write(json.dumps({"kind": "process_identity", "label": label, **row}, ensure_ascii=False, sort_keys=True) + "\n")
+        queue.extend(children.get(pid, []))
+PY
+}
+record_real_child_logs() {
+  local child_log
+  while IFS= read -r child_log; do
+    printf '%s\n' "child_log_path=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$child_log")" >>"$real_diagnostic"
+    printf '%s\n' 'child_log_tail_begin' >>"$real_diagnostic"
+    tail -n 20 "$child_log" >>"$real_diagnostic" 2>&1 || true
+    printf '%s\n' 'child_log_tail_end' >>"$real_diagnostic"
+  done < <(find "$real_log_dir" -maxdepth 1 -type f -print 2>/dev/null | sort)
+}
+record_real_timeline() {
+  local now marker_state pid_state status_state
+  now="$(real_monotonic_ns)"
+  marker_state=absent
+  pid_state=absent
+  status_state=absent
+  [[ -e "$real_marker" ]] && marker_state="$(sed -n '1p' "$real_marker" 2>/dev/null || true)"
+  [[ -e "$real_pid_file" ]] && pid_state="$(sed -n '1p' "$real_pid_file" 2>/dev/null || true)"
+  [[ -e "$real_status_file" ]] && status_state="$(sed -n '1p' "$real_status_file" 2>/dev/null || true)"
+  printf 'timeline elapsed_ns=%s marker=%s pid=%s status=%s\n' "$((now - real_diagnostic_started_ns))" "$marker_state" "$pid_state" "$status_state" >>"$real_diagnostic"
+}
+record_real_diagnostic_snapshot() {
+  record_real_handoff_roots "$real_diagnostic" "${real_persist_pid:-}" "$real_handoff_roots_before" monitor || true
+  record_real_process_tree "$real_diagnostic" "${real_launcher_pid:-}" "${real_persist_pid:-}" || true
+  record_real_child_logs
+}
 snapshot_real_process_tree() {
   local root_pid="$1" output="$2" parent child start command seen_pid
   local -a queue=()
@@ -1209,6 +1443,15 @@ for real_iteration in 1 2 3; do
   real_status_file="$fixture_root/real_persist_status_${real_iteration}"
   rm -f "$real_pid_file" "$real_status_file"
   track_owned_pid_file "$real_pid_file"
+  if [[ "$real_iteration" == "1" ]]; then
+    real_diagnostic="$fixture_root/real_iteration_1_diagnostic.log"
+    real_handoff_roots_before="$fixture_root/real_handoff_roots_before.tsv"
+    : >"$real_diagnostic"
+    real_diagnostic_started_ns="$(real_monotonic_ns)"
+    record_real_handoff_roots "$real_handoff_roots_before" "" "" baseline || true
+    printf 'diagnostic boundary=launcher-about-to-start\n' >>"$real_diagnostic"
+    cat "$real_handoff_roots_before" >>"$real_diagnostic" 2>/dev/null || true
+  fi
   set +e
   GODOT_BIN="$real_fake_godot" \
   TSURI_REAL_CAPTURE_SOURCE="$real_source_png" \
@@ -1224,12 +1467,29 @@ for real_iteration in 1 2 3; do
   real_launcher_pid=$!
   register_owned_pid "$real_launcher_pid"
   for _attempt in $(seq 1 300); do
+    if [[ "$real_iteration" == "1" ]]; then
+      if [[ -z "$real_persist_pid" && -s "$real_pid_file" ]]; then
+        real_persist_pid="$(<"$real_pid_file")"
+      fi
+      record_real_timeline
+      if (( _attempt == 1 || _attempt % 10 == 0 )); then
+        record_real_diagnostic_snapshot
+      fi
+    fi
     register_owned_pid_file "$real_pid_file"
     [[ -s "$real_marker" && -s "$real_pid_file" ]] && break
     sleep 0.05
   done
   [[ -s "$real_marker" ]] || {
     cat "$fixture_root/real_wrapper_${real_iteration}.log" >&2
+    if [[ "$real_iteration" == "1" ]]; then
+      record_real_timeline
+      record_real_diagnostic_snapshot
+      echo "real same-state diagnostic: $real_diagnostic" >&2
+      cat "$real_diagnostic" >&2 || true
+      echo "real same-state transaction pause was not reached on iteration $real_iteration (rc125)" >&2
+      exit 125
+    fi
     echo "real same-state transaction pause was not reached on iteration $real_iteration" >&2
     exit 1
   }
