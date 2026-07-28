@@ -7,6 +7,7 @@ log="$fixture_root/runner.log"
 record="$fixture_root/handoff.json"
 lease_path="$fixture_root/owner.lease"
 lease_identity=""
+handoff_expected="$fixture_root/expected_identity.json"
 preexisting_regular_root=""
 preexisting_symlink_root=""
 cleanup() {
@@ -49,9 +50,10 @@ run_runner() {
     TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$record_path" \
         TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$lease_path" \
         TSURI_TITLE_GUARD_OWNER_LEASE_ID="$lease_identity" \
+        TSURI_HANDOFF_EXPECTED="$handoff_expected" \
         python3 "$ROOT/tools/export_command_runner.py" run \
         --timeout-seconds 3 --term-grace-seconds 0.5 --log "$log_path" -- \
-        python3 -c 'import time; time.sleep(0.2)'
+        python3 -c 'import json, os, pathlib, subprocess, time; pid=os.getpid(); expected={"pid":pid,"pgid":os.getpgid(pid),"start":subprocess.check_output(["ps","-o","lstart=","-p",str(pid)],text=True).strip(),"command":subprocess.check_output(["ps","-o","command=","-p",str(pid)],text=True).strip()}; pathlib.Path(os.environ["TSURI_HANDOFF_EXPECTED"]).write_text(json.dumps(expected, sort_keys=True)+chr(10)); time.sleep(0.5)'
     runner_status=$?
     set -e
     return "$runner_status"
@@ -64,9 +66,11 @@ import json
 import sys
 
 record = json.loads(open(sys.argv[1], encoding="utf-8").read())
+expected = json.loads(open(sys.argv[1].replace("handoff.json", "expected_identity.json"), encoding="utf-8").read())
 assert set(record) == {"command", "lease", "lease_id", "pgid", "pid", "ppid", "start"}
 assert all(isinstance(record[key], int) and record[key] > 0 for key in ("pid", "pgid", "ppid"))
 assert record["start"] and record["command"]
+assert {key: record[key] for key in ("pid", "pgid", "start", "command")} == expected
 assert record["lease"] == sys.argv[2]
 assert record["lease_id"] == sys.argv[3]
 PY
