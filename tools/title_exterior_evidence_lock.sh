@@ -1042,6 +1042,7 @@ title_exterior_remove_barrier_entries_from_anchor() {
 	local anchor="$1" anchor_inode="$2" nonce="$3" temp="$4" marker="$5" uid="$6" expected_content="$7"
 	python3 - "$anchor" "$anchor_inode" "$nonce" "$temp" "$marker" "$uid" "$expected_content" <<'PY'
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -1065,8 +1066,20 @@ try:
             or a.st_nlink != 1 or ap.st_nlink != 1):
         raise SystemExit(125)
     fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
-    if len(fields) == 3 and fields[0] == "PENDING":
+    if not fields:
+        raise SystemExit(125)
+    if fields[0] == "PENDING":
         if fields[1] != nonce or fields[2] != Path(temp).name or marker:
+            raise SystemExit(125)
+        if len(fields) == 7:
+            expected_temp = tuple(int(part) for part in fields[3].split(":", 1))
+            expected_content = fields[4]
+            if (fields[5] != str(uid) or fields[6] != "1"
+                    or not re.fullmatch(r"[0-9]+:[0-9]+", fields[3])):
+                raise SystemExit(125)
+        elif len(fields) == 3:
+            expected_temp = None
+        else:
             raise SystemExit(125)
         temp_fd = -1
         try:
@@ -1075,6 +1088,8 @@ try:
             except FileNotFoundError:
                 temp_fd = -1
             if temp_fd >= 0:
+                if expected_temp is None:
+                    raise SystemExit(125)
                 temp_stat = os.fstat(temp_fd)
                 temp_path = os.stat(Path(temp).name, dir_fd=parent_fd, follow_symlinks=False)
                 content = os.pread(temp_fd, 4096).decode("ascii").rstrip("\n")
@@ -1082,10 +1097,18 @@ try:
                         or stat.S_IMODE(temp_stat.st_mode) != 0o600 or temp_stat.st_nlink != 1
                         or temp_path.st_nlink != 1
                         or (temp_stat.st_dev, temp_stat.st_ino) != (temp_path.st_dev, temp_path.st_ino)
-                        or content != expected_content):
+                        or (expected_temp is not None
+                            and ((temp_stat.st_dev, temp_stat.st_ino) != expected_temp
+                                 or content != expected_content))):
                     raise SystemExit(125)
-                os.unlink(Path(temp).name, dir_fd=parent_fd)
+            elif expected_temp is not None:
+                raise SystemExit(125)
+            else:
+                os.unlink(anchor_path.name, dir_fd=parent_fd)
                 os.fsync(parent_fd)
+                raise SystemExit(0)
+            os.unlink(Path(temp).name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
         finally:
             if temp_fd >= 0:
                 os.close(temp_fd)
@@ -1200,6 +1223,12 @@ try:
     os.write(fd, (content + "\n").encode("ascii"))
     os.fsync(fd)
     os.fsync(parent_fd)
+    fd_identity = f"{fd_stat.st_dev}:{fd_stat.st_ino}"
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    os.write(anchor_fd, f"PENDING\t{nonce}\t{path.name}\t{fd_identity}\t{content}\t{os.getuid()}\t1".encode("ascii"))
+    os.fsync(anchor_fd)
+    os.fsync(parent_fd)
     gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE", "")
     if gate_name:
         gate = Path(gate_name)
@@ -1226,7 +1255,7 @@ try:
     os.write(anchor_fd, f"READY\t{nonce}\t{path.name}\t{fd_stat.st_dev}:{fd_stat.st_ino}\t{content}\t{os.getuid()}\t1".encode("ascii"))
     os.fsync(anchor_fd)
     os.fsync(parent_fd)
-    print(f"{fd_stat.st_dev}:{fd_stat.st_ino}")
+    print(fd_identity)
 finally:
     if fd >= 0:
         os.close(fd)

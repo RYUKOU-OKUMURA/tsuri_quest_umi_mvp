@@ -322,7 +322,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
     }
 
     run_new_barrier_replacement() {
-        local case_root marker temp anchor gate gate_file child helper_rc anchor_inode nonce replacement_inode cleanup_rc
+        local case_root marker temp anchor gate gate_file child helper_rc anchor_inode nonce replacement_inode cleanup_rc temp_inode temp_content anchor_record
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_barrier.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_barrier.
         marker="$case_root/marker"; temp="$case_root/temp"; anchor="$temp.anchor"; gate="$case_root/gate"; gate_file="$case_root/gate-file"; : >"$gate"; : >"$gate_file"
@@ -331,9 +331,12 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$gate" \
             bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$gate_file" >"$case_root/out" 2>"$case_root/err" &
         child=$!; for _wait in $(seq 1 600); do [[ -s "$gate" ]] && break; sleep .02; done; helper_rc="$(<"$gate")"; [[ "$helper_rc" =~ ^[0-9]+$ ]] || return 125; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
-        anchor_inode="$(stat -f '%d:%i' "$anchor")"; nonce="$(awk -F '\t' 'NR==1 {print $2}' "$anchor")"; unlink "$temp"; : >"$temp"; chmod 600 "$temp"; replacement_inode="$(stat -f '%d:%i' "$temp")"
+        temp_inode="$(stat -f '%d:%i' "$temp")"; temp_content="$(<"$temp")"; anchor_inode="$(stat -f '%d:%i' "$anchor")"; anchor_record="$(<"$anchor")"
+        [[ "$anchor_record" == $'PENDING\t'* && "$(printf '%s' "$anchor_record" | awk -F '\t' '{print NF}')" == 7 ]] || return 125
+        [[ "$(printf '%s' "$anchor_record" | awk -F '\t' '{print $4}')" == "$temp_inode" && "$(printf '%s' "$anchor_record" | awk -F '\t' '{print $5}')" == "$temp_content" && "$(printf '%s' "$anchor_record" | awk -F '\t' '{print $7}')" == 1 ]] || return 125
+        nonce="$(awk -F '\t' 'NR==1 {print $2}' "$anchor")"; unlink "$temp"; : >"$temp"; chmod 600 "$temp"; replacement_inode="$(stat -f '%d:%i' "$temp")"
         set +e
-        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" bash -c 'source "$1"; title_exterior_barrier_marker_pending=1; title_exterior_barrier_marker_path="$2"; title_exterior_barrier_marker_tmp="$3"; title_exterior_barrier_marker_anchor="$4"; title_exterior_barrier_marker_anchor_inode="$5"; title_exterior_barrier_marker_nonce="$6"; title_exterior_cleanup_pending_barrier_marker' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$temp" "$anchor" "$anchor_inode" "$nonce" >/dev/null 2>"$case_root/cleanup.err"
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" bash -c 'source "$1"; title_exterior_barrier_marker_pending=1; title_exterior_barrier_marker_path="$2"; title_exterior_barrier_marker_tmp="$3"; title_exterior_barrier_marker_anchor="$4"; title_exterior_barrier_marker_anchor_inode="$5"; title_exterior_barrier_marker_nonce="$6"; title_exterior_barrier_marker_content="$7"; title_exterior_cleanup_pending_barrier_marker' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$temp" "$anchor" "$anchor_inode" "$nonce" "$temp_content" >/dev/null 2>"$case_root/cleanup.err"
         cleanup_rc=$?; set -e
         [[ "$cleanup_rc" == 125 && "$(stat -f '%d:%i' "$temp")" == "$replacement_inode" && -e "$anchor" && ! -e "$marker" ]] || return 125
         unlink "$temp"; unlink "$anchor"; unlink "$gate_file"; unlink "$case_root/out"; unlink "$case_root/err"; unlink "$case_root/cleanup.err"; rmdir "$case_root"
