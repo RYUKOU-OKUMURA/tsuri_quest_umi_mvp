@@ -739,10 +739,6 @@ def _signal_lease_holders(
                 # The verified group signal already covers this holder.  Do
                 # not send a second per-holder signal in the same phase.
                 continue
-            if coordinator is None:
-                current = _process_identity(holder.pid)
-                if current is not None and int(current["pgid"]) == covered_group_id:
-                    continue
         _signal_one_lease_holder(lease_configuration, holder, signum, signaled_keys)
     return holders
 
@@ -822,10 +818,6 @@ def _signal_secondary_holders(
             covered_pairs = coordinator.group_covered.get(signum, set()) if coordinator else set()
             if coordinator is not None and (holder.pid, holder.start) in covered_pairs:
                 continue
-            if coordinator is None:
-                current = _process_identity(holder.pid)
-                if current is not None and int(current["pgid"]) == covered_group_id:
-                    continue
         _signal_one_secondary_holder(secondary_configuration, holder, signum, signaled_keys)
     return holders
 
@@ -892,10 +884,9 @@ def _signal_verified_group_once(
         if current is None or current["start"] != saved_identity["start"] or current["pgid"] != str(process_group_id):
             raise OwnerLeaseError("saved group leader identity changed before signal")
     verified_members = _verified_group_members(process_group_id, saved_members, saved_identity)
-    if coordinator is not None:
-        coordinator.group_covered[signum] = {
-            (int(identity["pid"]), identity["start"]) for identity in verified_members
-        }
+    verified_pairs = {
+        (int(identity["pid"]), identity["start"]) for identity in verified_members
+    }
     if not verified_members:
         return True
 
@@ -906,11 +897,22 @@ def _signal_verified_group_once(
     try:
         os.killpg(process_group_id, signum)
     except ProcessLookupError:
-        return True
+        # The snapshot was not covered.  Re-enter through exact saved
+        # identities so a holder that moved out of the group is not skipped.
+        ledger.discard(process_group_id)
+        if coordinator is not None:
+            coordinator.group_covered.pop(signum, None)
+        for identity in verified_members:
+            _signal_saved_process(identity, signum, coordinator.phase_process_ledger(signum) if coordinator else None)
+        return False
     except PermissionError as error:
         raise OwnerLeaseError("saved process group could not be signaled") from error
     except OSError as error:
         raise OwnerLeaseError("saved process group signal failed") from error
+    if coordinator is not None:
+        # Coverage is a proof of a successful group syscall, never merely a
+        # pre-syscall observation.
+        coordinator.group_covered[signum] = verified_pairs
     return True
 
 
@@ -1046,26 +1048,44 @@ def _signal_reserved_group_once(
     ledger = coordinator.phase_group_ledger(signum) if coordinator is not None else set()
     if process_group_id in ledger:
         return True
+    current_group: int | None
     try:
         current_group = os.getpgid(process_group_id)
     except ProcessLookupError:
-        return True
-    if current_group != process_group_id:
+        # Darwin can hide an unreaped zombie leader from getpgid while the
+        # Popen-owned numeric PID=PGID still has live descendants.  Keep the
+        # capability and attempt killpg below.
+        current_group = None
+    if current_group is not None and current_group != process_group_id:
         raise OwnerLeaseError("reserved child PID/PGID boundary changed")
-    if coordinator is not None:
-        verified_members = _process_group_members(process_group_id)
-        coordinator.group_covered[signum] = {
+    verified_pairs: set[tuple[int, str]] | None = None
+    if coordinator is not None and current_group is not None:
+        try:
+            verified_members = _process_group_members(process_group_id)
+            verified_pairs = {
             (int(identity["pid"]), identity["start"]) for identity in verified_members
-        }
+            }
+        except OwnerLeaseError:
+            # Numeric emergency capability remains valid, but no frozen
+            # coverage proof exists, so all holder paths stay eligible.
+            verified_pairs = None
     ledger.add(process_group_id)
     try:
         os.killpg(process_group_id, signum)
     except ProcessLookupError:
-        return True
+        ledger.discard(process_group_id)
+        if coordinator is not None:
+            coordinator.group_covered.pop(signum, None)
+        return False
     except PermissionError as error:
         raise OwnerLeaseError("reserved child process group could not be signaled") from error
     except OSError as error:
         raise OwnerLeaseError("reserved child process group signal failed") from error
+    if coordinator is not None:
+        if verified_pairs is None:
+            coordinator.group_covered.pop(signum, None)
+        else:
+            coordinator.group_covered[signum] = verified_pairs
     return True
 
 
