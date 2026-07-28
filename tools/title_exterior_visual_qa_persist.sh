@@ -641,16 +641,17 @@ snapshot_basic_identity_is_owned() {
 # managed outer runner; the child's own start/command/group identity is the
 # only live-process proof required in that case.
 snapshot_saved_chain_reaches_root() {
-	local index="$1" current_index="$1" parent parent_index depth=0
-	[[ "${managed_snapshot_pids[0]:-}" == "$managed_child_pid" ]] || return 1
-	while [[ "$current_index" =~ ^[0-9]+$ && "$current_index" != "0" && "$depth" -lt 64 ]]; do
+	local index="$1" current_index="$1" parent parent_index root_index depth=0
+	root_index="$(snapshot_index_for_pid "$managed_child_pid" || true)"
+	[[ "$root_index" =~ ^[0-9]+$ ]] || return 1
+	while [[ "$current_index" =~ ^[0-9]+$ && "$current_index" != "$root_index" && "$depth" -lt 64 ]]; do
 		parent="${managed_snapshot_ppids[$current_index]}"
 		parent_index="$(snapshot_index_for_pid "$parent" || true)"
 		[[ "$parent_index" =~ ^[0-9]+$ ]] || return 1
 		current_index="$parent_index"
 		depth=$((depth + 1))
 	done
-	[[ "$current_index" == "0" ]]
+	[[ "$current_index" == "$root_index" ]]
 }
 
 # When the saved parent is still the current parent, verify its current
@@ -663,7 +664,7 @@ snapshot_current_chain_is_owned() {
 	[[ "$depth" -lt 64 ]] || return 1
 	pid="${managed_snapshot_pids[$index]}"
 	snapshot_basic_identity_is_owned "$index" || return 1
-	if [[ "$index" == "0" ]]; then
+	if [[ "$pid" == "$managed_child_pid" ]]; then
 		root_parent="$(process_parent_id "$pid")"
 		[[ "$root_parent" == "${managed_snapshot_ppids[$index]}" && "$root_parent" == "$$" ]]
 		return
@@ -698,7 +699,7 @@ snapshot_process_identity_is_owned() {
 	snapshot_basic_identity_is_owned "$index" || return 1
 	current_parent="$(process_parent_id "$pid")"
 	expected_parent="${managed_snapshot_ppids[$index]}"
-	if [[ "$index" == "0" ]]; then
+	if [[ "$pid" == "$managed_child_pid" ]]; then
 		if [[ "$managed_direct_root_fixture" == "1" ]]; then
 			[[ "$current_parent" == "$expected_parent" ]]
 		else
@@ -892,18 +893,16 @@ terminate_managed_child() {
 		clear_managed_child_state
 		return 0
 	fi
-	if [[ "${TSURI_TITLE_EXTERIOR_TEST_FORCE_IDENTITY_MISMATCH:-0}" == "1" && "${#managed_snapshot_starts[@]}" -gt 0 ]]; then
-		managed_snapshot_starts[0]="forced-unverified-start-identity"
+	if [[ "${TSURI_TITLE_EXTERIOR_TEST_FORCE_IDENTITY_MISMATCH:-0}" == "1" ]]; then
+		managed_child_start="forced-unverified-start-identity"
 	fi
 	if [[ -n "$managed_child_pid" ]]; then
-		if managed_process_identity_state 0; then
+		if managed_runner_identity_matches "$managed_child_pid"; then
 			kill -TERM "$managed_child_pid" 2>/dev/null || true
+		elif managed_runner_live "$managed_child_pid"; then
+			echo "persist cleanup found a live outer runner with an unverifiable identity; preserving recovery state" >&2
+			return 1
 		else
-			state=$?
-			if [[ "$state" == "2" ]]; then
-				echo "persist cleanup found a live outer runner with an unverifiable identity; preserving recovery state" >&2
-				return 1
-			fi
 			echo "persist cleanup skipped TERM for an unverified or already-exited outer runner" >&2
 		fi
 	fi
@@ -1988,6 +1987,70 @@ persist_signal() {
 trap 'persist_signal HUP' HUP
 trap 'persist_signal INT' INT
 trap 'persist_signal TERM' TERM
+
+# Contract-only persist cleanup negative: a lease holder may occupy snapshot
+# index 0, but it must never authorize a signal to a mismatched runner PID.
+if [[ "${1:-}" == "--runner-lease-index0-negative" ]]; then
+	runner_lease_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_runner_lease_index0.XXXXXX)"
+	runner_lease_focus_path="$runner_lease_focus_root/owner.lease"
+	runner_lease_focus_runner=""
+	runner_lease_focus_holder=""
+	cleanup_runner_lease_index0_focus() {
+		local status="$?"
+		trap - EXIT HUP INT TERM
+		if [[ -n "$runner_lease_focus_runner" ]] && managed_runner_live "$runner_lease_focus_runner" && [[ -n "${runner_lease_focus_runner_start:-}" ]] && [[ "$(process_start_identity "$runner_lease_focus_runner")" == "$runner_lease_focus_runner_start" ]]; then
+			kill -KILL "$runner_lease_focus_runner" 2>/dev/null || true
+			wait "$runner_lease_focus_runner" 2>/dev/null || true
+		fi
+		if [[ -n "$runner_lease_focus_holder" ]] && kill -0 "$runner_lease_focus_holder" 2>/dev/null && [[ "$(process_start_identity "$runner_lease_focus_holder")" == "${runner_lease_focus_holder_start:-}" ]]; then
+			kill -KILL "$runner_lease_focus_holder" 2>/dev/null || true
+			wait "$runner_lease_focus_holder" 2>/dev/null || true
+		fi
+		exec 9<&- 2>/dev/null || true
+		[[ -d "$runner_lease_focus_root" && ! -L "$runner_lease_focus_root" ]] && find "$runner_lease_focus_root" -depth -delete
+		exit "$status"
+	}
+	trap cleanup_runner_lease_index0_focus EXIT HUP INT TERM
+	create_managed_lease "$runner_lease_focus_path" || exit 125
+	managed_lease_path="$runner_lease_focus_path"
+	exec 9<"$managed_lease_path"
+	/bin/sleep 60 &
+	runner_lease_focus_holder=$!
+	runner_lease_focus_holder_start="$(process_start_identity "$runner_lease_focus_holder")"
+	/bin/sleep 60 &
+	runner_lease_focus_runner=$!
+	runner_lease_focus_runner_start="$(process_start_identity "$runner_lease_focus_runner")"
+	managed_child_pid="$runner_lease_focus_runner"
+	managed_child_start="$runner_lease_focus_runner_start"
+	managed_child_parent="$(process_parent_id "$runner_lease_focus_runner")"
+	managed_child_group="$(process_group_id "$runner_lease_focus_runner")"
+	managed_child_command="$(process_command_identity "$runner_lease_focus_runner")"
+	managed_lease_holder_pids="$(scan_managed_lease_holders)"
+	collect_managed_lease_processes || exit 125
+	[[ "${managed_snapshot_pids[0]:-}" == "$runner_lease_focus_holder" ]] || {
+		echo "runner lease index-0 fixture did not place the lease holder first" >&2
+		exit 125
+	}
+	managed_child_start="forced-runner-start-reuse"
+	set +e
+	terminate_managed_child
+	runner_lease_cleanup_status=$?
+	set -e
+	[[ "$runner_lease_cleanup_status" == "1" ]] || {
+		echo "runner identity mismatch unexpectedly permitted cleanup: $runner_lease_cleanup_status" >&2
+		exit 125
+	}
+	managed_runner_live "$runner_lease_focus_runner" || {
+		echo "runner identity mismatch killed or reaped the runner" >&2
+		exit 125
+	}
+	kill -0 "$runner_lease_focus_holder" 2>/dev/null || {
+		echo "runner identity mismatch signaled the lease holder" >&2
+		exit 125
+	}
+	echo "title_exterior_visual_qa_persist: lease index-0 runner identity refused signal pass rc=1"
+	exit 0
+fi
 
 # Contract-only direct-runner identity negative. Every saved identity field is
 # checked fail-closed; only after restoring the complete saved identity may the
