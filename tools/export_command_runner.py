@@ -149,7 +149,16 @@ def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
             if len(uid_values) < 2 or any(int(value) != os.getuid() for value in uid_values[:2]):
                 continue
             fd_path = f"{process_root}/fd/{OWNER_LEASE_FD}"
-            if os.readlink(fd_path) != lease_path:
+            try:
+                fd_target = os.readlink(fd_path)
+            except FileNotFoundError:
+                # A live process without FD 9 is simply not a holder. Only a
+                # disappearing /proc entry is scan churn; do not turn every
+                # ordinary close_fds process into rc125.
+                if _candidate_churn(pid):
+                    continue
+                continue
+            if fd_target != lease_path:
                 continue
             fd_stat = os.stat(fd_path, follow_symlinks=True)
             if (
