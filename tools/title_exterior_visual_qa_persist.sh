@@ -1186,7 +1186,6 @@ PY
 		managed_snapshot_starts=()
 		managed_snapshot_commands=()
 		managed_snapshot_lease_derived=()
-		managed_snapshot_lease_derived=()
 		if [[ -n "$managed_child_log" && -e "$managed_child_log" ]]; then
 			unlink "$managed_child_log"
 		fi
@@ -1195,12 +1194,6 @@ PY
 			unlink "$managed_handoff_record"
 		fi
 		managed_handoff_record=""
-		if [[ -n "$managed_lease_path" && -e "$managed_lease_path" && ! -L "$managed_lease_path" ]]; then
-			unlink "$managed_lease_path"
-		fi
-		managed_lease_path=""
-		managed_lease_identity=""
-		managed_lease_holder_pids=""
 		if [[ -n "$managed_lease_path" && -e "$managed_lease_path" && ! -L "$managed_lease_path" ]]; then
 			unlink "$managed_lease_path"
 		fi
@@ -1234,6 +1227,7 @@ from pathlib import Path
 ready_path = Path(sys.argv[1])
 pid_path = Path(sys.argv[2])
 if os.fork():
+    time.sleep(0.6)
     raise SystemExit(0)
 os.setsid()
 if os.fork():
@@ -1269,7 +1263,6 @@ PY
 	set +e
 	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$production_focus_root" \
 	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=5 \
-	TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD="$production_focus_root/child-log-record" \
 	run_managed python3 "$production_focus_script" "$production_focus_ready" "$production_focus_pid"
 	production_focus_status=$?
 	set -e
