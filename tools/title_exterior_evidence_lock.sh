@@ -76,58 +76,21 @@ title_exterior_prepare_barrier_marker() {
 
 title_exterior_remove_barrier_marker() {
 	local marker="$1"
-	python3 - "$marker" "$title_exterior_barrier_marker_inode" "$title_exterior_barrier_marker_owner" "$title_exterior_barrier_marker_content" <<'PY'
-import os
-import pwd
+	local expected_uid helper_path
+	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
+	expected_uid="$(id -u "$title_exterior_barrier_marker_owner" 2>/dev/null || true)"
+	[[ "$expected_uid" =~ ^[0-9]+$ ]] || return 1
+	python3 - "$helper_path" "$marker" "$title_exterior_barrier_marker_inode" "$expected_uid" "$title_exterior_barrier_marker_content" <<'PY'
+import importlib.util
+import pathlib
 import sys
 
-path, expected_dev_inode, expected_owner, expected_content = sys.argv[1:]
-parent, name = os.path.split(path)
-directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-try:
-    directory_fd = os.open(parent, directory_flags)
-    quarantine_dir = f".{name}.owned.{os.getpid()}"
-    os.mkdir(os.path.join(parent, quarantine_dir), 0o700)
-    try:
-        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        file_fd = os.open(name, file_flags, dir_fd=directory_fd)
-        try:
-            stat_result = os.fstat(file_fd)
-            content = os.read(file_fd, 1 << 20)
-        finally:
-            os.close(file_fd)
-        expected_bytes = (expected_content + "\n").encode()
-        if (f"{stat_result.st_dev}:{stat_result.st_ino}" != expected_dev_inode
-                or pwd.getpwuid(stat_result.st_uid).pw_name != expected_owner
-                or content != expected_bytes):
-            raise RuntimeError("barrier marker identity/content mismatch")
-        quarantine_fd = os.open(os.path.join(parent, quarantine_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=directory_fd)
-        try:
-            os.rename(name, "marker", src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
-            moved_fd = os.open("marker", file_flags, dir_fd=quarantine_fd)
-            try:
-                moved = os.fstat(moved_fd)
-                moved_content = os.read(moved_fd, 1 << 20)
-            finally:
-                os.close(moved_fd)
-            if (f"{moved.st_dev}:{moved.st_ino}" != expected_dev_inode
-                    or pwd.getpwuid(moved.st_uid).pw_name != expected_owner
-                    or moved_content != expected_bytes):
-                raise RuntimeError("barrier marker quarantine identity/content mismatch")
-            os.unlink("marker", dir_fd=quarantine_fd)
-        finally:
-            os.close(quarantine_fd)
-        os.rmdir(os.path.join(parent, quarantine_dir))
-    except Exception:
-        # Keep the quarantined inode for recovery when a concurrent replacement
-        # was detected. The unrelated entry at the original name is never
-        # unlinked by this cleanup.
-        raise
-    finally:
-        os.close(directory_fd)
-except (OSError, RuntimeError) as error:
-    print(f"safe barrier marker cleanup refused: {error}", file=sys.stderr)
-    raise SystemExit(1)
+helper_path, marker, expected_inode, expected_uid, expected_content = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", helper_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+module.safe_remove_marker(pathlib.Path(marker), expected_inode, int(expected_uid), (expected_content + "\n").encode())
 PY
 }
 

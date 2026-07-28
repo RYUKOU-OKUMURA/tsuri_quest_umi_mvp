@@ -522,10 +522,17 @@ collect_managed_late_descendants() {
 }
 
 process_descends_from_managed_child() {
-	local pid="$1" current="$1" parent depth=0
+	local pid="$1" current="$1" parent current_index depth=0
 	[[ "$current" =~ ^[0-9]+$ && "$managed_child_pid" =~ ^[0-9]+$ ]] || return 1
 	while [[ "$current" =~ ^[0-9]+$ && "$depth" -lt 64 ]]; do
-		[[ "$current" == "$managed_child_pid" ]] && return 0
+		current_index="$(snapshot_index_for_pid "$current" || true)"
+		if [[ "$current_index" =~ ^[0-9]+$ ]]; then
+			# Every saved node in the live chain must still match its saved
+			# start, PGID, PPID and command.  A numeric PPID chain alone is not
+			# an ownership proof after PID reuse or executable replacement.
+			snapshot_basic_identity_is_owned "$current_index" || return 1
+			[[ "$current" == "$managed_child_pid" ]] && return 0
+		fi
 		parent="$(process_parent_id "$current")"
 		[[ "$parent" =~ ^[0-9]+$ && "$parent" != "$current" && "$parent" != "1" ]] || return 1
 		current="$parent"
@@ -553,11 +560,7 @@ snapshot_basic_identity_is_owned() {
 	current_command="$(process_command_identity "$pid")"
 	expected_group="${managed_snapshot_pgids[$index]}"
 	[[ -n "$current_start" && "$current_start" == "${managed_snapshot_starts[$index]}" ]] || return 1
-	# An owned supervisor may exec from its shell/python launcher into Godot or
-	# another settled executable. PID start time, process group, and ancestry
-	# remain the ownership proof; command is retained as the expected pre-exec
-	# diagnostic and must merely remain observable during the transition.
-	[[ -n "$current_command" ]] || return 1
+	[[ -n "$current_command" && "$current_command" == "${managed_snapshot_commands[$index]}" ]] || return 1
 	[[ "$current_group" == "$expected_group" ]] || return 1
 }
 

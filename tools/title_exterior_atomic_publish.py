@@ -51,6 +51,26 @@ def _has_symlink_component(path: Path) -> bool:
     return False
 
 
+def _create_fixture_marker(path: Path, content: bytes = b"ready\n") -> None:
+    parent = path.parent
+    if (
+        path.name != "critical-ready"
+        or parent.resolve(strict=True) != parent
+        or parent.parent != Path("/private/tmp")
+        or not parent.name.startswith("tsuri_title_")
+        or os.stat(parent, follow_symlinks=False).st_uid != os.getuid()
+        or path.exists()
+        or path.is_symlink()
+    ):
+        raise LockBoundaryError("atomic critical ready marker is not an owned fresh fixture path")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, content)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _open_stable_mutex(mutex_path: Path) -> int:
     """Open the never-unlinked companion mutex without following symlinks."""
 
@@ -247,6 +267,7 @@ def atomic_replace(
     gate: Path | None = None,
     mutex_path: Path | None = None,
     critical_gate: Path | None = None,
+    critical_ready: Path | None = None,
     timeout_seconds: float = 30.0,
 ) -> None:
     if source.is_symlink() or not source.is_file():
@@ -308,6 +329,8 @@ def atomic_replace(
                 or os.stat(gate_parent, follow_symlinks=False).st_uid != os.getuid()
             ):
                 raise LockBoundaryError("atomic critical gate is not an owned fixture file")
+            if critical_ready is not None:
+                _create_fixture_marker(critical_ready)
             # This hook is test-only and is deliberately inside the shared
             # companion mutex.  A competing acquire/release cannot cross this
             # point until the gate is released, which proves that the final
@@ -351,7 +374,38 @@ def safe_remove_marker(
         raise LockBoundaryError("barrier marker must use a simple basename")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
-    quarantine_name = f".{name}.owned.{os.getpid()}"
+    quarantine_name = f".{name}.owned.{os.getpid()}.{secrets.token_hex(8)}"
+
+    def read_marker(fd: int) -> tuple[os.stat_result, bytes]:
+        result = os.fstat(fd)
+        content = bytearray()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            content.extend(chunk)
+        return result, bytes(content)
+
+    def matches(result: os.stat_result, content: bytes) -> bool:
+        return (
+            f"{result.st_dev}:{result.st_ino}" == expected_dev_inode
+            and result.st_uid == expected_uid
+            and content == expected_content
+        )
+
+    def restore_quarantined_marker(parent_fd: int, quarantine_fd: int) -> None:
+        try:
+            existing_fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+        except FileNotFoundError:
+            try:
+                os.link("marker", name, src_dir_fd=quarantine_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+                os.unlink("marker", dir_fd=quarantine_fd)
+                return
+            except FileExistsError as error:
+                raise LockBoundaryError("barrier marker replacement occupied original name") from error
+        else:
+            os.close(existing_fd)
+            raise LockBoundaryError("barrier marker replacement occupied original name")
     try:
         os.mkdir(quarantine_name, 0o700, dir_fd=parent_fd)
         quarantine_fd = os.open(
@@ -362,36 +416,27 @@ def safe_remove_marker(
         try:
             marker_fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
             try:
-                marker_stat = os.fstat(marker_fd)
-                content = b""
-                while True:
-                    chunk = os.read(marker_fd, 65536)
-                    if not chunk:
-                        break
-                    content += chunk
-                if (
-                    f"{marker_stat.st_dev}:{marker_stat.st_ino}" != expected_dev_inode
-                    or marker_stat.st_uid != expected_uid
-                    or content != expected_content
-                ):
+                marker_stat, content = read_marker(marker_fd)
+                if not matches(marker_stat, content):
                     raise LockBoundaryError("barrier marker identity/content changed")
+            finally:
+                os.close(marker_fd)
+            # Re-open and revalidate immediately before rename.  The rename
+            # itself is the capture boundary; a replacement is quarantined and
+            # never blindly unlinked if it wins the name-swap race.
+            marker_fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            try:
+                marker_stat, content = read_marker(marker_fd)
+                if not matches(marker_stat, content):
+                    raise LockBoundaryError("barrier marker changed immediately before quarantine")
             finally:
                 os.close(marker_fd)
             os.rename(name, "marker", src_dir_fd=parent_fd, dst_dir_fd=quarantine_fd)
             moved_fd = os.open("marker", os.O_RDONLY | nofollow, dir_fd=quarantine_fd)
             try:
-                moved_stat = os.fstat(moved_fd)
-                moved_content = b""
-                while True:
-                    chunk = os.read(moved_fd, 65536)
-                    if not chunk:
-                        break
-                    moved_content += chunk
-                if (
-                    f"{moved_stat.st_dev}:{moved_stat.st_ino}" != expected_dev_inode
-                    or moved_stat.st_uid != expected_uid
-                    or moved_content != expected_content
-                ):
+                moved_stat, moved_content = read_marker(moved_fd)
+                if not matches(moved_stat, moved_content):
+                    restore_quarantined_marker(parent_fd, quarantine_fd)
                     raise LockBoundaryError("barrier marker quarantine identity/content changed")
             finally:
                 os.close(moved_fd)
@@ -466,6 +511,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-token-inode")
     parser.add_argument("--gate", type=Path)
     parser.add_argument("--critical-gate", type=Path)
+    parser.add_argument("--critical-ready", type=Path)
     parser.add_argument("--mutex-path", type=Path)
     parser.add_argument("--owner-pid")
     return parser
@@ -504,6 +550,7 @@ def main() -> int:
             args.gate,
             mutex_path,
             args.critical_gate,
+            args.critical_ready,
         )
         return 0
     if any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
