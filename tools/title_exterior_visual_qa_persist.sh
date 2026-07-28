@@ -53,6 +53,8 @@ managed_test_emergency_holder_kill_record=""
 managed_test_reservation_holder_ready=""
 managed_test_emergency_runner_attempts=""
 managed_test_emergency_holder_attempts=""
+managed_test_clear_delete_failure=0
+managed_test_clear_delete_observed=""
 restore_barrier_marker_created=0
 restore_barrier_marker_inode=""
 restore_barrier_marker_owner=""
@@ -827,17 +829,31 @@ managed_process_tree_alive() {
 }
 
 clear_managed_child_state() {
-	if [[ -n "$managed_child_log" && -e "$managed_child_log" && ! -L "$managed_child_log" ]]; then
-		unlink "$managed_child_log"
+	if [[ -n "$managed_child_log" && ( -e "$managed_child_log" || -L "$managed_child_log" ) ]]; then
+		[[ ! -L "$managed_child_log" ]] || return 1
+		unlink "$managed_child_log" || return 1
+		[[ ! -e "$managed_child_log" && ! -L "$managed_child_log" ]] || return 1
+		if [[ "$managed_test_clear_delete_failure" == "1" ]]; then
+			if [[ -n "$managed_test_clear_delete_observed" ]]; then
+				write_owned_fixture_file "$managed_test_clear_delete_observed" "injected-delete-failure" || return 1
+			fi
+			return 1
+		fi
 	fi
-	if [[ -n "$managed_handoff_record" && -e "$managed_handoff_record" && ! -L "$managed_handoff_record" ]]; then
-		unlink "$managed_handoff_record"
+	if [[ -n "$managed_handoff_record" && ( -e "$managed_handoff_record" || -L "$managed_handoff_record" ) ]]; then
+		[[ ! -L "$managed_handoff_record" ]] || return 1
+		unlink "$managed_handoff_record" || return 1
+		[[ ! -e "$managed_handoff_record" && ! -L "$managed_handoff_record" ]] || return 1
 	fi
-	if [[ -n "$managed_lease_path" && -e "$managed_lease_path" && ! -L "$managed_lease_path" ]]; then
-		unlink "$managed_lease_path"
+	if [[ -n "$managed_lease_path" && ( -e "$managed_lease_path" || -L "$managed_lease_path" ) ]]; then
+		[[ ! -L "$managed_lease_path" ]] || return 1
+		unlink "$managed_lease_path" || return 1
+		[[ ! -e "$managed_lease_path" && ! -L "$managed_lease_path" ]] || return 1
 	fi
-	if [[ -n "$managed_handoff_root" && -d "$managed_handoff_root" && ! -L "$managed_handoff_root" ]]; then
-		find "$managed_handoff_root" -depth -delete
+	if [[ -n "$managed_handoff_root" && ( -e "$managed_handoff_root" || -L "$managed_handoff_root" ) ]]; then
+		[[ -d "$managed_handoff_root" && ! -L "$managed_handoff_root" ]] || return 1
+		find "$managed_handoff_root" -depth -delete || return 1
+		[[ ! -e "$managed_handoff_root" && ! -L "$managed_handoff_root" ]] || return 1
 	fi
 	managed_child_pid=""
 	managed_child_start=""
@@ -1169,7 +1185,7 @@ terminate_managed_child() {
 				echo "persist cleanup has no verified process snapshot after runner failure; preserving recovery state" >&2
 				return 1
 			fi
-			clear_managed_child_state
+			clear_managed_child_state || return 1
 			return 0
 		fi
 		if managed_runner_identity_state "$managed_child_pid"; then
@@ -1197,7 +1213,7 @@ terminate_managed_child() {
 						return 1
 					}
 				fi
-				clear_managed_child_state
+				clear_managed_child_state || return 1
 				return 0
 				;;
 			*)
@@ -1270,7 +1286,7 @@ terminate_managed_child() {
 		echo "persist cleanup could not reap all verified owned processes" >&2
 		return 1
 	fi
-	clear_managed_child_state
+	clear_managed_child_state || return 1
 }
 
 run_managed() {
@@ -1622,24 +1638,106 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		done
 		return 1
 	}
+	focus_stop_case_wrapper() {
+		local pid="$1" saved_start="$2" saved_parent="$3" reaped="${4:-0}"
+		local current_start current_parent state
+		[[ "$reaped" == "1" ]] && return 0
+		[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+		kill -0 "$pid" 2>/dev/null || return 0
+		current_start="$(process_start_identity "$pid")"
+		current_parent="$(process_parent_id "$pid")"
+		[[ -n "$current_start" && "$current_start" == "$saved_start" && "$current_parent" == "$saved_parent" ]] || return 1
+		kill -TERM "$pid" 2>/dev/null || true
+		for _focus_wrapper_term_attempt in $(seq 1 40); do
+			kill -0 "$pid" 2>/dev/null || return 0
+			state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+			[[ "$state" == Z* ]] && return 0
+			sleep 0.05
+		done
+		if kill -0 "$pid" 2>/dev/null; then
+			state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+			[[ "$state" == Z* ]] && return 0
+			current_start="$(process_start_identity "$pid")"
+			current_parent="$(process_parent_id "$pid")"
+			[[ -n "$current_start" && "$current_start" == "$saved_start" && "$current_parent" == "$saved_parent" ]] || return 1
+			kill -KILL "$pid" 2>/dev/null || true
+		fi
+		for _focus_wrapper_kill_attempt in $(seq 1 120); do
+			kill -0 "$pid" 2>/dev/null || return 0
+			state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+			[[ "$state" == Z* ]] && return 0
+			sleep 0.05
+		done
+		return 1
+	}
 	focus_cleanup_case_recorded_processes() {
-		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid cleanup_status=0
 		for role in holder target runner; do
 			pid_file="$case_dir/$role.pid"
 			identity_file="$case_dir/$role.identity"
 			if [[ -s "$pid_file" ]]; then
 				pid="$(<"$pid_file")"
-				[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+				[[ "$pid" =~ ^[0-9]+$ ]] || { cleanup_status=1; continue; }
 				if [[ -s "$identity_file" && "$(<"$identity_file")" != "pending" ]]; then
-					focus_signal_recorded_identity "$identity_file" || return 1
+					focus_signal_recorded_identity "$identity_file" || cleanup_status=1
 				elif kill -0 "$pid" 2>/dev/null; then
 					# A live PID without a saved identity is never signalable. Preserve
 					# the exact owned root for diagnosis instead of guessing ownership.
-					return 1
+					cleanup_status=1
 				fi
 			fi
 		done
-		return 0
+		return "$cleanup_status"
+	}
+	focus_cleanup_case_handoff() {
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" marker handoff_root child remaining
+		if [[ ! -e "$case_dir" ]]; then
+			return 0
+		fi
+		[[ -d "$case_dir" && ! -L "$case_dir" ]] || return 1
+		marker="$case_dir/handoff.root"
+		[[ -e "$marker" && ! -L "$marker" && -s "$marker" ]] || return 1
+		handoff_root="$(<"$marker")"
+		[[ -n "$handoff_root" && "$handoff_root" != "pending" ]] || return 1
+		if [[ ! -e "$handoff_root" ]]; then
+			return 0
+		fi
+		validate_owned_fixture_root "$handoff_root" || return 1
+		for child in owner.lease handoff.json; do
+			if [[ -e "$handoff_root/$child" ]]; then
+				[[ ! -L "$handoff_root/$child" && -f "$handoff_root/$child" ]] || return 1
+				[[ "$(stat -f '%Su' "$handoff_root/$child" 2>/dev/null || true)" == "$(id -un)" ]] || return 1
+				unlink "$handoff_root/$child" || return 1
+			fi
+		done
+		remaining="$(find "$handoff_root" -mindepth 1 -print -quit 2>/dev/null)" || return 1
+		[[ -z "$remaining" ]] || return 1
+		rmdir "$handoff_root" || return 1
+		[[ ! -e "$handoff_root" ]]
+	}
+	focus_cleanup_case_child_logs() {
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" child_log
+		[[ -d "$case_dir" && ! -L "$case_dir" ]] || return 0
+		for child_log in "$case_dir"/tsuri_title_exterior_visual_qa_persist_child.*; do
+			[[ -e "$child_log" ]] || continue
+			[[ -f "$child_log" && ! -L "$child_log" ]] || return 1
+			unlink "$child_log" || return 1
+			[[ ! -e "$child_log" && ! -L "$child_log" ]] || return 1
+		done
+	}
+	focus_cleanup_case_resources() {
+		local case_key="$1" case_pid="$2" case_start="$3" case_parent="$4" wrapper_reaped="${5:-0}" cleanup_status=0 wrapper_state
+		focus_stop_case_wrapper "$case_pid" "$case_start" "$case_parent" "$wrapper_reaped" || cleanup_status=1
+		if [[ "$wrapper_reaped" != "1" ]]; then
+			wrapper_state="$(ps -o stat= -p "$case_pid" 2>/dev/null | tr -d ' ' || true)"
+			if ! kill -0 "$case_pid" 2>/dev/null || [[ "$wrapper_state" == Z* ]]; then
+				wait "$case_pid" 2>/dev/null || true
+			fi
+		fi
+		focus_cleanup_case_recorded_processes "$case_key" || cleanup_status=1
+		focus_cleanup_case_handoff "$case_key" || cleanup_status=1
+		focus_cleanup_case_child_logs "$case_key" || cleanup_status=1
+		return "$cleanup_status"
 	}
 	focus_assert_case_processes_gone() {
 		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid saved_start saved_group current_start current_group
@@ -1667,22 +1765,26 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		write_owned_fixture_file "$trace_path" "${trace_value}$(date +%s)|$phase"
 	}
 	focus_finish_case() {
-		local case_key="$1" case_status="$2" expected_status="$3"
+		local case_key="$1" case_status="$2" expected_status="$3" case_pid="$4" case_start="$5" case_parent="$6"
 		if [[ "$case_status" == "$expected_status" ]] && focus_assert_case_processes_gone "$case_key"; then
+			focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 1 || return 125
 			return "$case_status"
 		fi
-		focus_cleanup_case_recorded_processes "$case_key" || return 125
+		focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 1 || return 125
 		focus_assert_case_processes_gone "$case_key" || return 125
 		[[ "$case_status" == "$expected_status" ]] && return "$case_status"
 		return 125
 	}
 	run_outer_identity_case_bounded() {
-		local case_name="$1" case_key case_record case_log expected_status
-		local case_pid case_start case_parent case_state current_start current_parent case_status=125 finish_status
+		local case_name="$1" case_key case_record case_log expected_status case_attempts=240
+		local case_pid case_start case_parent case_state current_start current_parent case_status=125 finish_status bookkeeping_status=0
 		case "$case_name" in
 			--outer-runner-identity-exec-case) case_key=exec; expected_status=143;;
 			--outer-runner-empty-snapshot-case) case_key=empty; expected_status=143;;
 			--outer-runner-reservation-failure-case) case_key=reservation; expected_status=0;;
+			--outer-runner-bookkeeping-failure-case) case_key=bookkeeping; expected_status=125;;
+			--outer-runner-timeout-case) case_key=timeout; expected_status=125; case_attempts=240;;
+			--outer-runner-cleanup-delete-failure-case) case_key=delete-failure; expected_status=0;;
 			*) return 125;;
 		esac
 		case_record="$outer_identity_focus_root/$case_key.wrapper.pid"
@@ -1690,25 +1792,37 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		create_owned_fixture_file "$outer_identity_focus_root/$case_key.parent.trace" "start" || return 125
 		TSURI_TITLE_EXTERIOR_FOCUS_ROOT="$outer_identity_focus_root" bash "$0" "$case_name" >"$case_log" 2>&1 &
 		case_pid=$!
-		focus_write_case_trace "$case_key" "spawned:$case_pid" || return 125
-		create_owned_fixture_file "$case_record" "$case_pid" || {
-			wait "$case_pid" 2>/dev/null || true
-			return 125
-		}
 		case_start="$(process_start_identity "$case_pid")"
 		case_parent="$(process_parent_id "$case_pid")"
+		focus_write_case_trace "$case_key" "spawned:$case_pid" || bookkeeping_status=1
+		create_owned_fixture_file "$case_record" "$case_pid" || bookkeeping_status=1
 		if [[ -z "$case_start" || "$case_parent" != "$$" ]]; then
 			focus_write_case_trace "$case_key" "wrapper-identity-failed" || true
-			wait "$case_pid" 2>/dev/null || true
+			bookkeeping_status=1
+		else
+			focus_write_case_trace "$case_key" "wrapper-identity:$case_start:$case_parent" || bookkeeping_status=1
+		fi
+		[[ "$case_key" == "bookkeeping" ]] && bookkeeping_status=1
+		if [[ "$bookkeeping_status" != "0" ]]; then
+			focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 0 || true
 			return 125
 		fi
-		focus_write_case_trace "$case_key" "wrapper-identity:$case_start:$case_parent" || return 125
-		for _case_attempt in $(seq 1 240); do
+		if [[ "$case_key" == "timeout" ]]; then
+			for _timeout_ready_attempt in $(seq 1 120); do
+				[[ -s "$outer_identity_focus_root/timeout.ready" ]] && break
+				sleep 0.05
+			done
+			[[ -s "$outer_identity_focus_root/timeout.ready" ]] || {
+				focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 0 || true
+				return 125
+			}
+		fi
+		for _case_attempt in $(seq 1 "$case_attempts"); do
 			if ! kill -0 "$case_pid" 2>/dev/null; then
 				wait "$case_pid" 2>/dev/null
 				case_status=$?
 				focus_write_case_trace "$case_key" "wrapper-gone:$case_status" || true
-				focus_finish_case "$case_key" "$case_status" "$expected_status"
+				focus_finish_case "$case_key" "$case_status" "$expected_status" "$case_pid" "$case_start" "$case_parent"
 				finish_status=$?
 				focus_write_case_trace "$case_key" "finish:$finish_status" || true
 				return "$finish_status"
@@ -1718,7 +1832,7 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 				wait "$case_pid" 2>/dev/null
 				case_status=$?
 				focus_write_case_trace "$case_key" "wrapper-zombie:$case_status" || true
-				focus_finish_case "$case_key" "$case_status" "$expected_status"
+				focus_finish_case "$case_key" "$case_status" "$expected_status" "$case_pid" "$case_start" "$case_parent"
 				finish_status=$?
 				focus_write_case_trace "$case_key" "finish:$finish_status" || true
 				return "$finish_status"
@@ -1730,40 +1844,23 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		# separately below; a case wrapper alone is not an ownership boundary for
 		# those descendants.
 		focus_write_case_trace "$case_key" "case-timeout" || true
-		current_start="$(process_start_identity "$case_pid")"
-		current_parent="$(process_parent_id "$case_pid")"
-		if [[ "$current_start" == "$case_start" && "$current_parent" == "$$" ]]; then
-			kill -TERM "$case_pid" 2>/dev/null || true
-			for _case_term_attempt in $(seq 1 120); do
-				kill -0 "$case_pid" 2>/dev/null || break
-				case_state="$(ps -o stat= -p "$case_pid" 2>/dev/null | tr -d ' ' || true)"
-				[[ "$case_state" == Z* ]] && break
-				sleep 0.05
-			done
-			if kill -0 "$case_pid" 2>/dev/null; then
-				current_start="$(process_start_identity "$case_pid")"
-				current_parent="$(process_parent_id "$case_pid")"
-				if [[ "$current_start" == "$case_start" && "$current_parent" == "$$" ]]; then
-					kill -KILL "$case_pid" 2>/dev/null || true
-				fi
-			fi
-		fi
-		wait "$case_pid" 2>/dev/null || true
+		focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 0 || true
 		focus_write_case_trace "$case_key" "timeout-wrapper-reaped" || true
-		focus_cleanup_case_recorded_processes "$case_key" || return 125
 		focus_write_case_trace "$case_key" "timeout-recorded-cleanup" || true
 		focus_assert_case_processes_gone "$case_key" || return 125
 		return 125
 	}
 	focus_assert_outer_identity_residue_zero() {
 		local case_name handoff_record residue_path
-		for case_name in exec empty reservation; do
+		for case_name in exec empty reservation timeout delete-failure; do
 			focus_assert_case_processes_gone "$case_name" || return 1
 			handoff_record="$outer_identity_focus_root/$case_name/handoff.root"
-			[[ -s "$handoff_record" ]] || return 1
-			[[ "$(<"$handoff_record")" != "pending" && ! -e "$(<"$handoff_record")" ]] || return 1
+			if [[ -e "$handoff_record" ]]; then
+				[[ ! -L "$handoff_record" && -s "$handoff_record" ]] || return 1
+				[[ "$(<"$handoff_record")" != "pending" && ! -e "$(<"$handoff_record")" ]] || return 1
+			fi
 		done
-		residue_path="$(find "$outer_identity_focus_root" -type f \( -name 'owner.lease' -o -name 'handoff.json' -o -name 'tsuri_title_exterior_visual_qa_persist_child.*' \) -print -quit)"
+		residue_path="$(find "$outer_identity_focus_root" -type f \( -name 'owner.lease' -o -name 'handoff.json' -o -name 'tsuri_title_exterior_visual_qa_persist_child.*' \) -print -quit)" || return 1
 		[[ -z "$residue_path" ]]
 	}
 	outer_identity_focus_status=0
@@ -1774,17 +1871,24 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	outer_identity_empty_status=$?
 	run_outer_identity_case_bounded --outer-runner-reservation-failure-case
 	outer_identity_reservation_status=$?
+	run_outer_identity_case_bounded --outer-runner-bookkeeping-failure-case
+	outer_identity_bookkeeping_status=$?
+	run_outer_identity_case_bounded --outer-runner-timeout-case
+	outer_identity_timeout_status=$?
+	run_outer_identity_case_bounded --outer-runner-cleanup-delete-failure-case
+	outer_identity_delete_failure_status=$?
 	set -e
-	if [[ "$outer_identity_exec_status" != "143" || "$outer_identity_empty_status" != "143" || "$outer_identity_reservation_status" != "0" ]] || ! focus_assert_outer_identity_residue_zero; then
-		echo "outer runner identity focus failed: exec=$outer_identity_exec_status empty=$outer_identity_empty_status reservation=$outer_identity_reservation_status" >&2
+	if [[ "$outer_identity_exec_status" != "143" || "$outer_identity_empty_status" != "143" || "$outer_identity_reservation_status" != "0" || "$outer_identity_bookkeeping_status" != "125" || "$outer_identity_timeout_status" != "125" || "$outer_identity_delete_failure_status" != "0" ]] || ! focus_assert_outer_identity_residue_zero; then
+		echo "outer runner identity focus failed: exec=$outer_identity_exec_status empty=$outer_identity_empty_status reservation=$outer_identity_reservation_status bookkeeping=$outer_identity_bookkeeping_status timeout=$outer_identity_timeout_status delete_failure=$outer_identity_delete_failure_status" >&2
 		echo "outer runner identity focus preserved owned root for diagnosis: $outer_identity_focus_root" >&2
 		outer_identity_focus_status=125
 	fi
 	if [[ "$outer_identity_focus_status" == "0" && -d "$outer_identity_focus_root" && ! -L "$outer_identity_focus_root" ]]; then
-		find "$outer_identity_focus_root" -depth -delete
+		find "$outer_identity_focus_root" -depth -delete || exit 125
+		[[ ! -e "$outer_identity_focus_root" ]] || exit 125
 	fi
 	[[ "$outer_identity_focus_status" == "0" ]] || exit "$outer_identity_focus_status"
-	echo "title_exterior_visual_qa_persist: outer runner identity focus pass exec=$outer_identity_exec_status empty=$outer_identity_empty_status reservation=$outer_identity_reservation_status"
+	echo "title_exterior_visual_qa_persist: outer runner identity focus pass exec=$outer_identity_exec_status empty=$outer_identity_empty_status reservation=$outer_identity_reservation_status bookkeeping=$outer_identity_bookkeeping_status timeout=$outer_identity_timeout_status delete_failure=$outer_identity_delete_failure_status"
 	exit 0
 fi
 
@@ -2120,6 +2224,103 @@ PY
 		exit 125
 	}
 	trap - EXIT HUP INT TERM
+	exit 0
+fi
+
+if [[ "${1:-}" == "--outer-runner-timeout-case" && "$#" -eq 1 ]]; then
+	outer_timeout_case_root="${TSURI_TITLE_EXTERIOR_FOCUS_ROOT:-}"
+	validate_owned_fixture_root "$outer_timeout_case_root" || exit 125
+	outer_timeout_case_dir="$outer_timeout_case_root/timeout"
+	mkdir -m 700 "$outer_timeout_case_dir"
+	outer_timeout_case_script="$outer_timeout_case_dir/target.py"
+	outer_timeout_case_pid="$outer_timeout_case_dir/target.pid"
+	outer_timeout_case_ready="$outer_timeout_case_dir/target.ready"
+	outer_timeout_case_runner_pid="$outer_timeout_case_dir/runner.pid"
+	outer_timeout_case_runner_identity="$outer_timeout_case_dir/runner.identity"
+	outer_timeout_case_target_identity="$outer_timeout_case_dir/target.identity"
+	outer_timeout_case_handoff_root="$outer_timeout_case_dir/handoff.root"
+	create_owned_fixture_file "$outer_timeout_case_runner_pid" "pending"
+	create_owned_fixture_file "$outer_timeout_case_runner_identity" "pending"
+	create_owned_fixture_file "$outer_timeout_case_target_identity" "pending"
+	create_owned_fixture_file "$outer_timeout_case_handoff_root" "pending"
+	cat >"$outer_timeout_case_script" <<'PY'
+import os
+import pathlib
+import signal
+import sys
+import time
+
+pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
+pathlib.Path(sys.argv[2]).write_text("ready", encoding="utf-8")
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(30)
+PY
+	(
+		for _timeout_case_attempt in $(seq 1 250); do
+			if [[ -s "$outer_timeout_case_pid" && -s "$outer_timeout_case_runner_identity" && "$(<"$outer_timeout_case_runner_identity")" != "pending" && -s "$outer_timeout_case_ready" ]]; then
+				record_owned_process_identity "$outer_timeout_case_pid" "$outer_timeout_case_target_identity" || exit 125
+				create_owned_fixture_file "$outer_timeout_case_root/timeout.ready" "ready" || exit 125
+				exit 0
+			fi
+			sleep 0.02
+		done
+		exit 125
+	) &
+	outer_timeout_case_recorder=$!
+	trap ':' HUP INT TERM
+	managed_test_runner_pid_record="$outer_timeout_case_runner_pid"
+	managed_test_runner_identity_record="$outer_timeout_case_runner_identity"
+	managed_test_handoff_root_record="$outer_timeout_case_handoff_root"
+	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$outer_timeout_case_dir" \
+	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=30 \
+	run_managed python3 "$outer_timeout_case_script" "$outer_timeout_case_pid" "$outer_timeout_case_ready"
+	outer_timeout_case_status=$?
+	wait "$outer_timeout_case_recorder" 2>/dev/null || true
+	exit "$outer_timeout_case_status"
+fi
+
+if [[ "${1:-}" == "--outer-runner-bookkeeping-failure-case" && "$#" -eq 1 ]]; then
+	outer_bookkeeping_case_root="${TSURI_TITLE_EXTERIOR_FOCUS_ROOT:-}"
+	validate_owned_fixture_root "$outer_bookkeeping_case_root" || exit 125
+	trap ':' HUP INT TERM
+	while :; do
+		:
+	done
+fi
+
+if [[ "${1:-}" == "--outer-runner-cleanup-delete-failure-case" && "$#" -eq 1 ]]; then
+	outer_delete_failure_case_root="${TSURI_TITLE_EXTERIOR_FOCUS_ROOT:-}"
+	validate_owned_fixture_root "$outer_delete_failure_case_root" || exit 125
+	outer_delete_failure_case_dir="$outer_delete_failure_case_root/delete-failure"
+	mkdir -m 700 "$outer_delete_failure_case_dir"
+	outer_delete_failure_case_runner_pid="$outer_delete_failure_case_dir/runner.pid"
+	outer_delete_failure_case_runner_identity="$outer_delete_failure_case_dir/runner.identity"
+	outer_delete_failure_case_handoff_root="$outer_delete_failure_case_dir/handoff.root"
+	outer_delete_failure_case_observed="$outer_delete_failure_case_dir/delete-failure.observed"
+	create_owned_fixture_file "$outer_delete_failure_case_runner_pid" "pending"
+	create_owned_fixture_file "$outer_delete_failure_case_runner_identity" "pending"
+	create_owned_fixture_file "$outer_delete_failure_case_handoff_root" "pending"
+	create_owned_fixture_file "$outer_delete_failure_case_observed" "pending"
+	managed_test_force_reservation_failure=1
+	managed_test_runner_pid_record="$outer_delete_failure_case_runner_pid"
+	managed_test_runner_identity_record="$outer_delete_failure_case_runner_identity"
+	managed_test_handoff_root_record="$outer_delete_failure_case_handoff_root"
+	managed_test_clear_delete_failure=1
+	managed_test_clear_delete_observed="$outer_delete_failure_case_observed"
+	set +e
+	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$outer_delete_failure_case_dir" \
+	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=4 \
+	run_managed python3 -c 'import time; time.sleep(0.2)'
+	outer_delete_failure_case_status=$?
+	set -e
+	[[ "$outer_delete_failure_case_status" == "125" ]] || exit 125
+	[[ "$(<"$outer_delete_failure_case_observed")" == "injected-delete-failure" ]] || exit 125
+	[[ -n "$managed_child_pid" && -n "$managed_lease_path" ]] || exit 125
+	managed_test_clear_delete_failure=0
+	clear_managed_child_state || exit 125
+	managed_cleanup_required=0
+	managed_spawn_in_progress=0
+	[[ -z "$managed_child_pid" && -z "$managed_lease_path" ]] || exit 125
 	exit 0
 fi
 
@@ -2503,7 +2704,7 @@ PY
 	[[ "$late_reparent_status" == "0" ]] || { echo "focused registered reparented child became unverified" >&2; exit 1; }
 	snapshot_process_identity_is_owned "$owned_child_index" || { echo "focused registered reparented child lost saved identity proof" >&2; exit 1; }
 	focus_kill_saved_snapshot "$owned_child_index" || { echo "focused owned descendant identity-safe reap failed" >&2; exit 1; }
-	clear_managed_child_state
+	clear_managed_child_state || exit 1
 	focus_pids=()
 	focus_starts=()
 	focus_groups=()
@@ -2544,7 +2745,7 @@ PY
 	kill -0 "$sibling_pid" 2>/dev/null || { echo "focused unverified sibling was signaled" >&2; exit 1; }
 	focus_kill_owned "$managed_child_pid" "$managed_child_start" "$managed_child_group" "$managed_child_parent" "$managed_child_command" || { echo "focused managed leader identity changed" >&2; exit 1; }
 	focus_kill_owned "$sibling_pid" "$sibling_start" "$sibling_group" "$sibling_parent" "$sibling_command" || { echo "focused sibling identity changed" >&2; exit 1; }
-	clear_managed_child_state
+	clear_managed_child_state || exit 1
 	focus_pids=()
 	focus_starts=()
 	focus_groups=()
@@ -2830,7 +3031,7 @@ if [[ "${1:-}" == "--identity-mismatch-negative" ]]; then
 	wait "$managed_child_pid" 2>/dev/null || true
 	identity_test_child_pid=""
 	managed_child_log=""
-	clear_managed_child_state
+	clear_managed_child_state || exit 125
 	managed_direct_root_fixture=0
 	trap - EXIT INT TERM
 	echo "title_exterior_visual_qa_persist: identity mismatch tri-state refused cleanup (expected rc125)"
