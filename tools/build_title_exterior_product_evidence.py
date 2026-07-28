@@ -47,6 +47,13 @@ def _is_owned_fixture_root(path: Path) -> bool:
 def _is_owned_fixture_worktree(worktree: Path, fixture_root: Path) -> bool:
     if not _is_owned_fixture_root(fixture_root):
         return False
+    try:
+        if worktree.is_symlink() or not worktree.is_dir() or worktree.resolve() != worktree:
+            return False
+        fixture_root = fixture_root.resolve()
+        return worktree == fixture_root or fixture_root in worktree.parents
+    except OSError:
+        return False
 
 
 def _has_symlink_component(path: Path) -> bool:
@@ -59,13 +66,6 @@ def _has_symlink_component(path: Path) -> bool:
         except OSError:
             return True
     return False
-    try:
-        if worktree.is_symlink() or not worktree.is_dir() or worktree.resolve() != worktree:
-            return False
-        fixture_root = fixture_root.resolve()
-        return worktree == fixture_root or fixture_root in worktree.parents
-    except OSError:
-        return False
 
 
 def _assert_inherited_lock_owner() -> None:
