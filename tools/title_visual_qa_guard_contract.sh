@@ -405,6 +405,53 @@ refresh_test_pid_command() {
   return 0
 }
 
+refresh_guard_exec_command() {
+  local index="$1"
+  local count="${#ACTIVE_TEST_PIDS[@]}"
+  if [[ ! "$index" =~ ^[0-9]+$ || "$index" -ge "$count" ]]; then
+    return 1
+  fi
+  local process_id="${ACTIVE_TEST_PIDS[$index]}"
+  local saved_start="${ACTIVE_TEST_START_IDENTITIES[$index]}"
+  local saved_parent="${ACTIVE_TEST_PARENT_PIDS[$index]}"
+  local saved_group="${ACTIVE_TEST_PROCESS_GROUPS[$index]}"
+  local attempt
+  local first_start first_parent first_group first_command
+  local second_start second_parent second_group second_command
+  for (( attempt = 0; attempt < 150; attempt += 1 )); do
+    first_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
+    first_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+    first_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+    if [[ -z "$first_start" || "$first_start" != "$saved_start" ||
+      -z "$first_parent" || "$first_parent" != "$saved_parent" ||
+      -z "$first_group" || "$first_group" != "$saved_group" ]]; then
+      return 125
+    fi
+    first_command="$(process_command "$process_id" 2>/dev/null || true)"
+    if [[ -z "$first_command" || "$first_command" == *"$SIGNAL_LAUNCHER"* || "$first_command" != *"$GUARD"* ]]; then
+      sleep 0.02
+      continue
+    fi
+    sleep 0.02
+    second_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
+    second_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+    second_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+    if [[ -z "$second_start" || "$second_start" != "$saved_start" ||
+      -z "$second_parent" || "$second_parent" != "$saved_parent" ||
+      -z "$second_group" || "$second_group" != "$saved_group" ]]; then
+      return 125
+    fi
+    second_command="$(process_command "$process_id" 2>/dev/null || true)"
+    if [[ -n "$second_command" && "$second_command" == "$first_command" &&
+      "$second_command" != *"$SIGNAL_LAUNCHER"* && "$second_command" == *"$GUARD"* ]]; then
+      ACTIVE_TEST_COMMANDS[$index]="$second_command"
+      return 0
+    fi
+  done
+  echo "guardのlauncher exec後commandが期限内に安定しませんでした: pid=$process_id" >&2
+  return 125
+}
+
 find_child_pid() {
   local parent_pid="$1"
   local command_fragment="$2"
@@ -1918,7 +1965,7 @@ run_pending_wait_focus_case() {
   if ! register_test_pid "$guard_pid" guard; then exit 125; fi
   for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
   if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then cat "$log_path" >&2 || true; exit 1; fi
-  if ! refresh_test_pid_command 0 || ! test_pid_matches 0; then terminate_test_pids || true; exit 125; fi
+  if ! refresh_guard_exec_command 0 || ! test_pid_matches 0; then terminate_test_pids || true; exit 125; fi
   for _attempt in {1..150}; do
     runner_pid="$(ps -ww -Ao pid=,ppid=,command= | awk -v parent="$guard_pid" '$2 == parent && $0 ~ /export_command_runner.py run/ {first=$1} END {if (first != "") print first}')"
     [[ -n "$runner_pid" ]] && break
