@@ -2284,13 +2284,15 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	focus_target_cleanup_entry_ack=""
 	focus_target_signal_sender_pid=""
 	focus_target_registration_in_progress=0
+	focus_target_registration_case=""
+	focus_target_registration_child_pid=""
 	focus_target_pending_signal=0
 	focus_target_handle_signal() {
+		trap '' HUP INT TERM
 		local signal_status="$1"
 		# The first command in the handler closes the second-signal window. The
 		# registration fixture may defer the first signal, but every later signal
 		# remains ignored until the common EXIT teardown is complete.
-		trap '' HUP INT TERM
 		if [[ "$focus_target_registration_in_progress" == "1" ]]; then
 			if [[ "$focus_target_pending_signal" == "0" ]]; then
 				focus_target_pending_signal="$signal_status"
@@ -2323,8 +2325,8 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		focus_target_process_group=""
 	}
 	focus_target_cleanup() {
-		local status="$?" cleanup_status=0 current_parent extra_status case_key
 		trap '' HUP INT TERM
+		local status="$1" cleanup_status=0 current_parent extra_status case_key registration_child_state
 		trap - EXIT
 		set +e
 		if [[ -n "$focus_target_cleanup_entry_marker" ]]; then
@@ -2336,6 +2338,16 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 				done
 				[[ -e "$focus_target_cleanup_entry_ack" ]] || cleanup_status=1
 			fi
+		fi
+		if [[ "$focus_target_registration_in_progress" == "1" && -n "$focus_target_registration_case" && -n "$focus_target_process_pid" ]]; then
+			focus_stop_case_wrapper "$focus_target_process_pid" "$focus_target_process_start" "$focus_target_process_parent" "$focus_target_process_group" 0 || cleanup_status=1
+			wait "$focus_target_process_pid" 2>/dev/null || true
+			if [[ -n "$focus_target_registration_child_pid" ]]; then
+				registration_child_state="$(ps -o stat= -p "$focus_target_registration_child_pid" 2>/dev/null | tr -d ' ' || true)"
+				[[ -z "$registration_child_state" ]] || cleanup_status=1
+			fi
+			focus_target_clear_process
+			focus_target_registration_child_pid=""
 		fi
 		if [[ -n "$focus_target_signal_marker" ]]; then
 			create_owned_fixture_file "$focus_target_signal_marker" "cleanup-start" || cleanup_status=1
@@ -2427,11 +2439,13 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	}
 	focus_targeted_zombie_case() {
 		local case_dir="$outer_identity_focus_root/zombie" holder_pid child_pid child_pid_file pid_file identity_file
-		local pair_status zombie_seen=0 child_start child_parent child_group previous_sample="" stable_samples=0 current_sample
+		local pair_status zombie_seen=0 child_start child_parent child_group previous_sample="" stable_samples=0 current_sample pending_signal
 		mkdir -m 700 "$case_dir"
 		child_pid_file="$case_dir/child.pid"
 		pid_file="$case_dir/runner.pid"
 		identity_file="$case_dir/runner.identity"
+		focus_target_registration_in_progress=1
+		focus_target_registration_case="zombie"
 		python3 - "$child_pid_file" <<'PY' &
 import os
 import signal
@@ -2465,6 +2479,9 @@ PY
 		[[ -s "$child_pid_file" ]] || return 1
 		child_pid="$(<"$child_pid_file")"
 		[[ "$child_pid" =~ ^[0-9]+$ ]] || return 1
+		focus_target_registration_child_pid="$child_pid"
+		kill -TERM "$$"
+		[[ "$focus_target_pending_signal" == "143" ]] || return 1
 		for _child_reserve_attempt in $(seq 1 120); do
 			child_start="$(process_start_identity "$child_pid")"
 			child_parent="$(process_parent_id "$child_pid")"
@@ -2491,6 +2508,8 @@ PY
 		focus_target_extra_group="$child_group"
 		create_owned_fixture_file "$pid_file" "$child_pid"
 		create_owned_fixture_file "$identity_file" "$child_pid|$child_start|$child_parent|$child_group"
+		focus_target_extra_reparentable=1
+		focus_target_extra_pair_case="zombie"
 		kill -TERM "$child_pid" 2>/dev/null || true
 		for _zombie_attempt in $(seq 1 120); do
 			focus_classify_recorded_pair "$pid_file" "$identity_file"
@@ -2505,15 +2524,11 @@ PY
 		kill -KILL "$holder_pid" 2>/dev/null || true
 		wait "$holder_pid" 2>/dev/null || true
 		focus_target_clear_process
-		focus_cleanup_case_recorded_processes zombie
-		pair_status=$?
-		[[ "$pair_status" == "0" && ! -e "$pid_file" && ! -e "$identity_file" ]] || return 1
-		focus_target_clear_process
-		focus_target_extra_pid=""
-		focus_target_extra_start=""
-		focus_target_extra_parent=""
-		focus_target_extra_group=""
-		! kill -0 "$child_pid" 2>/dev/null
+		focus_target_registration_in_progress=0
+		pending_signal="$focus_target_pending_signal"
+		focus_target_pending_signal=0
+		[[ "$pending_signal" == "143" ]] || return 1
+		return "$pending_signal"
 	}
 	focus_targeted_record_pair_case() {
 		local case_dir="$outer_identity_focus_root/record-pair" pid_file identity_file pid current_start current_parent current_group state pair_status
@@ -2598,14 +2613,17 @@ PY
 	}
 	focus_targeted_reparent_case() {
 		local case_dir="$outer_identity_focus_root/reparent" holder_pid child_pid child_pid_file gate_file pid_file identity_file
-		local child_start child_parent child_group previous_sample="" current_sample stable_samples=0 reparented=0 pair_status
+		local child_start child_parent child_group previous_sample="" current_sample stable_samples=0 reparented=0 pair_status pending_signal
 		mkdir -m 700 "$case_dir"
 		child_pid_file="$case_dir/child.pid"
 		gate_file="$case_dir/reparent.gate"
 		pid_file="$case_dir/runner.pid"
 		identity_file="$case_dir/runner.identity"
+		focus_target_registration_in_progress=1
+		focus_target_registration_case="reparent"
 		python3 - "$child_pid_file" "$gate_file" <<'PY' &
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -2617,6 +2635,18 @@ if child_pid == 0:
     time.sleep(30)
     os._exit(0)
 child_path.write_text(str(child_pid) + "\n", encoding="utf-8")
+
+def reap_and_exit(_signum, _frame):
+    try:
+        os.kill(child_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        os.waitpid(child_pid, 0)
+    finally:
+        os._exit(0)
+
+signal.signal(signal.SIGTERM, reap_and_exit)
 while not gate_path.exists():
     time.sleep(0.01)
 os._exit(0)
@@ -2630,6 +2660,9 @@ PY
 		[[ -s "$child_pid_file" ]] || return 1
 		child_pid="$(<"$child_pid_file")"
 		[[ "$child_pid" =~ ^[0-9]+$ ]] || return 1
+		focus_target_registration_child_pid="$child_pid"
+		kill -TERM "$$"
+		[[ "$focus_target_pending_signal" == "143" ]] || return 1
 		for _reparent_reserve_attempt in $(seq 1 120); do
 			child_start="$(process_start_identity "$child_pid")"
 			child_parent="$(process_parent_id "$child_pid")"
@@ -2671,16 +2704,11 @@ PY
 			sleep 0.01
 		done
 		[[ "$reparented" == "1" ]] || return 1
-		focus_cleanup_case_recorded_processes reparent
-		pair_status=$?
-		[[ "$pair_status" == "0" && ! -e "$pid_file" && ! -e "$identity_file" ]] || return 1
-		focus_target_extra_pid=""
-		focus_target_extra_start=""
-		focus_target_extra_parent=""
-		focus_target_extra_group=""
-		focus_target_extra_reparentable=0
-		focus_target_extra_pair_case=""
-		! kill -0 "$child_pid" 2>/dev/null
+		focus_target_registration_in_progress=0
+		pending_signal="$focus_target_pending_signal"
+		focus_target_pending_signal=0
+		[[ "$pending_signal" == "143" ]] || return 1
+		return "$pending_signal"
 	}
 	focus_targeted_registration_before_signal_case() {
 		local case_dir="$outer_identity_focus_root/registration-before-signal" holder_pid child_pid child_pid_file gate_file pid_file identity_file
@@ -2841,7 +2869,7 @@ PY
 		[[ "$case_status" == "0" && -s "$handoff_record" && "$(<"$handoff_record")" != "pending" ]]
 	}
 	if [[ -n "${TSURI_TITLE_EXTERIOR_FOCUS_TARGET:-}" ]]; then
-		trap 'focus_target_cleanup' EXIT
+		trap 'focus_target_cleanup "$?"' EXIT
 		trap 'focus_target_handle_signal 129' HUP
 		trap 'focus_target_handle_signal 130' INT
 		trap 'focus_target_handle_signal 143' TERM
