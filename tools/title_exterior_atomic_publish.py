@@ -39,6 +39,18 @@ def _default_token_path(lock_path: Path) -> Path:
     return Path(f"{lock_path}.owner_token")
 
 
+def _has_symlink_component(path: Path) -> bool:
+    current = Path(path.root)
+    for component in path.parts[1:]:
+        current /= component
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _open_stable_mutex(mutex_path: Path) -> int:
     """Open the never-unlinked companion mutex without following symlinks."""
 
