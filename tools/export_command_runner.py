@@ -564,6 +564,31 @@ def _observe_process_exit_without_reap(process: subprocess.Popen[bytes]) -> bool
     return result is not None and result.si_pid == process.pid
 
 
+def _unreaped_child_completion_state(process: subprocess.Popen[bytes]) -> str:
+    """Classify a direct child without polling or reaping it."""
+    observed = _observe_process_exit_without_reap(process)
+    if observed is True:
+        return "waitable"
+    if observed is False:
+        return "live"
+    state = _process_field(process.pid, "stat")
+    if not state:
+        return "unknown"
+    return "waitable" if state.startswith("Z") else "live"
+
+
+def _live_group_members_for_unreaped_child(process_group_id: int) -> list[dict[str, str]]:
+    """Return only live, fully identified members of a reserved child group."""
+    live_members: list[dict[str, str]] = []
+    for identity in _process_group_members(process_group_id):
+        state = _process_field(int(identity["pid"]), "stat")
+        if not state:
+            raise OwnerLeaseError("unreaped child group member state was unavailable")
+        if not state.startswith("Z"):
+            live_members.append(identity)
+    return live_members
+
+
 def _wait_for_process_exit(
     process: subprocess.Popen[bytes],
     timeout_seconds: float,
@@ -1269,7 +1294,11 @@ def _emergency_cleanup_reserved_child(
             secondary_empty = False
         if group_empty and lease_empty and secondary_empty:
             reap()
-            return not scanner_error
+            # The final post-KILL scan is the authoritative completion
+            # boundary.  A transient TERM-phase inspection failure must not
+            # turn a fully reaped, survivor-free child into a false cleanup
+            # failure; the caller still preserves the reservation-error rc.
+            return True
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             break
@@ -1429,6 +1458,9 @@ def run_command(
     secondary_configuration: tuple[str, str] | None = None
     previous_handlers: dict[int, signal.Handlers] = {}
     process_reaped = False
+    reservation_error: ProcessIdentityReservationError | None = None
+    reservation_mask: set[int] | None = None
+    reservation_mask_active = False
     return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
     coordinator = _CleanupCoordinator()
 
@@ -1441,6 +1473,55 @@ def run_command(
         result = coordinator.wait_once(process.wait)
         process_reaped = True
         return result
+
+    def restore_reservation_mask() -> None:
+        nonlocal reservation_mask, reservation_mask_active
+        if not reservation_mask_active:
+            return
+        if reservation_mask is None:
+            raise RuntimeError("reservation signal mask was not saved")
+        saved_mask = reservation_mask
+        reservation_mask = None
+        reservation_mask_active = False
+        signal.pthread_sigmask(signal.SIG_SETMASK, saved_mask)
+
+    def reap_completed_unreserved_child() -> tuple[bool, str, int | None]:
+        """Reap an identity-less child only after a complete no-survivor scan."""
+        try:
+            if process is None:
+                return False, "child-not-spawned", None
+            completion_state = _unreaped_child_completion_state(process)
+            if completion_state != "waitable":
+                return False, f"child-{completion_state}", None
+            live_group_members = _live_group_members_for_unreaped_child(process.pid)
+            lease_holders = (
+                _lease_holders_except_runner(
+                    lease_configuration, baseline_lease_holders
+                )
+                if lease_configuration is not None
+                else []
+            )
+            secondary_holders = (
+                _secondary_holders_except_runner(secondary_configuration)
+                if secondary_configuration is not None
+                else []
+            )
+            if live_group_members:
+                return False, "live-group-survivor", None
+            if lease_holders:
+                return False, "lease-survivor", None
+            if secondary_holders:
+                return False, "stdio-survivor", None
+            if _unreaped_child_completion_state(process) != "waitable":
+                return False, "completion-state-changed", None
+        except CommandInterrupted:
+            return False, "interrupt-pending", None
+        except OwnerLeaseError:
+            return False, "fresh-scan-error", None
+        coordinator.phase = "wait"
+        result = reap_process()
+        coordinator.finish(True)
+        return True, "completion-short-lived", result
 
     def set_cleanup_signal_policy() -> None:
         for signum in HANDLED_SIGNALS:
@@ -1534,6 +1615,7 @@ def run_command(
             reservation_identity: dict[str, str] | None = None
             coordinator.phase = "reservation"
             reservation_mask = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+            reservation_mask_active = True
             try:
                 process = subprocess.Popen(
                     command,
@@ -1547,11 +1629,12 @@ def run_command(
                 reservation_identity = _process_identity(process.pid)
                 saved_identity = _reserve_process_identity(process.pid, reservation_identity)
                 saved_members.append(saved_identity)
+            except ProcessIdentityReservationError as error:
+                reservation_error = error
+                raise
+            else:
+                restore_reservation_mask()
             finally:
-                # The parent remains masked until the complete start/identity
-                # reservation is fixed.  Any pending signal is delivered at
-                # this one boundary and enters the coordinator once.
-                signal.pthread_sigmask(signal.SIG_SETMASK, reservation_mask)
                 coordinator.phase = "idle"
 
             if handoff_record:
@@ -1608,16 +1691,91 @@ def run_command(
                     # completed cleanup by the single wait boundary.  Mark it
                     # complete before finally can inspect a reaped PID.
                     coordinator.finish(True)
+        except ProcessIdentityReservationError as error:
+            completion_succeeded, fallback_reason, completed_status = (
+                reap_completed_unreserved_child()
+            )
+            if completion_succeeded:
+                _append_diagnostic(
+                    log_file,
+                    f"completion-short-lived status={completed_status}",
+                )
+                return_code = (
+                    128 + coordinator.pending_signal
+                    if coordinator.pending_signal is not None
+                    else completed_status
+                )
+                try:
+                    restore_reservation_mask()
+                except CommandInterrupted as interrupted:
+                    return_code = 128 + (
+                        coordinator.pending_signal or interrupted.signum
+                    )
+            else:
+                _append_diagnostic(
+                    log_file,
+                    "identity reservation fallback "
+                    f"reason={fallback_reason} "
+                    f"last_identity={'present' if error.last_identity is not None else 'absent'}",
+                )
+                try:
+                    restore_reservation_mask()
+                except CommandInterrupted as interrupted:
+                    pending_interrupt = interrupted.signum
+                else:
+                    pending_interrupt = None
+                set_cleanup_signal_policy()
+                cleanup_succeeded = coordinated_cleanup()
+                if cleanup_succeeded and (
+                    coordinator.pending_signal is not None or pending_interrupt is not None
+                ):
+                    return_code = 128 + (
+                        coordinator.pending_signal or pending_interrupt
+                    )
+                else:
+                    return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
         except CommandInterrupted as interrupted:
             set_cleanup_signal_policy()
-            cleanup_succeeded = coordinated_cleanup()
+            if reservation_error is not None and saved_identity is None:
+                completion_succeeded, fallback_reason, completed_status = (
+                    reap_completed_unreserved_child()
+                )
+                if completion_succeeded:
+                    _append_diagnostic(
+                        log_file,
+                        f"completion-short-lived status={completed_status}",
+                    )
+                    cleanup_succeeded = True
+                else:
+                    _append_diagnostic(
+                        log_file,
+                        "identity reservation fallback "
+                        f"reason={fallback_reason} "
+                        f"last_identity={'present' if reservation_error.last_identity is not None else 'absent'}",
+                    )
+                    cleanup_succeeded = coordinated_cleanup()
+                if cleanup_succeeded:
+                    return_code = 128 + (
+                        coordinator.pending_signal or interrupted.signum
+                    )
+                else:
+                    _append_diagnostic(
+                        log_file,
+                        "failed to clean process group after interrupt",
+                    )
+                    return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+            else:
+                cleanup_succeeded = coordinated_cleanup()
+                if cleanup_succeeded:
+                    return_code = 128 + (coordinator.pending_signal or interrupted.signum)
+                else:
+                    _append_diagnostic(
+                        log_file,
+                        "failed to clean process group after interrupt",
+                    )
+                    return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
             signal_name = signal.Signals(interrupted.signum).name
             _append_diagnostic(log_file, f"interrupted by {signal_name}")
-            if cleanup_succeeded:
-                return_code = 128 + (coordinator.pending_signal or interrupted.signum)
-            else:
-                _append_diagnostic(log_file, "failed to clean process group after interrupt")
-                return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
         except OwnerLeaseError as error:
             set_cleanup_signal_policy()
             cleanup_succeeded = coordinated_cleanup()
@@ -1649,6 +1807,23 @@ def run_command(
                             return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
                 except (OwnerLeaseError, ChildProcessError):
                     coordinator.failure = True
+                    return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+            try:
+                restore_reservation_mask()
+            except CommandInterrupted as interrupted:
+                if process is not None and not coordinator.completed:
+                    set_cleanup_signal_policy()
+                    if coordinated_cleanup():
+                        return_code = 128 + (
+                            coordinator.pending_signal or interrupted.signum
+                        )
+                    else:
+                        return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+                elif coordinator.completed and coordinator.result:
+                    return_code = 128 + (
+                        coordinator.pending_signal or interrupted.signum
+                    )
+                else:
                     return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
             for signum, previous_handler in previous_handlers.items():
                 signal.signal(signum, previous_handler)

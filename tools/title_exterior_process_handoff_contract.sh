@@ -45,6 +45,10 @@ baseline_scan_failure_focus=0
 if [[ "${1:-}" == "--baseline-scan-failure-focus" && "$#" -eq 1 ]]; then
     baseline_scan_failure_focus=1
 fi
+short_lived_identity_focus=0
+if [[ "${1:-}" == "--short-lived-identity-focus" && "$#" -eq 1 ]]; then
+    short_lived_identity_focus=1
+fi
 cleanup() {
     local exit_status="$?"
     trap - EXIT HUP INT TERM
@@ -107,7 +111,11 @@ cleanup() {
     if [[ "$exit_status" != "0" ]]; then
         cat "$log" >&2 2>/dev/null || true
     fi
-	[[ -d "$fixture_root" && ! -L "$fixture_root" ]] && find "$fixture_root" -depth -delete
+	if [[ "$exit_status" == "0" ]]; then
+		[[ -d "$fixture_root" && ! -L "$fixture_root" ]] && find "$fixture_root" -depth -delete
+	else
+		echo "handoff fixture failure root: $fixture_root" >&2
+	fi
 	for extra_root in "$preexisting_regular_root" "$preexisting_symlink_root"; do
 		[[ -n "$extra_root" && -d "$extra_root" && ! -L "$extra_root" ]] || continue
 		extra_real="$(cd "$extra_root" 2>/dev/null && pwd -P || true)"
@@ -242,6 +250,334 @@ PY
         exit 125
     fi
     echo "title_exterior_process_handoff_contract: baseline scan failure fail-closed rc125, Popen=0"
+    exit 0
+fi
+
+if [[ "$short_lived_identity_focus" == "1" ]]; then
+    short_lived_identity_fixture="$fixture_root/short_lived_identity.py"
+    cat >"$short_lived_identity_fixture" <<'PY'
+import importlib.util
+import atexit
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+root_value, runner_value, lease_value, lease_id = sys.argv[1:]
+root = Path(root_value)
+runner_path = Path(runner_value)
+lease_path = Path(lease_value)
+fd = os.open(lease_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+if fd != 9:
+    os.dup2(fd, 9)
+    os.close(fd)
+lease_stat = os.fstat(9)
+expected_device, expected_inode = (int(part) for part in lease_id.split(":", 1))
+assert lease_stat.st_uid == os.getuid() and stat.S_ISREG(lease_stat.st_mode)
+assert (lease_stat.st_dev, lease_stat.st_ino) == (expected_device, expected_inode)
+os.environ["TSURI_TITLE_GUARD_OWNER_LEASE_PATH"] = str(lease_path)
+os.environ["TSURI_TITLE_GUARD_OWNER_LEASE_ID"] = lease_id
+os.environ.pop("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD", None)
+spec = importlib.util.spec_from_file_location("short_lived_runner", runner_path)
+assert spec is not None and spec.loader is not None
+runner = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = runner
+spec.loader.exec_module(runner)
+
+def retire_verified_pair(pid, saved_identity, child=None):
+    if not isinstance(pid, int) or not saved_identity:
+        return False
+    current = runner._process_identity(pid)
+    if current is None:
+        if child is not None:
+            try:
+                child.wait(timeout=2)
+            except (subprocess.TimeoutExpired, ChildProcessError):
+                return False
+        return True
+    if current["start"] != saved_identity["start"]:
+        return False
+    try:
+        os.kill(pid, runner.signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    for _attempt in range(200):
+        state = runner._process_field(pid, "stat")
+        if not state or state.startswith("Z"):
+            break
+        time.sleep(0.01)
+    else:
+        return False
+    if child is not None:
+        try:
+            child.wait(timeout=2)
+        except (subprocess.TimeoutExpired, ChildProcessError):
+            return False
+    return True
+
+holder_ready = root / "short-lived-baseline.ready"
+holder_term = root / "short-lived-baseline.term"
+holder_code = (
+    "import pathlib, signal, sys, time; "
+    "ready=pathlib.Path(sys.argv[1]); term=pathlib.Path(sys.argv[2]); "
+    "signal.signal(signal.SIGTERM, lambda *_: term.write_text('unexpected')); "
+    "signal.signal(signal.SIGHUP, lambda *_: term.write_text('unexpected')); "
+    "ready.write_text(str(__import__('os').getpid())); time.sleep(30)"
+)
+baseline_holder = subprocess.Popen(
+    [sys.executable, "-c", holder_code, str(holder_ready), str(holder_term)],
+    pass_fds=(9,),
+    start_new_session=True,
+)
+baseline_identity = runner._process_identity(baseline_holder.pid)
+assert baseline_identity is not None
+for _attempt in range(200):
+    if holder_ready.exists():
+        break
+    time.sleep(0.01)
+assert holder_ready.exists()
+
+def cleanup_baseline_holder():
+    if baseline_holder.poll() is None:
+        retire_verified_pair(baseline_holder.pid, baseline_identity, baseline_holder)
+
+atexit.register(cleanup_baseline_holder)
+
+wait_counts = []
+coordinators = []
+detached_holder_pid = None
+detached_holder_identity = None
+detached_holder_record = root / "detached.identity.json"
+original_wait_once = runner._CleanupCoordinator.wait_once
+original_init = runner._CleanupCoordinator.__init__
+original_reserve = runner._reserve_process_identity
+original_group_members = runner._process_group_members
+original_killpg = runner.os.killpg
+
+def tracked_init(coordinator):
+    original_init(coordinator)
+    coordinators.append(coordinator)
+
+def tracked_wait_once(coordinator, callback):
+    wait_counts.append(1)
+    return original_wait_once(coordinator, callback)
+
+runner._CleanupCoordinator.__init__ = tracked_init
+runner._CleanupCoordinator.wait_once = tracked_wait_once
+
+def cleanup_detached_holder():
+    identity = detached_holder_identity
+    pid = detached_holder_pid
+    if identity is None and detached_holder_record.exists():
+        try:
+            record = json.loads(detached_holder_record.read_text(encoding="utf-8"))
+            pid = int(record["pid"])
+            identity = {"start": record["start"], "pgid": record["pgid"]}
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            return
+    if pid is not None and identity is not None:
+        retire_verified_pair(pid, identity)
+
+atexit.register(cleanup_detached_holder)
+
+def wait_for_zombie(process_id):
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if runner._process_is_zombie(process_id):
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"child did not reach zombie boundary: {process_id}")
+
+def reserve_after_exit(process_id, _initial):
+    wait_for_zombie(process_id)
+    raise runner.ProcessIdentityReservationError("fixture immediate exit", None)
+
+def reserve_while_live(_process_id, _initial):
+    raise runner.ProcessIdentityReservationError("fixture live child", None)
+
+def run_case(label, code, expected_status, reserve, scan_error=False, transient_term_scan=False):
+    wait_counts.clear()
+    runner._reserve_process_identity = reserve
+    original_owned_pgid_scan = runner._owned_pgid_has_live_members
+    term_scan_calls = [0]
+    if scan_error:
+        def failed_group_scan(_group):
+            raise runner.OwnerLeaseError("fixture group scan failure")
+        runner._process_group_members = failed_group_scan
+    else:
+        runner._process_group_members = original_group_members
+    if transient_term_scan:
+        def fail_first_term_scan(_group):
+            term_scan_calls[0] += 1
+            if term_scan_calls[0] == 1:
+                raise runner.OwnerLeaseError("fixture transient TERM scan failure")
+            return original_owned_pgid_scan(_group)
+        runner._owned_pgid_has_live_members = fail_first_term_scan
+    try:
+        status = runner.main([
+            "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+            "--log", str(root / f"{label}.log"), "--", sys.executable, "-c", code,
+        ])
+    finally:
+        runner._reserve_process_identity = original_reserve
+        runner._process_group_members = original_group_members
+        runner._owned_pgid_has_live_members = original_owned_pgid_scan
+    observation = {
+        "label": label,
+        "status": status,
+        "coordinator": {
+            "completed": coordinators[-1].completed,
+            "result": coordinators[-1].result,
+            "failure": coordinators[-1].failure,
+            "wait_count": coordinators[-1].wait_count,
+            "wait_completed": coordinators[-1].wait_completed,
+            "term_group_ledger": sorted(coordinators[-1].term_group_ledger),
+            "kill_group_ledger": sorted(coordinators[-1].kill_group_ledger),
+            "term_process_ledger": sorted(coordinators[-1].term_process_ledger),
+            "kill_process_ledger": sorted(coordinators[-1].kill_process_ledger),
+        },
+        "log": str(root / f"{label}.log"),
+    }
+    (root / f"{label}.observation.json").write_text(
+        json.dumps(observation, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    assert status == expected_status, (label, status)
+    assert coordinators[-1].wait_count == 1, (label, coordinators[-1].wait_count)
+    assert coordinators[-1].wait_completed, label
+    assert coordinators[-1].completed and coordinators[-1].result, label
+    if transient_term_scan:
+        assert term_scan_calls[0] >= 2, (label, term_scan_calls[0])
+    if expected_status != 125:
+        assert not coordinators[-1].term_group_ledger, label
+        assert not coordinators[-1].kill_group_ledger, label
+        assert not coordinators[-1].term_process_ledger, label
+        assert not coordinators[-1].kill_process_ledger, label
+    return status
+PY
+    cat >>"$short_lived_identity_fixture" <<'PY'
+immediate_exit_0_code="import sys; sys.exit(0)"
+immediate_exit_7_code="import sys; sys.exit(7)"
+killpg_calls=[]
+def forbidden_killpg(*_args):
+    killpg_calls.append(1)
+    raise AssertionError("identity-less waitable child attempted group signal")
+runner.os.killpg = forbidden_killpg
+run_case("immediate-exit-0", immediate_exit_0_code, 0, reserve_after_exit)
+run_case("immediate-exit-7", immediate_exit_7_code, 7, reserve_after_exit)
+assert not killpg_calls
+assert len(wait_counts) == 1
+assert not holder_term.exists(), "baseline holder received signal during short-lived reap"
+
+original_completion_state = runner._unreaped_child_completion_state
+pending_calls = [0]
+def interrupt_between_scans(process):
+    pending_calls[0] += 1
+    state = original_completion_state(process)
+    if pending_calls[0] == 2:
+        os.kill(os.getpid(), runner.signal.SIGTERM)
+    return state
+runner._reserve_process_identity = reserve_after_exit
+runner._unreaped_child_completion_state = interrupt_between_scans
+try:
+    pending_status = runner.main([
+        "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+        "--log", str(root / "pending-interrupt.log"), "--", sys.executable,
+        "-c", immediate_exit_0_code,
+    ])
+finally:
+    runner._reserve_process_identity = original_reserve
+    runner._unreaped_child_completion_state = original_completion_state
+runner.os.killpg = original_killpg
+assert pending_status == 143
+assert pending_calls[0] >= 2
+assert coordinators[-1].wait_count == 1
+assert coordinators[-1].wait_completed
+assert coordinators[-1].completed and coordinators[-1].result
+assert not coordinators[-1].term_group_ledger
+assert not coordinators[-1].kill_group_ledger
+assert not coordinators[-1].term_process_ledger
+assert not coordinators[-1].kill_process_ledger
+pending_log = (root / "pending-interrupt.log").read_text(encoding="utf-8")
+assert "completion-short-lived status=0" in pending_log
+assert "identity reservation fallback" not in pending_log
+assert "cleanup coordinator failed" not in pending_log
+assert not holder_term.exists(), "baseline holder received signal during pending interrupt cleanup"
+
+live_pid = root / "live.pid"
+live_code = f"import pathlib, os, time; pathlib.Path({str(live_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
+run_case(
+    "emergency-transient-term-scan",
+    live_code,
+    125,
+    reserve_while_live,
+    transient_term_scan=True,
+)
+assert not holder_term.exists(), "baseline holder received signal during transient scan"
+
+run_case("identity-live-fallback", live_code, 125, reserve_while_live)
+assert live_pid.exists()
+
+scan_pid = root / "scan.pid"
+scan_code = f"import pathlib, os, time; pathlib.Path({str(scan_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
+run_case("identity-scan-error", scan_code, 125, reserve_while_live, scan_error=True)
+
+detached_pid = root / "detached.pid"
+detached_ready = root / "detached.ready"
+detached_term = root / "detached.term"
+detached_holder_code = (
+    "import pathlib, signal, sys, time; "
+    "ready=pathlib.Path(sys.argv[1]); term=pathlib.Path(sys.argv[2]); "
+    "signal.signal(signal.SIGTERM, lambda *_: term.write_text('term')); "
+    "ready.write_text(str(__import__('os').getpid())); time.sleep(30)"
+)
+detached_code = (
+    f"import json, os, pathlib, subprocess, sys, time; "
+    f"pid=pathlib.Path({str(detached_pid)!r}); "
+    f"record=pathlib.Path({str(detached_holder_record)!r}); "
+    f"child=subprocess.Popen([sys.executable, '-c', {detached_holder_code!r}, {str(detached_ready)!r}, {str(detached_term)!r}], pass_fds=(9,), start_new_session=True); "
+    "pid.write_text(str(child.pid)); "
+    "record.write_text(json.dumps({'pid': child.pid, 'start': subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(child.pid)], text=True).strip(), 'pgid': os.getpgid(child.pid)}) + chr(10)); "
+    "time.sleep(0.1)"
+)
+run_case("identity-detached-holder", detached_code, 125, reserve_after_exit)
+detached_record = json.loads(detached_holder_record.read_text(encoding="utf-8"))
+detached_holder_pid = int(detached_record["pid"])
+detached_holder_identity = {
+    "start": detached_record["start"],
+    "pgid": detached_record["pgid"],
+}
+assert detached_pid.exists() and detached_term.exists()
+detached_pid_value = int(detached_pid.read_text())
+state = ""
+for _attempt in range(200):
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(detached_pid_value)],
+        text=True,
+        capture_output=True,
+        check=False,
+    ).stdout.strip()
+    if not state:
+        break
+    time.sleep(0.01)
+assert not state, f"detached holder residue: {state}"
+
+baseline_holder.kill()
+baseline_holder.wait()
+assert not holder_term.exists()
+PY
+    if python3 "$short_lived_identity_fixture" "$fixture_root" "$ROOT/tools/export_command_runner.py" "$lease_path" "$lease_identity"; then
+        short_lived_identity_status=0
+    else
+        short_lived_identity_status=$?
+    fi
+    if [[ "$short_lived_identity_status" != "0" ]]; then
+        echo "short-lived identity focus failed rc=$short_lived_identity_status" >&2
+        exit 125
+    fi
+    echo "title_exterior_process_handoff_contract: short-lived identity completion/fallback focus pass"
     exit 0
 fi
 

@@ -9,6 +9,10 @@ runner_identity_focus=0
 if [[ "${1:-}" == "--runner-identity-focus" && "$#" -eq 1 ]]; then
   runner_identity_focus=1
 fi
+status_classifier_focus=0
+if [[ "${1:-}" == "--status-classifier-focus" && "$#" -eq 1 ]]; then
+  status_classifier_focus=1
+fi
 
 process_contract_snapshot() {
   local destination="$1"
@@ -119,6 +123,23 @@ run_process_contract_focus() {
 if [[ "${1:-}" == "--process-contract-focus" && "$#" -eq 1 ]]; then
   run_process_contract_focus
   exit $?
+fi
+
+if [[ "$status_classifier_focus" == "1" ]]; then
+  python3 - "$0" <<'PY'
+import sys
+
+source = open(sys.argv[1], encoding="utf-8").read().splitlines()
+status_line = next(index for index, line in enumerate(source) if 'if [[ -s "$real_status_file" && ! -s "$real_marker" ]]; then' in line)
+pid_line = next(index for index, line in enumerate(source) if 'if [[ -s "$real_pid_file" ]]; then' in line)
+assert status_line < pid_line
+status_exists = True
+marker_exists = False
+classification = "marker-before-exit" if status_exists and not marker_exists else "not-marker-before-exit"
+assert classification == "marker-before-exit"
+print("title_exterior_visual_qa_persist_contract: status-before-pid classifier=marker-before-exit")
+PY
+  exit 0
 fi
 
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
@@ -1238,6 +1259,11 @@ for real_iteration in 1 2 3; do
   real_marker_failure_kind=""
   real_marker_failure_detail=""
   for _attempt in $(seq 1 1200); do
+    if [[ -s "$real_status_file" && ! -s "$real_marker" ]]; then
+      real_marker_failure_kind="marker-before-exit"
+      real_marker_failure_detail="wrapper exited before same-state marker; status=$(<"$real_status_file")"
+      break
+    fi
     if [[ -s "$real_pid_file" ]]; then
       real_reported_pid="$(<"$real_pid_file")"
       if [[ ! "$real_reported_pid" =~ ^[0-9]+$ ]]; then
@@ -1250,11 +1276,6 @@ for real_iteration in 1 2 3; do
         real_marker_failure_detail="reported wrapper PID identity is not current: $real_reported_pid"
         break
       fi
-    fi
-    if [[ -s "$real_status_file" && ! -s "$real_marker" ]]; then
-      real_marker_failure_kind="marker-before-exit"
-      real_marker_failure_detail="wrapper exited before same-state marker; status=$(<"$real_status_file")"
-      break
     fi
     [[ -s "$real_marker" && -s "$real_pid_file" ]] && break
     sleep 0.05
