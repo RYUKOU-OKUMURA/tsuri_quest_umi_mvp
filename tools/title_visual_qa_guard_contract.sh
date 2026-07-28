@@ -928,6 +928,20 @@ PY
   else
     trap '' HUP INT TERM
   fi
+  if [[ -n "${TSURI_TITLE_GUARD_FAKE_TERM_LATE_ARMED_PATH:-}" ]]; then
+    if [[ -e "$TSURI_TITLE_GUARD_FAKE_TERM_LATE_ARMED_PATH" || -L "$TSURI_TITLE_GUARD_FAKE_TERM_LATE_ARMED_PATH" ]]; then
+      echo "TERM late armed markerが事前存在します。" >&2
+      exit 2
+    fi
+    if ! (set -C; : >"$TSURI_TITLE_GUARD_FAKE_TERM_LATE_ARMED_PATH") 2>/dev/null; then
+      echo "TERM late armed markerを安全に作成できませんでした。" >&2
+      exit 2
+    fi
+    if [[ ! -f "$TSURI_TITLE_GUARD_FAKE_TERM_LATE_ARMED_PATH" || -L "$TSURI_TITLE_GUARD_FAKE_TERM_LATE_ARMED_PATH" ]]; then
+      echo "TERM late armed markerの型が不正です。" >&2
+      exit 2
+    fi
+  fi
   if [[ "${TSURI_TITLE_GUARD_FAKE_STATIC_HANG:-0}" == "1" ]]; then
     static_pid=0
     python3 - <<'PY' &
@@ -2032,14 +2046,14 @@ run_pending_wait_focus_case() {
 }
 
 run_term_late_focus_case() {
-  local prefix="tsuri_title_guard_contract_term_late_${TOKEN}" hook_dir ready barrier_ready marker pid_path late_pid_path log_path guard_pid status=0 late_pid=""
+  local prefix="tsuri_title_guard_contract_term_late_${TOKEN}" hook_dir ready barrier_ready marker armed_path pid_path late_pid_path log_path guard_pid status=0 late_pid=""
   hook_dir="$(create_hook_dir)"; barrier_ready="$hook_dir/spawn.ready"; marker="$hook_dir/signal.marker"
-  ready="$CONTRACT_ROOT/${prefix}.ready"; pid_path="$CONTRACT_ROOT/${prefix}.pid"; late_pid_path="$CONTRACT_ROOT/${prefix}.late.pid"; log_path="$CONTRACT_ROOT/${prefix}.log"
+  ready="$CONTRACT_ROOT/${prefix}.ready"; armed_path="$CONTRACT_ROOT/${prefix}.armed"; pid_path="$CONTRACT_ROOT/${prefix}.pid"; late_pid_path="$CONTRACT_ROOT/${prefix}.late.pid"; log_path="$CONTRACT_ROOT/${prefix}.log"
   env -u TSURI_GODOT_HOME GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
     TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" TSURI_TITLE_GUARD_TEST_MODE=contract \
     TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" TSURI_TITLE_GUARD_TEST_BARRIER_KIND=spawn \
     TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=35 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 \
-    TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_STATIC_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" \
+    TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_STATIC_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" TSURI_TITLE_GUARD_FAKE_TERM_LATE_ARMED_PATH="$armed_path" TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" \
     TSURI_TITLE_GUARD_FAKE_MARKER="$CONTRACT_ROOT/${prefix}.marker" TSURI_TITLE_GUARD_FAKE_TERM_LATE_DAEMON_PID_PATH="$late_pid_path" \
     "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
   guard_pid=$!; if ! register_test_pid "$guard_pid"; then exit 125; fi
@@ -2048,6 +2062,18 @@ run_term_late_focus_case() {
     sleep 0.02
   done
   if [[ ! -f "$barrier_ready" ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
+  for _attempt in {1..200}; do
+    if [[ -f "$armed_path" && ! -L "$armed_path" && -f "$ready" && ! -L "$ready" && -s "$pid_path" && ! -L "$pid_path" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$armed_path" || -L "$armed_path" || ! -f "$ready" || -L "$ready" || ! -s "$pid_path" || -L "$pid_path" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "TERM late armed/fake準備が期限内に成立しませんでした。" >&2
+    exit 1
+  fi
   if ! refresh_test_pid_command 0 || ! test_pid_matches 0; then terminate_test_pids || true; exit 125; fi
   kill -s TERM "$guard_pid"; kill -s TERM "$guard_pid" 2>/dev/null || true; kill -s TERM "$guard_pid" 2>/dev/null || true
   for _attempt in {1..100}; do [[ -f "$marker" ]] && break; sleep 0.02; done
