@@ -61,6 +61,7 @@ invalid_pause_parent=""
 cleanup() {
 	local exit_status="$?" worktree_cleanup_failed=0
 	trap - EXIT HUP INT TERM
+	trap '' HUP INT TERM
 	if [[ -e "$dirty_marker" ]]; then
 		unlink "$dirty_marker"
 	fi
@@ -100,6 +101,9 @@ cleanup() {
 	exit "$exit_status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$transaction_parent"
 export TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT="$transaction_parent"

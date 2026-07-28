@@ -35,6 +35,7 @@ tracked_before="$(shasum -a 256 "$tracked_target" | awk '{print $1}')"
 cleanup() {
 	local exit_status="$?"
 	trap - EXIT HUP INT TERM
+	trap '' HUP INT TERM
 	for path in "${source_a-}" "${source_b-}" "${barrier_source-}"; do
 		if [[ -n "$path" && -e "$path" ]]; then unlink "$path"; fi
 	done
@@ -61,6 +62,9 @@ cleanup() {
 	exit "$exit_status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$fake_bin"
 cat > "$fake_bin/swiftc" <<'FAKE_SWIFTC'

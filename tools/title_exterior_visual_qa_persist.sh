@@ -27,6 +27,7 @@ managed_spawn_in_progress=0
 managed_clear_in_progress=0
 managed_signal_pending=0
 managed_wait_in_progress=0
+managed_cleanup_required=0
 restore_barrier_marker_created=0
 restore_barrier_marker_inode=""
 restore_barrier_marker_owner=""
@@ -282,10 +283,6 @@ restore_persist_evidence() {
       create_restore_barrier_marker || return 1
 		while [[ -e "$barrier_gate" || -L "$barrier_gate" ]]; do sleep 0.05; done
 	fi
-	if [[ "$target" == "${persist_tracked_paths[0]}" && -n "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER:-}" ]]; then
-		title_exterior_prepare_barrier_marker "$TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_GATE:-}" || return 1
-		title_exterior_wait_barrier_gate "$TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_GATE:-}" || return 1
-	fi
 	if ! lock_matches_snapshot; then
       mkdir -p "$persist_backup_root/recovery"
       recovery_tmp="$persist_backup_root/recovery/${target_base}.$$.restore"
@@ -293,9 +290,23 @@ restore_persist_evidence() {
         echo "persist evidence restore could not retain staged recovery copy: $target" >&2
         return 1
       fi
-      echo "persist evidence restore refused immediately before replace; retained staged recovery: $recovery_tmp" >&2
-      return 1
-    fi
+		echo "persist evidence restore refused immediately before replace; retained staged recovery: $recovery_tmp" >&2
+		return 1
+	fi
+	if [[ "$target" == "${persist_tracked_paths[0]}" && -n "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER:-}" ]]; then
+		title_exterior_prepare_barrier_marker "$TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_GATE:-}" || return 1
+		title_exterior_wait_barrier_gate "$TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_GATE:-}" || return 1
+		if ! lock_matches_snapshot; then
+			mkdir -p "$persist_backup_root/recovery"
+			recovery_tmp="$persist_backup_root/recovery/${target_base}.$$.restore"
+			if ! mv -f "$restore_tmp" "$recovery_tmp"; then
+				echo "persist evidence restore could not retain staged recovery copy after final-check barrier: $target" >&2
+				return 1
+			fi
+			echo "persist evidence restore refused after final lock check; retained staged recovery: $recovery_tmp" >&2
+			return 1
+		fi
+	fi
     if ! mv -f "$restore_tmp" "$target"; then
       echo "persist evidence restore could not publish restored target: $target" >&2
       [[ -e "$restore_tmp" && ! -L "$restore_tmp" ]] && unlink "$restore_tmp"
@@ -572,6 +583,10 @@ terminate_managed_child() {
 		collect_managed_descendants
 	fi
 	if [[ "${#managed_snapshot_pids[@]}" -eq 0 ]]; then
+		if [[ "$managed_cleanup_required" == "1" ]]; then
+			echo "persist cleanup has no verified process snapshot after runner failure; preserving recovery state" >&2
+			return 1
+		fi
 		# The runner may have completed in the wait-to-clear signal window.
 		# There is no live identity to signal, but the stale shell state must be
 		# cleared so cleanup can still release/restore safely.
@@ -643,6 +658,7 @@ terminate_managed_child() {
 
 run_managed() {
 	local child_status=0 child_log_dir pending_signal=0
+	managed_cleanup_required=0
 	child_log_dir="${TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR:-/private/tmp}"
 	[[ -d "$child_log_dir" && ! -L "$child_log_dir" ]] || {
 		echo "persist child log directory must be a physical directory: $child_log_dir" >&2
@@ -746,6 +762,11 @@ run_managed() {
 			managed_snapshot_state=$?
 		fi
 		[[ "$managed_snapshot_state" == "1" ]] || managed_keep_state=1
+	fi
+	if [[ "$child_status" == "125" && "${#managed_snapshot_pids[@]}" -eq 0 ]]; then
+		managed_cleanup_required=1
+		managed_keep_state=1
+		echo "persist runner failure left no verified process snapshot; retaining cleanup state" >&2
 	fi
 	if [[ "$child_status" == "125" ]]; then
 		managed_keep_state=1

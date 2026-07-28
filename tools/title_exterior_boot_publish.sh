@@ -115,6 +115,7 @@ if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_MARKER:-}" ]]; then
 	[[ ! -e "$gate" && ! -L "$gate" ]] || { echo "boot publish pause gate timed out" >&2; exit 125; }
 	assert_inherited_lock_owner || exit 125
 fi
+assert_inherited_lock_owner || exit 125
 if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER:-}" ]]; then
 	barrier_marker="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER}"
 	barrier_gate="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_GATE:-}"
