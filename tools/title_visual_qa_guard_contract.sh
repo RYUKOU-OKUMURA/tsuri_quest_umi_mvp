@@ -821,7 +821,26 @@ time.sleep(30)
 marker.write_text("orphan", encoding="utf-8")
 PY
   : >"$TSURI_TITLE_GUARD_FAKE_READY"
-  trap '' HUP INT TERM
+  spawn_term_late_daemon() {
+    python3 "${TSURI_TITLE_GUARD_FAKE_TERM_LATE_DAEMON_PID_PATH}" <<'PY' &
+import os, signal, sys
+path = sys.argv[1]
+child = os.fork()
+if child:
+    os._exit(0)
+os.setsid()
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+    handle.flush()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.execl("/bin/sleep", "sleep", "30")
+PY
+  }
+  if [[ -n "${TSURI_TITLE_GUARD_FAKE_TERM_LATE_DAEMON_PID_PATH:-}" ]]; then
+    trap 'spawn_term_late_daemon; exit 0' HUP INT TERM
+  else
+    trap '' HUP INT TERM
+  fi
   if [[ "${TSURI_TITLE_GUARD_FAKE_STATIC_HANG:-0}" == "1" ]]; then
     python3 - <<'PY'
 import signal
@@ -1846,6 +1865,72 @@ PARALLEL_ONE_PREFIX="tsuri_title_guard_contract_parallel_one_${TOKEN}"
 PARALLEL_TWO_PREFIX="tsuri_title_guard_contract_parallel_two_${TOKEN}"
 HANG_PREFIX="tsuri_title_guard_contract_hang_${TOKEN}"
 
+run_pending_wait_focus_case() {
+  local signal_name="$1" expected_status="$2"
+  local prefix="tsuri_title_guard_contract_pending_wait_${signal_name}_${TOKEN}"
+  local hook_dir ready barrier_ready marker release pid_path log_path guard_pid runner_pid="" status=0
+  hook_dir="$(create_hook_dir)"
+  barrier_ready="$hook_dir/wait.ready"
+  marker="$hook_dir/signal.marker"
+  release="$hook_dir/wait.release"
+  ready="$CONTRACT_ROOT/${prefix}.ready"
+  pid_path="$CONTRACT_ROOT/${prefix}.pid"
+  log_path="$CONTRACT_ROOT/${prefix}.log"
+  env -u TSURI_GODOT_HOME GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" TSURI_TITLE_GUARD_TEST_MODE=contract \
+    TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" TSURI_TITLE_GUARD_TEST_BARRIER_KIND=wait \
+    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 \
+    TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 TSURI_TITLE_GUARD_FAKE_HANG=1 \
+    TSURI_TITLE_GUARD_FAKE_READY="$ready" TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" \
+    TSURI_TITLE_GUARD_FAKE_MARKER="$CONTRACT_ROOT/${prefix}.marker" \
+    "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
+  guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then exit 125; fi
+  for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
+  if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then cat "$log_path" >&2 || true; exit 1; fi
+  for _attempt in {1..150}; do
+    runner_pid="$(ps -ww -Ao pid=,ppid=,command= | awk -v parent="$guard_pid" '$2 == parent && $0 ~ /export_command_runner.py run/ {first=$1} END {if (first != "") print first}')"
+    [[ -n "$runner_pid" ]] && break
+    sleep 0.02
+  done
+  if [[ -z "$runner_pid" ]] || ! register_test_pid "$runner_pid" || ! test_pid_matches 1; then terminate_test_pids || true; exit 125; fi
+  kill -s "$signal_name" "$guard_pid"; kill -s "$signal_name" "$guard_pid" 2>/dev/null || true; kill -s "$signal_name" "$guard_pid" 2>/dev/null || true
+  for _attempt in {1..100}; do [[ -f "$marker" ]] && break; sleep 0.02; done
+  if [[ ! -f "$marker" ]] || ! create_hook_entry "$hook_dir" wait.release; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
+  if wait "$guard_pid"; then status=0; else status=$?; fi
+  if [[ "$status" -ne "$expected_status" ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
+  if ! terminate_test_pids; then exit 125; fi
+  assert_no_run_paths "$prefix"
+  assert_no_generated_pngs
+}
+
+run_term_late_focus_case() {
+  local prefix="tsuri_title_guard_contract_term_late_${TOKEN}" hook_dir ready barrier_ready marker pid_path late_pid_path log_path guard_pid status=0 late_pid=""
+  hook_dir="$(create_hook_dir)"; barrier_ready="$hook_dir/spawn.ready"; marker="$hook_dir/signal.marker"
+  ready="$CONTRACT_ROOT/${prefix}.ready"; pid_path="$CONTRACT_ROOT/${prefix}.pid"; late_pid_path="$CONTRACT_ROOT/${prefix}.late.pid"; log_path="$CONTRACT_ROOT/${prefix}.log"
+  env -u TSURI_GODOT_HOME GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" TSURI_TITLE_GUARD_TEST_MODE=contract \
+    TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" TSURI_TITLE_GUARD_TEST_BARRIER_KIND=spawn \
+    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 \
+    TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" \
+    TSURI_TITLE_GUARD_FAKE_MARKER="$CONTRACT_ROOT/${prefix}.marker" TSURI_TITLE_GUARD_FAKE_TERM_LATE_DAEMON_PID_PATH="$late_pid_path" \
+    "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
+  guard_pid=$!; if ! register_test_pid "$guard_pid"; then exit 125; fi
+  for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
+  if [[ ! -f "$barrier_ready" ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
+  kill -s TERM "$guard_pid"; kill -s TERM "$guard_pid" 2>/dev/null || true; kill -s TERM "$guard_pid" 2>/dev/null || true
+  for _attempt in {1..100}; do [[ -f "$marker" ]] && break; sleep 0.02; done
+  if [[ ! -f "$marker" ]] || ! create_hook_entry "$hook_dir" spawn.release; then terminate_test_pids || true; exit 1; fi
+  for _attempt in {1..200}; do [[ -s "$late_pid_path" ]] && break; sleep 0.02; done
+  if [[ ! -s "$late_pid_path" ]]; then terminate_test_pids || true; exit 1; fi
+  late_pid="$(<"$late_pid_path")"
+  if wait "$guard_pid"; then status=0; else status=$?; fi
+  if [[ "$status" -ne 143 ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
+  if kill -0 "$late_pid" 2>/dev/null; then register_test_pid "$late_pid" || true; terminate_test_pids || true; echo "TERM late leafが残りました。" >&2; exit 1; fi
+  if ! terminate_test_pids; then exit 125; fi
+  assert_no_run_paths "$prefix"; assert_no_generated_pngs
+}
+
 case "${TSURI_TITLE_GUARD_CONTRACT_FOCUSED:-}" in
   nonconvergence)
     run_descendant_nonconvergence_case
@@ -1857,6 +1942,15 @@ case "${TSURI_TITLE_GUARD_CONTRACT_FOCUSED:-}" in
     ;;
   late)
     run_late_wait_refresh_case
+    ;;
+  pending_wait)
+    for pending_signal in HUP INT TERM; do
+      case "$pending_signal" in HUP) pending_status=129 ;; INT) pending_status=130 ;; TERM) pending_status=143 ;; esac
+      run_pending_wait_focus_case "$pending_signal" "$pending_status"
+    done
+    ;;
+  term_late)
+    run_term_late_focus_case
     ;;
   "")
     ;;
