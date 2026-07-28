@@ -932,6 +932,9 @@ PY
 
 discover_owned_lease_processes() {
   local owner_pids pid parent_pid existing_index
+  if [[ -n "$ACTIVE_RUNNER_PID" ]] && [[ "$(process_liveness_state "$ACTIVE_RUNNER_PID" 2>/dev/null || true)" != "live" ]]; then
+    return 0
+  fi
   if [[ -z "$OWNER_LEASE_PATH" || -L "$OWNER_LEASE_PATH" || ! -f "$OWNER_LEASE_PATH" || -z "$OWNER_LEASE_ID" || -z "$OWNER_CONTROL_LEASE_PATH" || -L "$OWNER_CONTROL_LEASE_PATH" || ! -f "$OWNER_CONTROL_LEASE_PATH" || -z "$OWNER_CONTROL_LEASE_ID" ]]; then
     return 125
   fi
