@@ -15,6 +15,17 @@ early_fixture_cleanup() {
   if [[ -d "${fixture_root:-}" && ! -L "${fixture_root:-}" && "${fixture_root_created:-0}" == "1" ]]; then
     find "$fixture_root" -depth -delete
   fi
+  for _parallel_root in "${parallel_root_a:-}" "${parallel_root_b:-}"; do
+    [[ -n "$_parallel_root" && -d "$_parallel_root" && ! -L "$_parallel_root" ]] || continue
+    _parallel_real="$(cd "$_parallel_root" 2>/dev/null && pwd -P || true)"
+    [[ "$_parallel_real" == "$_parallel_root" && "$(dirname "$_parallel_real")" == "/private/tmp" ]] || continue
+    case "$(basename "$_parallel_real")" in
+      tsuri_title_persist_parallel_a.*|tsuri_title_persist_parallel_b.*) ;;
+      *) continue ;;
+    esac
+    [[ "$(stat -f '%Su' "$_parallel_real" 2>/dev/null || true)" == "$(id -un)" ]] || continue
+    find "$_parallel_real" -depth -delete
+  done
   exit "$status"
 }
 early_fixture_signal_cleanup() {
@@ -79,8 +90,8 @@ rg -q 'cannot override the production evidence lock path' "$fixture_root/real_re
 states=(normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact)
 stale_child_log="$fixture_root/stale_child.log"
 stale_child_log_created=1
-parallel_root_a="$fixture_root/parallel_a"
-parallel_root_b="$fixture_root/parallel_b"
+parallel_root_a="$(mktemp -d /private/tmp/tsuri_title_persist_parallel_a.XXXXXX)"
+parallel_root_b="$(mktemp -d /private/tmp/tsuri_title_persist_parallel_b.XXXXXX)"
 parallel_suffix="${fixture_root##*.}"
 parallel_lock_root_a="/private/tmp/tsuri_title_persist_parallel_a_${parallel_suffix}"
 parallel_lock_root_b="/private/tmp/tsuri_title_persist_parallel_b_${parallel_suffix}"
@@ -465,6 +476,11 @@ cleanup() {
     for lock_root in "$parallel_lock_root_a" "$parallel_lock_root_b"; do
       if [[ -d "$lock_root" && ! -L "$lock_root" ]]; then
         find "$lock_root" -depth -delete
+      fi
+    done
+    for parallel_root in "$parallel_root_a" "$parallel_root_b"; do
+      if [[ -d "$parallel_root" && ! -L "$parallel_root" && "$(dirname "$(cd "$parallel_root" && pwd -P)")" == "/private/tmp" && "$(stat -f '%Su' "$parallel_root")" == "$(id -un)" ]]; then
+        find "$parallel_root" -depth -delete
       fi
     done
   fi
@@ -1433,6 +1449,7 @@ TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$parallel_lock_root_a/tsuri_title_exteri
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_root_a/lock.trace" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$parallel_root_a/logs" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD="$parallel_log_record_a" \
+TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$parallel_root_a" \
 TSURI_PERSIST_CONTRACT_ROOT="$parallel_root_a" \
   "$parallel_root_a/tools/title_exterior_visual_qa_persist.sh" >"$parallel_root_a/wrapper.log" 2>&1 &
 parallel_persist_a=$!
@@ -1452,6 +1469,7 @@ TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$parallel_lock_root_b/tsuri_title_exteri
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_root_b/lock.trace" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$parallel_root_b/logs" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD="$parallel_log_record_b" \
+TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$parallel_root_b" \
 TSURI_PERSIST_CONTRACT_ROOT="$parallel_root_b" \
   "$parallel_root_b/tools/title_exterior_visual_qa_persist.sh" >"$parallel_root_b/wrapper.log" 2>&1 &
 parallel_persist_b=$!
