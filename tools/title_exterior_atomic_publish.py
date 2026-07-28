@@ -431,7 +431,7 @@ def _open_owned_staging_anchor(
         ):
             raise LockBoundaryError("staging lease identity changed")
         payload = os.pread(anchor_fd, 4096, 0).decode("ascii").strip().split("\t")
-        if payload[1] != owner_nonce or payload[2] != staging_name:
+        if len(payload) < 3 or payload[1] != owner_nonce or payload[2] != staging_name:
             raise LockBoundaryError("staging lease record is not for this nonce/name")
         expected_lengths = {"PENDING": 3, "READY": 8, "WRITTEN": 8, "LINKED": 9}
         if payload[0] not in expected_lengths or len(payload) != expected_lengths[payload[0]]:
@@ -628,6 +628,7 @@ def acquire_lock_once(
     temp_name = ""
     token_created = False
     lock_created = False
+    preserve_existing_pair = False
     lock_before: tuple[int, int] | None = None
     token_identity: tuple[int, int] | None = None
     staging_identity: tuple[int, int] | None = None
@@ -637,7 +638,7 @@ def acquire_lock_once(
     staging_fd = -1
 
     def rollback_owned_lock(lock_identity: tuple[int, int] | None) -> None:
-        if not lock_created or lock_identity is None:
+        if not lock_created or lock_identity is None or preserve_existing_pair:
             return
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -733,6 +734,7 @@ def acquire_lock_once(
             token_exists = False
         if token_exists:
             if lock_created:
+                preserve_existing_pair = True
                 raise LockBoundaryError("existing evidence lock token cannot be adopted by a new lock")
             _token_entry_from_dir(parent_fd, token_path.name)
             raise LockBoundaryError("existing evidence lock token cannot be adopted")
@@ -1406,7 +1408,9 @@ def safe_remove_marker(
             not stat.S_ISREG(entry_stat.st_mode)
             or entry_stat.st_uid != expected_uid
             or stat.S_IMODE(entry_stat.st_mode) != 0o600
+            or entry_stat.st_nlink != 1
             or (path_stat.st_dev, path_stat.st_ino) != identity
+            or path_stat.st_nlink != 1
             or (expected_identity is not None and identity != expected_identity)
             or f"{entry_stat.st_dev}:{entry_stat.st_ino}" != expected_dev_inode
             or entry_content != expected_content
@@ -1417,7 +1421,7 @@ def safe_remove_marker(
     try:
         parent_fd = os.open(
             parent,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
         )
         parent_stat = os.fstat(parent_fd)
         parent_path_stat = os.stat(parent, follow_symlinks=False)

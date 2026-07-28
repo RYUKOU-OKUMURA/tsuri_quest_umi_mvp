@@ -54,8 +54,8 @@ title_exterior_is_owned_fixture_worktree() {
 }
 
 title_exterior_create_durable_anchor_into() {
-	local destination="$1" anchor="$2" record="$3" uid supervisor_pid ready_path ack_path ack_nonce ack_inode
-	local ready_inode supervisor_status wait_try
+	local destination="$1" anchor="$2" record="$3" root_path="${4:-}" root_reservation="${5:-}" root_destination="${6:-}" uid supervisor_pid ready_path ack_path ack_nonce ack_inode parent_inode
+	local ready_inode supervisor_status wait_try root_binding=""
 	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
 	[[ -n "$anchor" && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
 	uid="$(id -u)" || return 125
@@ -65,16 +65,18 @@ title_exterior_create_durable_anchor_into() {
 	[[ ! -e "$ack_path" && ! -L "$ack_path" ]] || return 125
 	ack_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
 	[[ "$ack_nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
+	[[ -z "$root_path" || -n "$root_destination" ]] || root_destination="${destination}_root_inode"
 	# Bash 3 on macOS has no coproc.  The background Python watchdog therefore
 	# exposes READY through a caller-selected O_EXCL sidecar and receives only a
 	# wake signal.  The caller-created nonce sidecar is the actual capability;
 	# raw SIGUSR1 from another process can never complete this transaction.
-	python3 - "$anchor" "$record" "$uid" "$$" "$ready_path" "$ack_path" 3< <(printf '%s\n' "$ack_nonce") <<'PY' &
+	python3 - "$anchor" "$record" "$uid" "$$" "$ready_path" "$ack_path" "$root_path" "$root_reservation" 3< <(printf '%s\n' "$ack_nonce") <<'PY' &
 import errno
 import os
 import re
 import signal
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -85,13 +87,19 @@ uid = int(sys.argv[3])
 caller_pid = int(sys.argv[4])
 ready_path = Path(sys.argv[5])
 ack_path = Path(sys.argv[6])
+root_path = Path(sys.argv[7]) if sys.argv[7] else None
+reservation_path = Path(sys.argv[8]) if sys.argv[8] else None
 ack_nonce = os.read(3, 128).decode("ascii").strip()
 os.close(3)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 nonblock = getattr(os, "O_NONBLOCK", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
+root_enabled = root_path is not None or reservation_path is not None
 if (anchor_path.parent != ready_path.parent or ack_path.parent != anchor_path.parent
+        or (root_enabled and (root_path is None or reservation_path is None
+                              or root_path.parent != anchor_path.parent
+                              or reservation_path.parent != anchor_path.parent))
         or not re.fullmatch(r"[A-Za-z0-9._-]+", ack_path.name)
         or not re.fullmatch(r"[0-9a-f]{32}", ack_nonce)):
     raise SystemExit(125)
@@ -99,9 +107,18 @@ if not anchor_path.name or not ready_path.name:
     raise SystemExit(125)
 
 parent_fd = -1
+parent_chain = ()
 anchor_fd = -1
 ready_fd = -1
 ack_fd = -1
+reservation_fd = -1
+root_fd = -1
+anchor_content = expected
+reservation_content = ""
+root_identity = ""
+ready_payload = b""
+ack_payload = ""
+transferred = False
 acknowledged = False
 aborted = False
 
@@ -156,8 +173,185 @@ def remove_named_exact(name, expected_content):
         if fd >= 0:
             os.close(fd)
 
+def write_anchor(content):
+    global anchor_content
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    payload = (content + "\n").encode("ascii")
+    written = 0
+    while written < len(payload):
+        written += os.write(anchor_fd, payload[written:])
+    os.fsync(anchor_fd)
+    os.fsync(parent_fd)
+    anchor_content = content
+
+def write_reservation(content):
+    global reservation_content
+    os.ftruncate(reservation_fd, 0)
+    os.lseek(reservation_fd, 0, os.SEEK_SET)
+    payload = (content + "\n").encode("ascii")
+    written = 0
+    while written < len(payload):
+        written += os.write(reservation_fd, payload[written:])
+    os.fsync(reservation_fd)
+    os.fsync(parent_fd)
+    reservation_content = content
+
+def wait_gate(env_name):
+    gate_name = os.environ.get(env_name, "")
+    if not gate_name:
+        return
+    gate = Path(gate_name)
+    if gate.parent != anchor_path.parent or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name):
+        raise SystemExit(125)
+    gate_fd = -1
+    try:
+        gate_fd = os.open(gate.name, os.O_RDWR | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        gate_stat = os.fstat(gate_fd)
+        gate_path_stat = os.stat(gate.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (not stat.S_ISREG(gate_stat.st_mode) or gate_stat.st_uid != uid
+                or stat.S_IMODE(gate_stat.st_mode) & 0o022 or gate_stat.st_nlink != 1
+                or identity(gate_stat) != identity(gate_path_stat)):
+            raise SystemExit(125)
+        os.ftruncate(gate_fd, 0)
+        os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(gate_fd)
+    finally:
+        if gate_fd >= 0:
+            os.close(gate_fd)
+    while True:
+        if aborted:
+            raise SystemExit(125)
+        try:
+            os.stat(gate.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        time.sleep(0.02)
+
+def exact_root():
+    if root_fd < 0 or not root_identity:
+        return False
+    value = os.fstat(root_fd)
+    path_value = os.stat(root_path.name, dir_fd=parent_fd, follow_symlinks=False)
+    return (stat.S_ISDIR(value.st_mode) and value.st_uid == uid
+            and stat.S_IMODE(value.st_mode) == 0o700 and value.st_nlink >= 2
+            and identity(value) == root_identity and identity(path_value) == root_identity
+            and path_value.st_nlink >= 2 and not os.listdir(root_fd))
+
+def cleanup_partial():
+    if transferred:
+        return False
+    if ack_fd >= 0:
+        if not exact_remove(ack_fd, ack_path.name, identity(os.fstat(ack_fd)), ack_payload):
+            return False
+    if ready_fd >= 0:
+        if not exact_remove(ready_fd, ready_path.name, ready_identity, ready_payload.decode("ascii").rstrip("\n")):
+            return False
+    if root_fd >= 0:
+        if not exact_root():
+            return False
+        os.rmdir(root_path.name, dir_fd=parent_fd)
+    if reservation_fd >= 0:
+        value = os.fstat(reservation_fd)
+        path_value = os.stat(reservation_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (not stat.S_ISREG(value.st_mode) or value.st_uid != uid
+                or stat.S_IMODE(value.st_mode) != 0o600 or value.st_nlink != 1
+                or identity(value) != identity(path_value)
+                or path_value.st_nlink != 1
+                or os.pread(reservation_fd, 4096, 0).decode("ascii").rstrip("\n") != reservation_content):
+            return False
+        os.unlink(reservation_path.name, dir_fd=parent_fd)
+    if anchor_fd >= 0:
+        value = os.fstat(anchor_fd)
+        path_value = os.stat(anchor_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (not exact_regular(anchor_fd, anchor_path.name, identity(value), anchor_content)
+                or identity(path_value) != identity(value)):
+            return False
+        os.unlink(anchor_path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+    return True
+
+def process_start(pid):
+    try:
+        value = subprocess.check_output(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return " ".join(value.split())
+
+def reopen_parent_chain(path):
+    if not path.is_absolute():
+        raise SystemExit(125)
+    current_fd = os.open(os.sep, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+    chain = []
+    try:
+        prefix = Path(os.sep)
+        for component in path.parts[1:]:
+            next_fd = os.open(component, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec, dir_fd=current_fd)
+            next_stat = os.fstat(next_fd)
+            if not stat.S_ISDIR(next_stat.st_mode):
+                os.close(next_fd)
+                raise SystemExit(125)
+            os.close(current_fd)
+            current_fd = next_fd
+            prefix /= component
+            chain.append((str(prefix), identity(next_stat)))
+        return current_fd, tuple(chain)
+    except BaseException:
+        if current_fd >= 0:
+            os.close(current_fd)
+        raise
+
+caller_start = process_start(caller_pid)
+
+def verify_transfer_boundary():
+    """Rebind the final ownership transfer to the original parent generation.
+
+    The held descriptor is the cleanup authority, while the pathname traversal
+    is only accepted when every component still denotes the same chain.  The
+    caller is checked again immediately before the TRANSFERRED write; a
+    mismatch fails closed and leaves the held-FD cleanup path in control.
+    """
+    if os.getppid() != caller_pid or not caller_start or process_start(caller_pid) != caller_start:
+        raise SystemExit(125)
+    probe_fd, chain = reopen_parent_chain(anchor_path.parent)
+    try:
+        if chain != parent_chain or identity(os.fstat(probe_fd)) != parent_identity:
+            raise SystemExit(125)
+    finally:
+        os.close(probe_fd)
+    if os.getppid() != caller_pid or not caller_start or process_start(caller_pid) != caller_start:
+        raise SystemExit(125)
+
+def transfer_root_ownership():
+    global transferred
+    if not root_enabled:
+        return
+    wait_gate("TSURI_TITLE_EXTERIOR_ROOT_BEFORE_TRANSFER_GATE")
+    if not exact_root():
+        raise SystemExit(125)
+    reservation_value = os.fstat(reservation_fd)
+    reservation_path_value = os.stat(reservation_path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (identity(reservation_value) != reservation_identity
+            or identity(reservation_path_value) != reservation_identity
+            or reservation_value.st_nlink != 1 or reservation_path_value.st_nlink != 1
+            or os.pread(reservation_fd, 4096, 0).decode("ascii").rstrip("\n") != reservation_content):
+        raise SystemExit(125)
+    verify_transfer_boundary()
+    root_value = os.fstat(root_fd)
+    write_anchor(
+        f"TRANSFERRED\t{root_nonce}\t{root_path.name}\t{root_identity[0]}:{root_identity[1]}\t"
+        f"{reservation_identity[0]}:{reservation_identity[1]}\t{uid}\t0700\t{root_value.st_nlink}\t"
+        f"{parent_identity[0]}:{parent_identity[1]}"
+    )
+    transferred = True
+
 try:
-    parent_fd = os.open(anchor_path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+    parent_fd, parent_chain = reopen_parent_chain(anchor_path.parent)
+    parent_identity = identity(os.fstat(parent_fd))
     anchor_fd = os.open(anchor_path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
     payload = (expected + "\n").encode("ascii")
     written = 0
@@ -169,8 +363,51 @@ try:
         raise SystemExit(125)
     os.fsync(anchor_fd)
     os.fsync(parent_fd)
+    if root_enabled:
+        anchor_fields = expected.split("\t")
+        if len(anchor_fields) != 3 or anchor_fields[0] != "PENDING" or not re.fullmatch(r"[0-9a-f]{32}", anchor_fields[1]):
+            raise SystemExit(125)
+        root_nonce = anchor_fields[1]
+        reservation_fd = os.open(
+            reservation_path.name,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        reservation_value = os.fstat(reservation_fd)
+        reservation_identity = identity(reservation_value)
+        if (not stat.S_ISREG(reservation_value.st_mode) or reservation_value.st_uid != uid
+                or stat.S_IMODE(reservation_value.st_mode) != 0o600 or reservation_value.st_nlink != 1):
+            raise SystemExit(125)
+        write_reservation(f"PENDING\t{root_path.name}\t{uid}")
+        write_anchor(f"RESERVED\t{root_nonce}\t{root_path.name}\t{reservation_identity[0]}:{reservation_identity[1]}\t{uid}")
+        wait_gate("TSURI_TITLE_EXTERIOR_ROOT_AFTER_RESERVATION_GATE")
+        os.mkdir(root_path.name, 0o700, dir_fd=parent_fd)
+        root_fd = os.open(root_path.name, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        root_value = os.fstat(root_fd)
+        root_path_value = os.stat(root_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        root_identity = identity(root_value)
+        if (not stat.S_ISDIR(root_value.st_mode) or root_value.st_uid != uid
+                or stat.S_IMODE(root_value.st_mode) != 0o700 or root_value.st_nlink < 2
+                or identity(root_path_value) != root_identity or root_path_value.st_nlink < 2):
+            raise SystemExit(125)
+        write_anchor(
+            f"ROOT\t{root_nonce}\t{root_path.name}\t{root_identity[0]}:{root_identity[1]}\t"
+            f"{reservation_identity[0]}:{reservation_identity[1]}\t{uid}\t0700\t{root_value.st_nlink}"
+        )
+        wait_gate("TSURI_TITLE_EXTERIOR_ROOT_AFTER_MKDIR_GATE")
+        write_reservation(
+            f"READY\t{root_path.name}\t{root_identity[0]}:{root_identity[1]}\t{uid}\t0700\t{root_value.st_nlink}\t1"
+        )
     ready_fd = os.open(ready_path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
-    ready_payload = f"READY\t{anchor_identity[0]}:{anchor_identity[1]}\n".encode("ascii")
+    parent_value = os.fstat(parent_fd)
+    parent_identity = identity(parent_value)
+    if parent_identity != identity(os.fstat(parent_fd)):
+        raise SystemExit(125)
+    ready_fields = ["READY", f"{anchor_identity[0]}:{anchor_identity[1]}", f"{parent_identity[0]}:{parent_identity[1]}"]
+    if root_enabled:
+        ready_fields.append(f"{root_identity[0]}:{root_identity[1]}")
+    ready_payload = ("\t".join(ready_fields) + "\n").encode("ascii")
     written = 0
     while written < len(ready_payload):
         written += os.write(ready_fd, ready_payload[written:])
@@ -181,13 +418,31 @@ try:
     os.fsync(ready_fd)
     os.fsync(parent_fd)
     ack_payload = f"ACK\t{ack_nonce}\t{anchor_identity[0]}:{anchor_identity[1]}"
+    if root_enabled:
+        ack_payload += f"\t{root_identity[0]}:{root_identity[1]}"
     while True:
         if os.getppid() != caller_pid or aborted:
             raise SystemExit(125)
         if acknowledged:
-            if not exact_regular(anchor_fd, anchor_path.name, anchor_identity, expected):
+            if not exact_regular(anchor_fd, anchor_path.name, anchor_identity, anchor_content):
                 raise SystemExit(125)
-            ack_fd = os.open(ack_path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+            if root_enabled:
+                if not exact_root():
+                    raise SystemExit(125)
+                reservation_value = os.fstat(reservation_fd)
+                reservation_path_value = os.stat(reservation_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if (identity(reservation_value) != reservation_identity
+                        or identity(reservation_path_value) != reservation_identity
+                        or os.pread(reservation_fd, 4096, 0).decode("ascii").rstrip("\n") != reservation_content):
+                    raise SystemExit(125)
+                ack_fd = os.open(ack_path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+                ack_value = os.fstat(ack_fd)
+                ack_identity = identity(ack_value)
+                if not exact_regular(ack_fd, ack_path.name, ack_identity, ack_payload):
+                    raise SystemExit(125)
+                transfer_root_ownership()
+            if ack_fd < 0:
+                ack_fd = os.open(ack_path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
             ack_value = os.fstat(ack_fd)
             ack_identity = identity(ack_value)
             if not exact_regular(ack_fd, ack_path.name, ack_identity, ack_payload):
@@ -200,32 +455,26 @@ try:
                 raise SystemExit(125)
             os.close(ready_fd)
             ready_fd = -1
-            os.close(anchor_fd)
-            anchor_fd = -1
-            os.close(parent_fd)
-            parent_fd = -1
             raise SystemExit(0)
         time.sleep(0.02)
 except SystemExit as exc:
     status = int(exc.code or 0)
     if status != 0:
-        if anchor_fd >= 0:
-            exact_remove(anchor_fd, anchor_path.name, locals().get("anchor_identity", (-1, -1)), expected)
-        if ready_fd >= 0:
-            exact_remove(ready_fd, ready_path.name, locals().get("ready_identity", (-1, -1)), locals().get("ready_payload", b"").decode("ascii").rstrip("\n"))
-        if parent_fd >= 0:
-            remove_named_exact(ack_path.name, locals().get("ack_payload", ""))
+        try:
+            if parent_fd >= 0:
+                cleanup_partial()
+        except OSError:
+            pass
     raise
 except Exception:
-    if anchor_fd >= 0:
-        exact_remove(anchor_fd, anchor_path.name, locals().get("anchor_identity", (-1, -1)), expected)
-    if ready_fd >= 0:
-        exact_remove(ready_fd, ready_path.name, locals().get("ready_identity", (-1, -1)), locals().get("ready_payload", b"").decode("ascii").rstrip("\n"))
-    if parent_fd >= 0:
-        remove_named_exact(ack_path.name, locals().get("ack_payload", ""))
+    try:
+        if parent_fd >= 0:
+            cleanup_partial()
+    except OSError:
+        pass
     raise SystemExit(125)
 finally:
-    for fd in (ack_fd, ready_fd, anchor_fd, parent_fd):
+    for fd in (ack_fd, ready_fd, root_fd, reservation_fd, anchor_fd, parent_fd):
         if fd >= 0:
             try:
                 os.close(fd)
@@ -240,19 +489,23 @@ PY
 		fi
 		sleep 0.01
 	done
-	[[ "$supervisor_identity" == "$supervisor_pid|"* ]] || return 125
+	if [[ "$supervisor_identity" != "$supervisor_pid|"* ]]; then
+		return 125
+	fi
 	ready_inode=""
 	for wait_try in $(seq 1 250); do
 		if [[ -e "$ready_path" || -L "$ready_path" ]]; then
-			if ! title_exterior_read_ready_inode_into ready_inode "$ready_path"; then
+			if ! title_exterior_read_ready_inode_into ready_inode "$ready_path" "${destination}_parent_inode" "$root_destination"; then
 				title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
 				title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+				title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 				return 125
 			fi
 			break
 		fi
 		if ! kill -0 "$supervisor_pid" 2>/dev/null; then
 			title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 			return 125
 		fi
 		sleep 0.01
@@ -260,39 +513,68 @@ PY
 	if [[ ! "$ready_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
 		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
 		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
+	fi
+	local parent_destination="${destination}_parent_inode"
+	parent_inode="${!parent_destination}"
+	if [[ ! "$parent_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
+		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
+		return 125
+	fi
+	if [[ -n "$root_destination" ]]; then
+		local root_value="${!root_destination}"
+		if [[ ! "$root_value" =~ ^[0-9]+:[0-9]+$ ]]; then
+			title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
+			title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
+			return 125
+		fi
+		root_binding="$root_value"
 	fi
 	printf -v "$destination" '%s' "$ready_inode"
 	local ack_gate="${TSURI_TITLE_EXTERIOR_ACK_BEFORE_CREATE_GATE:-}"
 	if [[ -n "$ack_gate" ]]; then
-		[[ -f "$ack_gate" && ! -L "$ack_gate" ]] || return 125
+		if [[ ! -f "$ack_gate" || -L "$ack_gate" ]]; then
+			title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
+			title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
+			return 125
+		fi
 		printf '%s\n' "$supervisor_pid" >"$ack_gate"
 		while [[ -e "$ack_gate" || -L "$ack_gate" ]]; do
 			sleep 0.01
 		done
 	fi
-	title_exterior_create_ack_sidecar_into ack_inode "$ack_path" "$ack_nonce" "$ready_inode" || {
+	title_exterior_create_ack_sidecar_into ack_inode "$ack_path" "$ack_nonce" "$ready_inode" "$root_binding" || {
 		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
 		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
 	}
 	title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" USR1 || {
 		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
 		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
-		title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$ready_inode" || true
+			title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$ready_inode" "$root_binding" || true
+			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
 	}
 	title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 	supervisor_status="$TITLE_EXTERIOR_WAIT_STATUS"
 	if [[ "$supervisor_status" != "0" ]]; then
-		title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$ready_inode" || true
+			title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$ready_inode" "$root_binding" || true
+			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
 	fi
 }
 
 title_exterior_read_ready_inode_into() {
-	local destination="$1" ready_path="$2" output
+	local destination="$1" ready_path="$2" destination_parent="${3:-}" destination_root="${4:-}" output ready_identity parent_identity root_identity extra
 	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
+	[[ -z "$destination_parent" || "$destination_parent" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
+	[[ -z "$destination_root" || "$destination_root" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
 	[[ -n "$ready_path" ]] || return 125
 	output="$(python3 - "$ready_path" "$(id -u)" <<'PY'
 import os
@@ -321,17 +603,30 @@ try:
             or (value.st_dev, value.st_ino) != (path_value.st_dev, path_value.st_ino)):
         raise SystemExit(125)
     fields = os.pread(fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
-    if len(fields) != 2 or fields[0] != "READY" or not re.fullmatch(r"[0-9]+:[0-9]+", fields[1]):
+    if len(fields) not in {2, 3, 4} or fields[0] != "READY" or not re.fullmatch(r"[0-9]+:[0-9]+", fields[1]):
         raise SystemExit(125)
-    print(fields[1])
+    for field in fields[2:]:
+        if not re.fullmatch(r"[0-9]+:[0-9]+", field):
+            raise SystemExit(125)
+    print("\t".join(fields[1:]))
 finally:
     if fd >= 0:
         os.close(fd)
     os.close(parent_fd)
 PY
 )" || return 125
-	[[ "$output" =~ ^[0-9]+:[0-9]+$ ]] || return 125
-	printf -v "$destination" '%s' "$output"
+	IFS=$'\t' read -r ready_identity parent_identity root_identity extra <<<"$output"
+	[[ -z "$extra" ]] || return 125
+	[[ "$ready_identity" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	printf -v "$destination" '%s' "$ready_identity"
+	if [[ -n "$destination_parent" ]]; then
+		[[ "$parent_identity" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+		printf -v "$destination_parent" '%s' "$parent_identity"
+	fi
+	if [[ -n "$destination_root" ]]; then
+		[[ "$root_identity" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+		printf -v "$destination_root" '%s' "$root_identity"
+	fi
 }
 
 TITLE_EXTERIOR_WAIT_STATUS=125
@@ -435,13 +730,14 @@ title_exterior_wait_bounded() {
 }
 
 title_exterior_create_ack_sidecar_into() {
-	local destination="$1" ack_path="$2" nonce="$3" binding_inode="$4" output ack_base
+	local destination="$1" ack_path="$2" nonce="$3" binding_inode="$4" root_binding="${5:-}" output ack_base
 	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
 	ack_base="$(basename "$ack_path")"
 	[[ "$ack_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 125
 	[[ "$nonce" =~ ^[0-9a-f]{32}$ && "$binding_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	[[ -z "$root_binding" || "$root_binding" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 	[[ ! -e "$ack_path" && ! -L "$ack_path" ]] || return 125
-	output="$(python3 - "$ack_path" "$binding_inode" "$(id -u)" 3< <(printf '%s\n' "$nonce") <<'PY'
+	output="$(python3 - "$ack_path" "$binding_inode" "$(id -u)" "$root_binding" 3< <(printf '%s\n' "$nonce") <<'PY'
 import os
 import re
 import stat
@@ -451,6 +747,7 @@ from pathlib import Path
 path = Path(sys.argv[1])
 binding = sys.argv[2]
 uid = int(sys.argv[3])
+root_binding = sys.argv[4]
 nonce = os.read(3, 128).decode("ascii").strip()
 os.close(3)
 nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -459,12 +756,14 @@ cloexec = getattr(os, "O_CLOEXEC", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 if (not re.fullmatch(r"[A-Za-z0-9._-]+", path.name)
         or not re.fullmatch(r"[0-9a-f]{32}", nonce)
-        or not re.fullmatch(r"[0-9]+:[0-9]+", binding)):
+        or not re.fullmatch(r"[0-9]+:[0-9]+", binding)
+        or (root_binding and not re.fullmatch(r"[0-9]+:[0-9]+", root_binding))):
     raise SystemExit(125)
 parent_fd = -1
 fd = -1
 created = False
-payload = f"ACK\t{nonce}\t{binding}\n".encode("ascii")
+payload = f"ACK\t{nonce}\t{binding}" + (f"\t{root_binding}" if root_binding else "")
+payload = (payload + "\n").encode("ascii")
 try:
     parent_fd = os.open(path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
     fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
@@ -508,10 +807,11 @@ PY
 }
 
 title_exterior_remove_ack_sidecar() {
-	local ack_path="$1" expected_inode="$2" nonce="$3" binding_inode="$4"
+	local ack_path="$1" expected_inode="$2" nonce="$3" binding_inode="$4" root_binding="${5:-}"
 	[[ "$expected_inode" =~ ^[0-9]+:[0-9]+$ && "$nonce" =~ ^[0-9a-f]{32}$ && "$binding_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	[[ -z "$root_binding" || "$root_binding" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 	[[ ! -e "$ack_path" && ! -L "$ack_path" ]] && return 0
-	python3 - "$ack_path" "$expected_inode" "$nonce" "$binding_inode" "$(id -u)" <<'PY'
+python3 - "$ack_path" "$expected_inode" "$nonce" "$binding_inode" "$(id -u)" "$root_binding" <<'PY'
 import os
 import stat
 import sys
@@ -522,6 +822,7 @@ expected = tuple(int(part) for part in sys.argv[2].split(":", 1))
 nonce = sys.argv[3]
 binding = sys.argv[4]
 uid = int(sys.argv[5])
+root_binding = sys.argv[6]
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 nonblock = getattr(os, "O_NONBLOCK", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -533,7 +834,7 @@ try:
     fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     value = os.fstat(fd)
     path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-    payload = f"ACK\t{nonce}\t{binding}\n".encode("ascii")
+    payload = (f"ACK\t{nonce}\t{binding}" + (f"\t{root_binding}" if root_binding else "") + "\n").encode("ascii")
     if ((value.st_dev, value.st_ino) != expected
             or (path_value.st_dev, path_value.st_ino) != expected
             or not stat.S_ISREG(value.st_mode) or value.st_uid != uid
@@ -582,6 +883,47 @@ finally:
     if fd >= 0:
         os.close(fd)
     os.close(parent_fd)
+PY
+}
+
+title_exterior_cleanup_durable_anchor_on_failure() {
+	local anchor="$1" record="$2"
+	python3 - "$anchor" "$record" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+record = sys.argv[2]
+uid = int(sys.argv[3])
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+parent_fd = -1
+fd = -1
+try:
+    parent_fd = os.open(path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    value = os.fstat(fd)
+    path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(value.st_mode) or value.st_uid != uid
+            or stat.S_IMODE(value.st_mode) != 0o600 or value.st_nlink != 1
+            or path_value.st_nlink != 1
+            or (value.st_dev, value.st_ino) != (path_value.st_dev, path_value.st_ino)
+            or os.pread(fd, 4096, 0).decode("ascii").rstrip("\n") != record):
+        raise SystemExit(125)
+    os.unlink(path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+finally:
+    if fd >= 0:
+        os.close(fd)
+    if parent_fd >= 0:
+        os.close(parent_fd)
 PY
 }
 
@@ -768,7 +1110,7 @@ try:
             value = os.fstat(fd)
             path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
             expected_nlink = int(fields[6]) - removed
-            if fields[0] == "READY" and marker and temp and removed == 0:
+            if fields[0] == "READY" and temp and removed == 0:
                 expected_nlink = 2
             if ((value.st_dev, value.st_ino) != expected_entry or (path_value.st_dev, path_value.st_ino) != expected_entry
                     or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or value.st_nlink != expected_nlink
@@ -861,10 +1203,17 @@ try:
     gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE", "")
     if gate_name:
         gate = Path(gate_name)
-        if gate.parent != path.parent or gate.is_symlink() or not gate.is_file():
+        if gate.parent != path.parent or not gate.name or "/" in gate.name:
             raise SystemExit(125)
-        gate_fd = os.open(gate.name, os.O_WRONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        gate_fd = os.open(gate.name, os.O_RDWR | nofollow | nonblock | cloexec, dir_fd=parent_fd)
         try:
+            gate_stat = os.fstat(gate_fd)
+            gate_path_stat = os.stat(gate.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(gate_stat.st_mode) or gate_stat.st_uid != os.getuid()
+                    or stat.S_IMODE(gate_stat.st_mode) & 0o022 or gate_stat.st_nlink != 1
+                    or gate_path_stat.st_nlink != 1
+                    or (gate_stat.st_dev, gate_stat.st_ino) != (gate_path_stat.st_dev, gate_path_stat.st_ino)):
+                raise SystemExit(125)
             os.ftruncate(gate_fd, 0)
             os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
             os.fsync(gate_fd)
@@ -930,6 +1279,7 @@ try:
         raise SystemExit(125)
     os.link(Path(temp).name, Path(marker).name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
     os.fsync(parent_fd)
+    temp_stat = os.fstat(temp_fd)
     marker_fd = os.open(Path(marker).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     marker_stat = os.fstat(marker_fd)
     temp_path = os.stat(Path(temp).name, dir_fd=parent_fd, follow_symlinks=False)
