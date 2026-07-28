@@ -108,30 +108,37 @@ if [[ "${1:-}" == "--term-ownership-focus" ]]; then
 fi
 
 term_ownership_negative_focus_log=""
+term_ownership_negative_focus_result=""
 cleanup_term_ownership_negative_focus() {
     if [[ -n "$term_ownership_negative_focus_log" && -e "$term_ownership_negative_focus_log" && ! -L "$term_ownership_negative_focus_log" ]]; then
         unlink "$term_ownership_negative_focus_log" 2>/dev/null || true
     fi
+    if [[ -n "$term_ownership_negative_focus_result" && -e "$term_ownership_negative_focus_result" && ! -L "$term_ownership_negative_focus_result" ]]; then
+        unlink "$term_ownership_negative_focus_result" 2>/dev/null || true
+    fi
 }
 
 run_term_ownership_negative_focus() {
-    local focus_status before_roots after_roots
+    local focus_status recorded_root
     rg -q -- '--term-ownership-negative-focus' "$ROOT/tools/title_exterior_visual_qa_persist.sh" || return 125
-    before_roots="$(find /private/tmp -maxdepth 1 -name 'tsuri_title_persist_term_negative_focus.*' -print | sort)"
     term_ownership_negative_focus_log="$(mktemp /private/tmp/tsuri_title_lease_term_ownership_negative.XXXXXX)"
+    term_ownership_negative_focus_result="$(mktemp /private/tmp/tsuri_title_lease_negative_root.XXXXXX)"
     trap cleanup_term_ownership_negative_focus EXIT
     set +e
-    "$ROOT/tools/title_exterior_visual_qa_persist.sh" --term-ownership-negative-focus >"$term_ownership_negative_focus_log" 2>&1
+    "$ROOT/tools/title_exterior_visual_qa_persist.sh" --term-ownership-negative-focus "$term_ownership_negative_focus_result" >"$term_ownership_negative_focus_log" 2>&1
     focus_status="$?"
     set -e
     cat "$term_ownership_negative_focus_log"
     [[ "$focus_status" == "0" ]] || return 125
-    rg -q '^title_exterior_visual_qa_persist: term ownership negative focus pass ppid1=reaped reclass=unregistered signal_failure=125 ledger=reset$' "$term_ownership_negative_focus_log" || return 125
-    after_roots="$(find /private/tmp -maxdepth 1 -name 'tsuri_title_persist_term_negative_focus.*' -print | sort)"
-    [[ "$before_roots" == "$after_roots" ]] || return 125
+    rg -q '^title_exterior_visual_qa_persist: term ownership negative focus pass ppid1=reaped reclass=unregistered\(rc125\)=no-signal trace-preserved signal_failure=125 ledger=reset$' "$term_ownership_negative_focus_log" || return 125
+    [[ -f "$term_ownership_negative_focus_result" && ! -L "$term_ownership_negative_focus_result" ]] || return 125
+    recorded_root="$(<"$term_ownership_negative_focus_result")"
+    [[ "$recorded_root" == /private/tmp/tsuri_title_persist_term_negative_focus.* && "$(dirname "$recorded_root")" == /private/tmp ]] || return 125
+    [[ ! -e "$recorded_root" && ! -L "$recorded_root" ]] || return 125
     trap - EXIT
     cleanup_term_ownership_negative_focus
     term_ownership_negative_focus_log=""
+    term_ownership_negative_focus_result=""
     echo "title_exterior_lease_negative_contract: term ownership negative focus pass rc=0 roots=0"
 }
 
