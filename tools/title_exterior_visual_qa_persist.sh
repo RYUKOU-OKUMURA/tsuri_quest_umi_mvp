@@ -1886,13 +1886,16 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return "$cleanup_status"
 	}
 	focus_cleanup_case_handoff() {
-		local case_key="$1" case_dir="$outer_identity_focus_root/$1" marker handoff_root child remaining
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" marker handoff_root child remaining allow_missing="${2:-0}"
 		if [[ ! -e "$case_dir" ]]; then
 			return 0
 		fi
 		[[ -d "$case_dir" && ! -L "$case_dir" ]] || return 1
 		marker="$case_dir/handoff.root"
-		[[ -e "$marker" || -L "$marker" ]] || return 0
+		if [[ ! -e "$marker" && ! -L "$marker" ]]; then
+			[[ "$allow_missing" == "1" ]] || return 1
+			return 0
+		fi
 		[[ ! -L "$marker" && -s "$marker" ]] || return 1
 		handoff_root="$(<"$marker")"
 		[[ -n "$handoff_root" && "$handoff_root" != "pending" ]] || return 1
@@ -2261,6 +2264,7 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	focus_target_extra_start=""
 	focus_target_extra_parent=""
 	focus_target_extra_group=""
+	focus_target_extra_reparentable=0
 	focus_target_signal_marker=""
 	focus_target_signal_sender_pid=""
 	focus_target_register_process() {
@@ -2292,9 +2296,16 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 			create_owned_fixture_file "$focus_target_signal_marker" "cleanup-start" || cleanup_status=1
 		fi
 		if [[ -n "$focus_target_extra_pid" ]]; then
-			focus_classify_wrapper_identity "$focus_target_extra_pid" "$focus_target_extra_start" "$focus_target_extra_parent" "$focus_target_extra_group"
-			extra_status=$?
-			if [[ "$extra_status" == "0" && "$focus_wrapper_state" == "owned" ]]; then
+			if [[ "$focus_target_extra_reparentable" == "1" && -f "$outer_identity_focus_root/reparent/runner.pid" && -f "$outer_identity_focus_root/reparent/runner.identity" ]]; then
+				focus_signal_recorded_identity "$outer_identity_focus_root/reparent/runner.identity"
+				extra_status=$?
+			else
+				focus_classify_wrapper_identity "$focus_target_extra_pid" "$focus_target_extra_start" "$focus_target_extra_parent" "$focus_target_extra_group"
+				extra_status=$?
+			fi
+			if [[ "$focus_target_extra_reparentable" == "1" && "$extra_status" == "0" ]]; then
+				:
+			elif [[ "$extra_status" == "0" && "$focus_wrapper_state" == "owned" ]]; then
 				kill -KILL "$focus_target_extra_pid" 2>/dev/null || true
 			elif [[ "$extra_status" != "0" && "$focus_wrapper_state" != "zombie" && "$focus_wrapper_state" != "gone" ]]; then
 				cleanup_status=1
@@ -2331,14 +2342,20 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		for case_key in pending-invalid zombie reparent record-pair pgid tristate normal-success double-signal forced-failure; do
 			if [[ -d "$outer_identity_focus_root/$case_key" && ! -L "$outer_identity_focus_root/$case_key" ]]; then
 				focus_cleanup_case_recorded_processes "$case_key" || cleanup_status=1
-				focus_cleanup_case_handoff "$case_key" || cleanup_status=1
+				focus_cleanup_case_handoff "$case_key" 1 || cleanup_status=1
 				focus_cleanup_case_child_logs "$case_key" || cleanup_status=1
 			fi
 		done
-		if [[ -d "$outer_identity_focus_root" && ! -L "$outer_identity_focus_root" ]]; then
-			find "$outer_identity_focus_root" -depth -delete || cleanup_status=1
+		# Preserve the owned diagnostic root whenever any process, pair, lease, or
+		# log retirement failed. Deleting it is authorized only after every
+		# identity-bound cleanup above has succeeded; this keeps the recovery
+		# records available for the sticky rc125 path.
+		if [[ "$cleanup_status" == "0" ]]; then
+			if [[ -d "$outer_identity_focus_root" && ! -L "$outer_identity_focus_root" ]]; then
+				find "$outer_identity_focus_root" -depth -delete || cleanup_status=1
+			fi
+			[[ ! -e "$outer_identity_focus_root" ]] || cleanup_status=1
 		fi
-		[[ ! -e "$outer_identity_focus_root" ]] || cleanup_status=1
 		if [[ "$cleanup_status" != "0" ]]; then
 			status=125
 		fi
@@ -2596,6 +2613,7 @@ PY
 		focus_target_extra_group="$child_group"
 		create_owned_fixture_file "$pid_file" "$child_pid"
 		create_owned_fixture_file "$identity_file" "$child_pid|$child_start|$child_parent|$child_group"
+		focus_target_extra_reparentable=1
 		create_owned_fixture_file "$gate_file" "release"
 		wait "$holder_pid" 2>/dev/null || true
 		focus_target_clear_process
@@ -2616,6 +2634,7 @@ PY
 		focus_target_extra_start=""
 		focus_target_extra_parent=""
 		focus_target_extra_group=""
+		focus_target_extra_reparentable=0
 		! kill -0 "$child_pid" 2>/dev/null
 	}
 	focus_targeted_double_signal_case() {
