@@ -26,6 +26,7 @@ patterns = (
     "tsuri_title_lease_post_spawn_error.*",
     "tsuri_title_process_handoff_contract.*",
     "tsuri_title_process_handoff_nested.*",
+    "tsuri_title_process_handoff_generation.*",
     "tsuri_title_process_handoff_existing_regular.*",
     "tsuri_handoff_external.*",
     "tsuri_title_process_handoff_existing_symlink.*",

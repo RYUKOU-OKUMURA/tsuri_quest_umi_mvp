@@ -669,14 +669,35 @@ def _saved_group_is_empty(
     return not _verified_group_members(process_group_id, saved_members, saved_identity)
 
 
-def _lease_holders_except_runner(lease_configuration: tuple[str, str]) -> list[OwnerLeaseHolder]:
-    return [holder for holder in scan_owner_lease_holders(*lease_configuration) if holder.pid != os.getpid()]
+def _freeze_lease_holders(
+    lease_configuration: tuple[str, str],
+) -> frozenset[tuple[int, str]]:
+    """Freeze the inherited lease generation before spawning the managed child."""
+    return frozenset(
+        (holder.pid, holder.start)
+        for holder in scan_owner_lease_holders(*lease_configuration)
+    )
+
+
+def _lease_holders_except_runner(
+    lease_configuration: tuple[str, str],
+    baseline_exclusions: frozenset[tuple[int, str]] = frozenset(),
+) -> list[OwnerLeaseHolder]:
+    return [
+        holder
+        for holder in scan_owner_lease_holders(*lease_configuration)
+        if holder.pid != os.getpid()
+        and (holder.pid, holder.start) not in baseline_exclusions
+    ]
 
 
 def _lease_holder_is_current(
     lease_configuration: tuple[str, str],
     expected_holder: OwnerLeaseHolder,
+    baseline_exclusions: frozenset[tuple[int, str]] = frozenset(),
 ) -> bool:
+    if (expected_holder.pid, expected_holder.start) in baseline_exclusions:
+        return False
     _validate_lease_path(*lease_configuration)
     return any(
         holder.pid == expected_holder.pid and holder.start == expected_holder.start
@@ -689,8 +710,11 @@ def _signal_one_lease_holder(
     holder: OwnerLeaseHolder,
     signum: int,
     signaled_keys: set[tuple[int, str]] | None = None,
+    baseline_exclusions: frozenset[tuple[int, str]] = frozenset(),
 ) -> bool:
     identity_key = (holder.pid, holder.start)
+    if identity_key in baseline_exclusions:
+        return False
     if signaled_keys is not None and identity_key in signaled_keys:
         return False
     pidfd: int | None = None
@@ -704,7 +728,9 @@ def _signal_one_lease_holder(
                 return False
             raise OwnerLeaseError("owned lease pidfd could not be opened") from error
     try:
-        if not _lease_holder_is_current(lease_configuration, holder):
+        if not _lease_holder_is_current(
+            lease_configuration, holder, baseline_exclusions
+        ):
             return False
         try:
             if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
@@ -729,10 +755,11 @@ def _signal_lease_holders(
     signaled_keys: set[tuple[int, str]] | None = None,
     covered_group_id: int | None = None,
     coordinator: _CleanupCoordinator | None = None,
+    baseline_exclusions: frozenset[tuple[int, str]] = frozenset(),
 ) -> list[OwnerLeaseHolder]:
     if signaled_keys is None and coordinator is not None:
         signaled_keys = coordinator.phase_process_ledger(signum)
-    holders = _lease_holders_except_runner(lease_configuration)
+    holders = _lease_holders_except_runner(lease_configuration, baseline_exclusions)
     for holder in holders:
         if covered_group_id is not None:
             covered_pairs = coordinator.group_covered.get(signum, set()) if coordinator else set()
@@ -741,7 +768,13 @@ def _signal_lease_holders(
                 # Later PGID changes do not justify a duplicate signal in
                 # the same phase.
                 continue
-        _signal_one_lease_holder(lease_configuration, holder, signum, signaled_keys)
+        _signal_one_lease_holder(
+            lease_configuration,
+            holder,
+            signum,
+            signaled_keys,
+            baseline_exclusions,
+        )
     return holders
 
 
@@ -841,10 +874,11 @@ def _wait_for_secondary_exit(
 def _wait_for_lease_exit(
     lease_configuration: tuple[str, str],
     timeout_seconds: float,
+    baseline_exclusions: frozenset[tuple[int, str]] = frozenset(),
 ) -> bool:
     deadline = time.monotonic() + timeout_seconds
     while True:
-        if not _lease_holders_except_runner(lease_configuration):
+        if not _lease_holders_except_runner(lease_configuration, baseline_exclusions):
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -928,12 +962,17 @@ def terminate_process_group(
     saved_members: list[dict[str, str]],
     secondary_configuration: tuple[str, str] | None,
     coordinator: _CleanupCoordinator | None = None,
+    baseline_exclusions: frozenset[tuple[int, str]] = frozenset(),
 ) -> bool:
     """Terminate only saved session members and independently verified run leases."""
     if coordinator is not None and coordinator.last_cleanup_result is not None:
         return coordinator.last_cleanup_result
     process_group_id = int(saved_identity["pgid"])
-    lease_holders = _lease_holders_except_runner(lease_configuration) if lease_configuration else []
+    lease_holders = (
+        _lease_holders_except_runner(lease_configuration, baseline_exclusions)
+        if lease_configuration
+        else []
+    )
     secondary_holders = (
         _secondary_holders_except_runner(secondary_configuration)
         if secondary_configuration
@@ -964,6 +1003,7 @@ def terminate_process_group(
             term_signaled_keys,
             covered_group_id=process_group_id,
             coordinator=coordinator,
+            baseline_exclusions=baseline_exclusions,
         )
     if secondary_configuration is not None:
         _signal_secondary_holders(
@@ -977,7 +1017,12 @@ def terminate_process_group(
         coordinator.phase = "grace"
     if (
         _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
-        and (lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds))
+        and (
+            lease_configuration is None
+            or _wait_for_lease_exit(
+                lease_configuration, grace_seconds, baseline_exclusions
+            )
+        )
         and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
     ):
         if coordinator is not None:
@@ -1000,6 +1045,7 @@ def terminate_process_group(
             kill_signaled_keys,
             covered_group_id=process_group_id,
             coordinator=coordinator,
+            baseline_exclusions=baseline_exclusions,
         )
     if secondary_configuration is not None:
         _signal_secondary_holders(
@@ -1013,7 +1059,12 @@ def terminate_process_group(
         coordinator.phase = "wait"
     result = (
         _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
-        and (lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds))
+        and (
+            lease_configuration is None
+            or _wait_for_lease_exit(
+                lease_configuration, grace_seconds, baseline_exclusions
+            )
+        )
         and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
     )
     if coordinator is not None:
@@ -1103,6 +1154,7 @@ def _emergency_cleanup_reserved_child(
     secondary_configuration: tuple[str, str] | None,
     coordinator: _CleanupCoordinator | None = None,
     reap_callback: Callable[[], int] | None = None,
+    baseline_exclusions: frozenset[tuple[int, str]] = frozenset(),
 ) -> bool:
     """Recover a Popen child when identity reservation itself failed.
 
@@ -1135,6 +1187,7 @@ def _emergency_cleanup_reserved_child(
                 signal.SIGTERM,
                 coordinator=coordinator,
                 covered_group_id=process_group_id,
+                baseline_exclusions=baseline_exclusions,
             )
         if secondary_configuration is not None:
             _signal_secondary_holders(
@@ -1152,7 +1205,9 @@ def _emergency_cleanup_reserved_child(
             group_empty = not _owned_pgid_has_live_members(process_group_id)
             lease_empty = (
                 lease_configuration is None
-                or not _lease_holders_except_runner(lease_configuration)
+                or not _lease_holders_except_runner(
+                    lease_configuration, baseline_exclusions
+                )
             )
             secondary_empty = (
                 secondary_configuration is None
@@ -1181,6 +1236,7 @@ def _emergency_cleanup_reserved_child(
                 signal.SIGKILL,
                 coordinator=coordinator,
                 covered_group_id=process_group_id,
+                baseline_exclusions=baseline_exclusions,
             )
         if secondary_configuration is not None:
             _signal_secondary_holders(
@@ -1198,7 +1254,9 @@ def _emergency_cleanup_reserved_child(
             group_empty = not _owned_pgid_has_live_members(process_group_id)
             lease_empty = (
                 lease_configuration is None
-                or not _lease_holders_except_runner(lease_configuration)
+                or not _lease_holders_except_runner(
+                    lease_configuration, baseline_exclusions
+                )
             )
             secondary_empty = (
                 secondary_configuration is None
@@ -1357,6 +1415,14 @@ def run_command(
     child_environment.pop(HANDOFF_RECORD_ENV, None)
     lease_configuration = _owner_lease_configuration()
     owner_lease_fd = open_owner_lease()
+    # The inherited lease generation belongs to an ancestor runner.  Freeze
+    # exact (pid,start) keys before Popen; a later PID reuse has a different
+    # start identity and therefore remains eligible for cleanup.
+    baseline_lease_holders = (
+        _freeze_lease_holders(lease_configuration)
+        if lease_configuration is not None
+        else frozenset()
+    )
     process: subprocess.Popen[bytes] | None = None
     saved_identity: dict[str, str] | None = None
     saved_members: list[dict[str, str]] = []
@@ -1404,6 +1470,7 @@ def run_command(
                         saved_members,
                         secondary_configuration,
                         coordinator=coordinator,
+                        baseline_exclusions=baseline_lease_holders,
                     )
                 except OwnerLeaseError:
                     cleanup_succeeded = False
@@ -1424,6 +1491,7 @@ def run_command(
                         secondary_configuration,
                         coordinator=coordinator,
                         reap_callback=reap_process,
+                        baseline_exclusions=baseline_lease_holders,
                     )
                 except (OwnerLeaseError, ChildProcessError):
                     cleanup_succeeded = False
@@ -1510,7 +1578,9 @@ def run_command(
                     int(saved_identity["pgid"]), saved_members, saved_identity
                 )
                 if lease_configuration is not None:
-                    surviving_processes += _lease_holders_except_runner(lease_configuration)
+                    surviving_processes += _lease_holders_except_runner(
+                        lease_configuration, baseline_lease_holders
+                    )
                 if secondary_configuration is not None:
                     surviving_processes += _secondary_holders_except_runner(secondary_configuration)
                 if surviving_processes:
@@ -1565,7 +1635,11 @@ def run_command(
                             )
                         )
                         if lease_configuration is not None:
-                            needs_cleanup = needs_cleanup or bool(_lease_holders_except_runner(lease_configuration))
+                            needs_cleanup = needs_cleanup or bool(
+                                _lease_holders_except_runner(
+                                    lease_configuration, baseline_lease_holders
+                                )
+                            )
                         if secondary_configuration is not None:
                             needs_cleanup = needs_cleanup or bool(
                                 _secondary_holders_except_runner(secondary_configuration)
