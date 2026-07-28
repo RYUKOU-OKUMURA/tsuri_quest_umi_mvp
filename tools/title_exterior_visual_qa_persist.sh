@@ -5543,10 +5543,10 @@ if [[ "${1:-}" == "--runner-lease-index0-negative" ]]; then
 	exit 0
 fi
 
-# Contract-only direct-runner identity negative. Every saved identity field is
-# checked fail-closed; only after restoring the complete saved identity may the
-# owned child be reaped.
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "runner_identity_negative" ]]; then
+# Contract-only direct-runner identity contract. Start/group/parent mismatches
+# remain fail-closed; command is mutable diagnostic data across exec and must
+# not trigger TERM/KILL while the saved ownership tuple remains live.
+if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "runner_identity_contract" ]]; then
 	managed_runner_identity_test_pid=""
 	cleanup_runner_identity_test() {
 		local status="$?"
@@ -5573,12 +5573,16 @@ if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "runner_identity_negative" ]]; then
 	managed_child_start="runner-start-mismatch"
 	managed_runner_identity_matches "$managed_child_pid" && { echo "runner start mismatch was accepted" >&2; exit 1; }
 	managed_child_start="$saved_runner_start"
+	managed_child_parent="runner-parent-mismatch"
+	managed_runner_identity_matches "$managed_child_pid" && { echo "runner parent mismatch was accepted" >&2; exit 1; }
 	managed_child_parent="$saved_runner_parent"
 	managed_child_group="runner-group-mismatch"
 	managed_runner_identity_matches "$managed_child_pid" && { echo "runner group mismatch was accepted" >&2; exit 1; }
 	managed_child_group="$saved_runner_group"
-	managed_child_command="runner-command-mismatch"
-	managed_runner_identity_matches "$managed_child_pid" && { echo "runner command mismatch was accepted" >&2; exit 1; }
+	managed_child_command="runner-command-transition"
+	managed_runner_identity_matches "$managed_child_pid" || { echo "runner command transition was rejected" >&2; exit 1; }
+	managed_runner_live "$managed_child_pid" || { echo "runner command transition lost live child" >&2; exit 1; }
+	echo "title_exterior_visual_qa_persist: runner command transition accepted; TERM/KILL deferred until identity restore"
 	managed_child_command="$saved_runner_command"
 	managed_runner_identity_matches "$managed_child_pid" || { echo "saved runner identity was rejected" >&2; exit 1; }
 	echo "title_exterior_visual_qa_persist: runner identity mismatch refused TERM/KILL pass"

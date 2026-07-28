@@ -5,6 +5,10 @@ set -euo pipefail
 # deterministic same-state helper. It must never resurrect title_visual_qa's
 # retired live-after cp path, even when the old environment flag is present.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+runner_identity_focus=0
+if [[ "${1:-}" == "--runner-identity-focus" && "$#" -eq 1 ]]; then
+  runner_identity_focus=1
+fi
 
 process_contract_snapshot() {
   local destination="$1"
@@ -663,12 +667,17 @@ if rg -n 'mktemp .*XXXXXX\.log' "$ROOT/tools/title_exterior_visual_qa_persist.sh
 fi
 
 set +e
-TSURI_PERSIST_CONTRACT_MODE=runner_identity_negative \
+TSURI_PERSIST_CONTRACT_MODE=runner_identity_contract \
   "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/runner_identity_negative.log" 2>&1
-runner_identity_negative_status=$?
+runner_identity_contract_status=$?
 set -e
-[[ "$runner_identity_negative_status" == "1" ]] || { echo "runner identity transition contract expected rc1, got $runner_identity_negative_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
-rg -q 'runner command mismatch was accepted' "$fixture_root/runner_identity_negative.log"
+[[ "$runner_identity_contract_status" == "0" ]] || { echo "runner identity transition contract expected rc0, got $runner_identity_contract_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
+rg -q 'runner command transition accepted; TERM/KILL deferred until identity restore' "$fixture_root/runner_identity_negative.log"
+rg -q 'runner identity mismatch refused TERM/KILL pass' "$fixture_root/runner_identity_negative.log"
+if [[ "$runner_identity_focus" == "1" ]]; then
+  echo "title_exterior_visual_qa_persist_contract: runner-identity-focus pass rc=0 process/root=0"
+  exit 0
+fi
 
 cat >"$fixture_tools/process_title_exterior_assets.py" <<'FAKE_PROCESSOR'
 from pathlib import Path
