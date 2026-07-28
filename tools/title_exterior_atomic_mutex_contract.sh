@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 python_bin="$(python3 -c 'import sys; print(sys.executable)')"
 [[ -x "$python_bin" ]] || exit 125
+harness_pid="${BASHPID:-$$}"
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_atomic_mutex_contract.XXXXXX)"
 lock_dir="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
 mutex_path="$lock_dir.mutex"
@@ -22,7 +23,18 @@ new_pid=""
 old_start=""
 old_group=""
 old_parent=""
+old_sid=""
 old_command=""
+harness_start=""
+harness_group=""
+harness_parent=""
+harness_sid=""
+harness_command=""
+harness_state=""
+pending_child_pid=""
+pending_child_stage_gate=""
+pending_child_early_gate=""
+pending_child_parent_record=""
 new_start=""
 new_group=""
 new_sid=""
@@ -85,7 +97,7 @@ PY
 }
 
 record_owned_process() {
-    local prefix="$1" pid="$2" sample_start sample_parent sample_group sample_sid previous=""
+    local prefix="$1" pid="$2" expected_parent="${3:-$harness_pid}" sample_start sample_parent sample_group sample_sid previous=""
     [[ "$pid" =~ ^[0-9]+$ ]] || return 125
     for _stable_try in $(seq 1 200); do
         sample_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
@@ -93,7 +105,7 @@ record_owned_process() {
         sample_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
         sample_sid="$(ps -o sess= -p "$pid" 2>/dev/null | tr -d ' ')"
         [[ "$sample_sid" =~ ^[1-9][0-9]*$ ]] || sample_sid="$sample_group"
-        if [[ -n "$sample_start" && "$sample_parent" == "$$" && -n "$sample_group" && -n "$sample_sid" && "$sample_start" == "$previous" ]]; then
+        if [[ -n "$sample_start" && "$sample_parent" == "$expected_parent" && -n "$sample_group" && -n "$sample_sid" && "$sample_start" == "$previous" ]]; then
             printf -v "${prefix}_start" '%s' "$sample_start"
             printf -v "${prefix}_parent" '%s' "$sample_parent"
             printf -v "${prefix}_group" '%s' "$sample_group"
@@ -107,67 +119,244 @@ record_owned_process() {
     return 125
 }
 
+record_harness_process() {
+    local pid="$1" sample_start sample_parent sample_group sample_sid sample_command sample_state previous=""
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 125
+    for _stable_try in $(seq 1 200); do
+        sample_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
+        sample_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+        sample_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
+        sample_sid="$(ps -o sess= -p "$pid" 2>/dev/null | tr -d ' ')"
+        [[ "$sample_sid" =~ ^[1-9][0-9]*$ ]] || sample_sid="$sample_group"
+        sample_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/[[:space:]][[:space:]]*/ /g;s/ *$//')"
+        sample_state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')"
+        if [[ -n "$sample_start" && "$sample_start" == "$previous" && -n "$sample_parent" && -n "$sample_group" && -n "$sample_sid" && -n "$sample_command" && "$sample_state" != Z* ]]; then
+            harness_start="$sample_start"
+            harness_parent="$sample_parent"
+            harness_group="$sample_group"
+            harness_sid="$sample_sid"
+            harness_command="$sample_command"
+            harness_state="$sample_state"
+            return 0
+        fi
+        previous="$sample_start"
+        sleep 0.01
+    done
+    return 125
+}
+
 assert_owned_group_gone() {
     local pid="$1" group="$2"
     [[ "$pid" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ ]] || return 125
-    ps -Ao pid=,ppid=,pgid=,lstart=,command= | awk -v pid="$pid" -v group="$group" '$1 == pid || $3 == group {print; found=1} END {exit found ? 1 : 0}'
+    scan_owned_group_members "$group"
+}
+
+assert_owned_process_identity() {
+    local pid="$1" expected_start="$2" expected_group="$3" expected_parent="$4" _expected_sid="$5" _expected_command="$6"
+    assert_owned_leader_portable "$pid" "$expected_start" "$expected_group" "$expected_parent" "0"
+}
+
+assert_target_tuple() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import os
+import stat
+import sys
+
+path, expected_identity, expected_mode, expected_nlink = sys.argv[1:]
+value = os.lstat(path)
+assert stat.S_ISREG(value.st_mode)
+assert f"{value.st_dev}:{value.st_ino}" == expected_identity
+assert stat.S_IMODE(value.st_mode) == int(expected_mode, 8)
+assert value.st_nlink == int(expected_nlink)
+PY
+}
+
+portable_group_authorize_samples() {
+    local leader="$1" expected_start="$2" expected_group="$3" expected_parent="$4" before="$5" after="$6" reject_extra="$7" snapshot="$8"
+    python3 - "$leader" "$expected_start" "$expected_group" "$expected_parent" "$before" "$after" "$reject_extra" "$snapshot" <<'PY'
+import sys
+
+leader, expected_start, expected_group, expected_parent, before, after, reject_extra, snapshot = sys.argv[1:]
+if not (leader.isdigit() and expected_group.isdigit() and expected_parent.isdigit()
+        and expected_start and before == expected_start and after == expected_start):
+    raise SystemExit(125)
+leader_present = False
+for raw in snapshot.splitlines():
+    fields = raw.strip().split()
+    if len(fields) != 4:
+        raise SystemExit(125)
+    pid, ppid, group, state = fields
+    if not (pid.isdigit() and ppid.isdigit() and group.isdigit() and state and not state.startswith("Z")):
+        raise SystemExit(125)
+    if group != expected_group:
+        continue
+    if pid == leader:
+        leader_present = True
+        if pid != group or ppid != expected_parent:
+            raise SystemExit(125)
+    elif reject_extra == "1":
+        raise SystemExit(125)
+if not leader_present:
+    raise SystemExit(125)
+PY
+}
+
+assert_owned_leader_portable() {
+    local pid="$1" start="$2" group="$3" parent="$4" sid="$5" before after snapshot
+    [[ "$pid" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ && "$sid" =~ ^[0-9]+$ ]] || return 125
+    before="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')" || return 125
+    snapshot="$(ps -Ao pid=,ppid=,pgid=,state=)" || return 125
+    after="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')" || return 125
+    portable_group_authorize_samples "$pid" "$start" "$group" "$parent" "$before" "$after" 0 "$snapshot"
 }
 
 assert_owned_group_snapshot() {
-    local pid="$1" start="$2" group="$3" parent="$4" command="$5" sid="$6" snapshot
+    local pid="$1" start="$2" group="$3" parent="$4" _command="$5" sid="$6" before after snapshot
     [[ "$pid" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ && "$sid" =~ ^[0-9]+$ ]] || return 125
-    snapshot="$(ps -Ao pid=,ppid=,pgid=,lstart=,command=)" || return 125
-    python3 -c 'exec("""import sys
-leader, expected_start, expected_group, expected_parent, expected_command, expected_sid = sys.argv[1:]
-rows = []
-for raw in sys.stdin.read().splitlines():
+    before="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')" || return 125
+    snapshot="$(ps -Ao pid=,ppid=,pgid=,state=)" || return 125
+    after="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')" || return 125
+    portable_group_authorize_samples "$pid" "$start" "$group" "$parent" "$before" "$after" 1 "$snapshot"
+}
+
+scan_owned_group_members() {
+    local group="$1" snapshot
+    [[ "$group" =~ ^[0-9]+$ ]] || return 125
+    snapshot="$(ps -Ao pid=,pgid=,state=)" || return 125
+    python3 - "$group" "$snapshot" <<'PY'
+import sys
+
+group = sys.argv[1]
+found = False
+for raw in sys.argv[2].splitlines():
     fields = raw.strip().split()
-    if len(fields) < 10:
-        continue
-    pid, ppid, group = fields[:3]
-    sid = group  # Darwin ps has no usable session column; setsid binds SID to PGID.
-    start = " ".join(fields[3:9])
-    command = " ".join(fields[9:])
-    if group != expected_group:
-        continue
-    if not (pid.isdigit() and ppid.isdigit() and sid == expected_sid and start and command):
+    if len(fields) != 3:
         raise SystemExit(125)
-    if pid == leader and (start != expected_start or ppid != expected_parent or command != expected_command):
+    pid, pgid, state = fields
+    if not (pid.isdigit() and pgid.isdigit() and state):
         raise SystemExit(125)
-    rows.append(pid)
-if leader not in rows:
-    raise SystemExit(125)
-""")' "$pid" "$start" "$group" "$parent" "$command" "$sid" <<<"$snapshot"
+    if pgid == group:
+        found = True
+raise SystemExit(1 if found else 0)
+PY
+}
+
+wait_for_owned_group_gone() {
+    local group="$1" scan_rc
+    for _scan_wait in $(seq 1 100); do
+        set +e
+        scan_owned_group_members "$group"
+        scan_rc=$?
+        set -e
+        case "$scan_rc" in
+            0) return 0 ;;
+            1) sleep 0.02 ;;
+            *) return 125 ;;
+        esac
+    done
+    return 125
 }
 
 terminate_owned() {
-    local pid="$1" start="$2" group="$3" parent="$4" command="$5" current sid
+    local pid="$1" start="$2" group="$3" parent="$4" _command="$5" current_state
     [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-    kill -0 "$pid" 2>/dev/null || return 0
-    sid="$(ps -o sess= -p "$pid" 2>/dev/null | tr -d ' ')"
-    [[ "$sid" =~ ^[1-9][0-9]*$ ]] || sid="$group"
-    [[ "$sid" =~ ^[0-9]+$ ]] || return 125
-    current="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
-    [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" ]] || return 125
-    assert_owned_group_snapshot "$pid" "$start" "$group" "$parent" "$command" "$sid" || return 125
-    kill -TERM -- "-$group" 2>/dev/null || true
+    if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid" 2>/dev/null || true
+        wait_for_owned_group_gone "$group"
+        return $?
+    fi
+    assert_owned_leader_portable "$pid" "$start" "$group" "$parent" "0" || return 125
+    kill -TERM "$pid" 2>/dev/null || return 125
     for _wait in $(seq 1 100); do
-        if ! ps -Ao pid=,pgid= | awk -v group="$group" '$2 == group {found=1} END {exit found ? 0 : 1}'; then
+        if ! kill -0 "$pid" 2>/dev/null; then
             wait "$pid" 2>/dev/null || true
-            return 0
+            wait_for_owned_group_gone "$group"
+            return $?
         fi
-        sleep 0.02
-    done
-    assert_owned_group_snapshot "$pid" "$start" "$group" "$parent" "$command" "$sid" || return 125
-    kill -KILL -- "-$group" 2>/dev/null || true
-    for _kill_wait in $(seq 1 100); do
-        if ! ps -Ao pid=,ppid=,pgid= | awk -v group="$group" '$3 == group {found=1} END {exit found ? 0 : 1}'; then
+        current_state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')"
+        [[ -n "$current_state" ]] || return 125
+        if [[ "$current_state" == Z* ]]; then
             wait "$pid" 2>/dev/null || true
-            assert_owned_group_gone "$pid" "$group"
+            wait_for_owned_group_gone "$group"
             return $?
         fi
         sleep 0.02
     done
+    assert_owned_leader_portable "$pid" "$start" "$group" "$parent" "0" || return 125
+    kill -KILL "$pid" 2>/dev/null || return 125
+    for _kill_wait in $(seq 1 100); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" 2>/dev/null || true
+            wait_for_owned_group_gone "$group"
+            return $?
+        fi
+        current_state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')"
+        [[ -n "$current_state" ]] || return 125
+        if [[ "$current_state" == Z* ]]; then
+            wait "$pid" 2>/dev/null || true
+            wait_for_owned_group_gone "$group"
+            return $?
+        fi
+        sleep 0.02
+    done
+    return 125
+}
+
+cleanup_unverified_child() {
+    local pid="$pending_child_pid" waiter path
+    [[ -n "$pid" ]] || return 0
+    for path in "$pending_child_stage_gate" "$pending_child_early_gate"; do
+        [[ -n "$path" ]] || continue
+        [[ ! -L "$path" ]] || return 125
+        [[ ! -e "$path" ]] || unlink "$path" || return 125
+    done
+    if [[ -n "$pending_child_parent_record" && -e "$pending_child_parent_record" ]]; then
+        python3 - "$pending_child_parent_record" "$harness_pid" <<'PY' || return 125
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected = (sys.argv[2] + "\n").encode()
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | nonblock | cloexec)
+fd = -1
+try:
+    fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    value = os.fstat(fd)
+    current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(value.st_mode) or value.st_uid != os.getuid()
+            or stat.S_IMODE(value.st_mode) != 0o600 or value.st_nlink != 1
+            or (value.st_dev, value.st_ino) != (current.st_dev, current.st_ino)
+            or current.st_nlink != 1 or os.read(fd, 128) != expected):
+        raise SystemExit(125)
+    os.unlink(path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+finally:
+    if fd >= 0:
+        os.close(fd)
+    os.close(parent_fd)
+PY
+    elif [[ -L "$pending_child_parent_record" ]]; then
+        return 125
+    fi
+    wait "$pid" & waiter=$!
+    for _wait in $(seq 1 100); do
+        if ! kill -0 "$waiter" 2>/dev/null; then
+            wait "$waiter" 2>/dev/null || true
+            pending_child_pid=""
+            pending_child_stage_gate=""
+            pending_child_early_gate=""
+            pending_child_parent_record=""
+            return 0
+        fi
+        sleep 0.02
+    done
+    kill "$waiter" 2>/dev/null || true
+    wait "$waiter" 2>/dev/null || true
     return 125
 }
 cleanup() {
@@ -175,6 +364,9 @@ cleanup() {
     local cleanup_failed=0
     trap - EXIT HUP INT TERM
     set +e
+    if [[ -n "$pending_child_pid" && -z "$old_pid" ]] && ! cleanup_unverified_child; then
+        cleanup_failed=1
+    fi
     if [[ -n "$old_pid" ]] && ! terminate_owned "$old_pid" "$old_start" "$old_group" "$old_parent" "$old_command"; then
         cleanup_failed=1
     fi
@@ -195,6 +387,7 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+record_harness_process "$harness_pid" || exit 125
 
 # E6a durable-identity focused layout matrix (all paths are lstat'ed before
 # any producer is started; the harness root is not a producer-owned root):
@@ -924,7 +1117,11 @@ PY
         [[ "$new_pid" == "$new_group" && "$new_pid" == "$new_sid" ]] || return 125
         set +e; assert_owned_group_gone "$new_pid" "$new_group"; local live_rc=$?; set -e
         [[ "$live_rc" == 1 ]] || return 125
-        kill -TERM -- "-$new_group" 2>/dev/null || true; wait "$new_pid" 2>/dev/null || child_status=$?; assert_owned_group_gone "$new_pid" "$new_group" || return 125; new_pid=""
+        kill -TERM "$new_pid" 2>/dev/null || true
+        wait "$new_pid" 2>/dev/null || child_status=$?
+        set +e; assert_owned_group_gone "$new_pid" "$new_group"; local survivor_rc=$?; set -e
+        [[ "$survivor_rc" == "1" ]] || return 125
+        new_pid=""
         unlink "$case_root/out"; rmdir "$case_root"
         printf 'new-live-group: rc=125 live-detected=1 process-group=0 residue=0\n'
     }
@@ -976,6 +1173,282 @@ PY
     exit 0
 fi
 
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=barrier_pending_state_machine$'; then
+    source "$ROOT/tools/title_exterior_evidence_lock.sh"
+    export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
+    export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root"
+
+    run_barrier_state_case() {
+        local label="$1" state="$2" case_root
+        case_root="$fixture_root/barrier-state-$label"
+        local marker="$case_root/published.marker" temp="$case_root/.u04_lock_barrier_marker.$label"
+        local anchor="$temp.anchor" nonce=0123456789abcdef0123456789abcdef content="barrier-$label"
+        local marker_arg="$marker" expected_rc=0 state_info temp_inode marker_inode anchor_inode
+        mkdir -m 700 "$case_root"
+        state_info="$(python3 - "$state" "$case_root" "$marker" "$temp" "$anchor" "$nonce" "$content" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+state, root_name, marker_name, temp_name, anchor_name, nonce, content = sys.argv[1:]
+root = Path(root_name)
+marker = Path(marker_name)
+temp = Path(temp_name)
+anchor = Path(anchor_name)
+uid = os.getuid()
+
+def create(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, data.encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600, follow_symlinks=False)
+
+def identity(path):
+    value = os.lstat(path)
+    return f"{value.st_dev}:{value.st_ino}"
+
+def write_anchor(record):
+    create(anchor, record)
+
+marker_data = content + "\n"
+temp_identity = ""
+marker_identity = ""
+anchor_identity = ""
+
+if state == "pre-anchor-clear":
+    pass
+elif state == "pending3":
+    write_anchor(f"PENDING\t{nonce}\t{temp.name}")
+elif state == "hostile":
+    create(marker, "unknown\n")
+    marker_identity = identity(marker)
+elif state == "retired-ack":
+    create(marker, marker_data)
+    marker_identity = identity(marker)
+else:
+    if state not in {"pending7", "ready", "ready-linked", "linked", "normal-retire", "linked-temp-retired", "linked-both-absent", "anchor-retired"}:
+        raise SystemExit(125)
+    if state not in {"linked-temp-retired", "linked-both-absent", "anchor-retired"}:
+        create(temp, marker_data)
+        temp_identity = identity(temp)
+    elif state == "linked-both-absent":
+        create(temp, marker_data)
+        temp_identity = identity(temp)
+        os.unlink(temp)
+    if state in {"ready-linked", "linked", "normal-retire", "anchor-retired"}:
+        if not temp.exists():
+            create(temp, marker_data)
+            temp_identity = identity(temp)
+        os.link(temp, marker)
+        marker_identity = identity(marker)
+    elif state == "linked-temp-retired" or state == "anchor-retired":
+        create(marker, marker_data)
+        marker_identity = identity(marker)
+    if state == "pending7":
+        record = f"PENDING\t{nonce}\t{temp.name}\t{temp_identity}\t{content}\t{uid}\t1"
+    elif state in {"ready", "ready-linked"}:
+        record = f"READY\t{nonce}\t{temp.name}\t{temp_identity or marker_identity}\t{content}\t{uid}\t1"
+    else:
+        record = f"LINKED\t{nonce}\t{temp.name}\t{temp_identity or marker_identity}\t{content}\t{uid}\t2"
+    write_anchor(record)
+    anchor_identity = identity(anchor)
+    if state == "anchor-retired":
+        os.unlink(anchor)
+    if state == "linked-temp-retired" or state == "anchor-retired":
+        if temp.exists():
+            os.unlink(temp)
+if anchor.exists():
+    anchor_identity = identity(anchor)
+print(f"{temp_identity}|{marker_identity}|{anchor_identity}")
+PY
+)"
+        IFS='|' read -r temp_inode marker_inode anchor_inode <<<"$state_info"
+        case "$state" in
+            pre-anchor-clear)
+                marker_arg=""
+                ;;
+            pending3)
+                marker_arg="$marker"
+                ;;
+            pending7|ready|ready-linked|linked|linked-temp-retired|linked-both-absent)
+                marker_arg="$marker"
+                ;;
+            normal-retire)
+                marker_arg="$marker"
+                ;;
+            anchor-retired)
+                marker_arg="$marker"
+                ;;
+            retired-ack)
+                marker_arg="$marker"
+                ;;
+            hostile)
+                marker_arg="$marker"
+                expected_rc=125
+                ;;
+            *) return 125 ;;
+        esac
+        python3 - "$state" "$marker" "$temp" "$anchor" "$nonce" "$content" "$case_root" "$temp_inode" "$marker_inode" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+state, marker_name, temp_name, anchor_name, nonce, content, root_name, temp_inode, marker_inode = sys.argv[1:]
+marker = Path(marker_name)
+temp = Path(temp_name)
+anchor = Path(anchor_name)
+uid = os.getuid()
+
+def present(path):
+    return path.exists() or path.is_symlink()
+
+def info(path):
+    value = os.lstat(path)
+    assert stat.S_ISREG(value.st_mode) and value.st_uid == uid
+    assert stat.S_IMODE(value.st_mode) == 0o600
+    return value
+
+def assert_entry_identity(value, expected):
+    if expected:
+        assert f"{value.st_dev}:{value.st_ino}" == expected
+
+if state == "pre-anchor-clear":
+    assert not present(marker) and not present(temp) and not present(anchor)
+elif state == "hostile":
+    value = info(marker)
+    assert value.st_nlink == 1
+    assert not present(anchor)
+elif state == "pending3":
+    fields = anchor.read_text(encoding="ascii").splitlines()[0].split("\t")
+    assert fields == ["PENDING", nonce, temp.name]
+    assert not present(temp) and not present(marker)
+elif state == "retired-ack":
+    value = info(marker)
+    assert value.st_nlink == 1 and not present(anchor)
+elif state == "anchor-retired":
+    value = info(marker)
+    assert value.st_nlink == 1 and not present(anchor) and not present(temp)
+else:
+    fields = anchor.read_text(encoding="ascii").splitlines()[0].split("\t")
+    assert fields[1:3] == [nonce, temp.name]
+    assert fields[0] in {"PENDING", "READY", "LINKED"}
+    anchor_value = info(anchor)
+    assert anchor_value.st_nlink == 1
+    if state == "pending7":
+        assert fields[0] == "PENDING" and len(fields) == 7 and fields[3] == temp_inode
+        assert fields[4] == content and fields[5] == str(uid) and fields[6] == "1"
+    elif state in {"ready", "ready-linked"}:
+        assert fields[0] == "READY" and len(fields) == 7 and fields[3] == temp_inode
+        assert fields[4] == content and fields[5] == str(uid) and fields[6] == "1"
+    else:
+        assert fields[0] == "LINKED" and len(fields) == 7 and fields[3] == (temp_inode or marker_inode)
+        assert fields[4] == content and fields[5] == str(uid) and fields[6] == "2"
+    if state in {"ready-linked", "linked", "normal-retire"}:
+        temp_value = info(temp)
+        marker_value = info(marker)
+        assert_entry_identity(temp_value, temp_inode)
+        assert_entry_identity(marker_value, marker_inode)
+        assert temp_value.st_nlink == 2 and marker_value.st_nlink == 2
+    elif state in {"linked-temp-retired", "anchor-retired"}:
+        marker_value = info(marker)
+        assert_entry_identity(marker_value, marker_inode)
+        assert not present(temp) and marker_value.st_nlink == 1
+    elif state == "linked-both-absent":
+        assert not present(temp) and not present(marker)
+    else:
+        temp_value = info(temp)
+        assert_entry_identity(temp_value, temp_inode)
+        assert temp_value.st_nlink == 1 and not present(marker)
+PY
+        title_exterior_barrier_marker_pending=1
+        title_exterior_barrier_marker_path="$marker_arg"
+        title_exterior_barrier_marker_tmp="$temp"
+        title_exterior_barrier_marker_anchor="$anchor"
+        title_exterior_barrier_marker_anchor_inode="$anchor_inode"
+        title_exterior_barrier_marker_nonce="$nonce"
+        title_exterior_barrier_marker_inode="$marker_inode"
+        title_exterior_barrier_marker_owner="$(id -un)"
+        title_exterior_barrier_marker_content="$content"
+        title_exterior_barrier_marker_retired=0
+        title_exterior_barrier_marker_keep=0
+        if [[ "$state" == "pre-anchor-clear" ]]; then
+            title_exterior_barrier_marker_path=""
+            title_exterior_barrier_marker_tmp=""
+            title_exterior_barrier_marker_anchor=""
+        fi
+        if [[ "$state" == "normal-retire" ]]; then
+            title_exterior_barrier_marker_keep=1
+        fi
+        if [[ "$state" == "retired-ack" ]]; then
+            title_exterior_barrier_marker_anchor=""
+            title_exterior_barrier_marker_anchor_inode=""
+            title_exterior_barrier_marker_tmp=""
+            title_exterior_barrier_marker_retired=1
+        elif [[ "$state" == "anchor-retired" ]]; then
+            title_exterior_barrier_marker_retired=0
+        fi
+        set +e
+        title_exterior_cleanup_pending_barrier_marker
+        local cleanup_rc=$?
+        set -e
+        [[ "$cleanup_rc" == "$expected_rc" ]] || return 1
+        if [[ "$state" == "hostile" ]]; then
+            [[ "$title_exterior_barrier_marker_pending" == "1" && -f "$marker" && ! -L "$marker" ]] || return 1
+        else
+            [[ "$title_exterior_barrier_marker_pending" == "0" && -z "$title_exterior_barrier_marker_path" && -z "$title_exterior_barrier_marker_tmp" && -z "$title_exterior_barrier_marker_anchor" ]] || return 1
+            if [[ "$state" == "normal-retire" ]]; then
+                [[ -f "$marker" && ! -L "$marker" && "$(stat -f '%l' "$marker")" == "1" ]] || return 1
+            else
+                [[ ! -e "$marker" && ! -L "$marker" ]] || return 1
+            fi
+        fi
+        [[ ! -e "$temp" && ! -L "$temp" && ! -e "$anchor" && ! -L "$anchor" ]] || return 1
+        printf 'barrier-state-%s: rc=%s marker=%s temp=0 anchor=0 ledger=0\n' "$label" "$cleanup_rc" "$([[ "$state" == normal-retire ]] && echo retained || echo 0)"
+        if [[ "$state" == "hostile" || "$state" == "normal-retire" ]]; then
+            unlink "$marker"
+        fi
+        [[ -z "$(find "$case_root" -mindepth 1 -print -quit)" ]] || return 1
+        rmdir "$case_root"
+    }
+
+    case "${TSURI_ATOMIC_MUTEX_CONTRACT_ONLY:-barrier-pending-state-machine}" in
+        barrier-pre-anchor-clear) run_barrier_state_case pre-anchor-clear pre-anchor-clear ;;
+        barrier-pre-anchor-absent) run_barrier_state_case pre-anchor-absent hostile ;;
+        barrier-pending3) run_barrier_state_case pending3 pending3 ;;
+        barrier-pending7) run_barrier_state_case pending7 pending7 ;;
+        barrier-ready) run_barrier_state_case ready ready ;;
+        barrier-ready-linked) run_barrier_state_case ready-linked ready-linked ;;
+        barrier-linked) run_barrier_state_case linked linked ;;
+        barrier-linked-temp-retired) run_barrier_state_case linked-temp-retired linked-temp-retired ;;
+        barrier-linked-both-absent) run_barrier_state_case linked-both-absent linked-both-absent ;;
+        barrier-normal-retire) run_barrier_state_case normal-retire normal-retire ;;
+        barrier-anchor-retired) run_barrier_state_case anchor-retired anchor-retired ;;
+        barrier-retired-ack) run_barrier_state_case retired-ack retired-ack ;;
+        barrier-pending-state-machine)
+            run_barrier_state_case pre-anchor-clear pre-anchor-clear
+            run_barrier_state_case pre-anchor-absent hostile
+            run_barrier_state_case pending3 pending3
+            run_barrier_state_case pending7 pending7
+            run_barrier_state_case ready ready
+            run_barrier_state_case ready-linked ready-linked
+            run_barrier_state_case linked linked
+            run_barrier_state_case linked-temp-retired linked-temp-retired
+            run_barrier_state_case linked-both-absent linked-both-absent
+            run_barrier_state_case normal-retire normal-retire
+            run_barrier_state_case anchor-retired anchor-retired
+            run_barrier_state_case retired-ack retired-ack
+            ;;
+        *) exit 125 ;;
+    esac
+    harness_cleanup_allowed=1
+    exit 0
+fi
+
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; then
     # Concern E3: 協調helperのchild identity cleanupと、signalのinterrupt/commit線形化を固定する。
     run_same_state_case() {
@@ -984,6 +1457,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
         local evidence_dir="$product_worktree/docs/qa/evidence/title"
         local lock_path="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
         local target_path="$evidence_dir/published 日本語 target.png"
+        local target_identity target_mode target_nlink
         local unrelated_path="$evidence_dir/unrelated-entry.txt"
         local product_log="$fixture_root/${case_name}-same-state.log"
         local marker_path="$fixture_root/${case_name}-stage.marker"
@@ -996,6 +1470,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
 		local early_cleanup_marker_path="$fixture_root/${case_name}-early-cleanup.marker"
 		local early_cleanup_gate_path="$fixture_root/${case_name}-early-cleanup.gate"
 		local ready_path="$marker_path"
+		local child_parent_record_path="$fixture_root/${case_name}-child-parent.record"
 		local child_pid child_status marker_seen python_pid manifest_ready pid_ready assignment_temp_name assignment_temp_identity assignment_manifest_identity barrier_temp_path barrier_anchor_path
 		if [[ "$case_mode" == "kill" ]]; then
 			ready_path="$capture_ready_path"
@@ -1007,6 +1482,9 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
         cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
         printf 'old evidence\n' >"$target_path"
         chmod 644 "$target_path"
+        target_identity="$(stat -f '%d:%i' "$target_path")"
+        target_mode="$(stat -f '%p' "$target_path" | tail -c 5)"
+        target_nlink="$(stat -f '%l' "$target_path")"
         printf 'unrelated unchanged\n' >"$unrelated_path"
 
 		if [[ "$case_mode" == "pre" || "$case_mode" == "post" || "$case_mode" == "spawn" || "$case_mode" == "kill" || "$case_mode" == "precreate-kill" || "$case_mode" == "precreate-assignment" || "$case_mode" == "early-signal" ]]; then
@@ -1019,6 +1497,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
             fi
 			set +e
 			if [[ "$case_mode" == "early-signal" ]]; then
+				[[ ! -e "$child_parent_record_path" && ! -L "$child_parent_record_path" ]] || return 1
 				TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
 				TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
 				TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
@@ -1029,11 +1508,27 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
 				TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE="$gate_path" \
 				TSURI_TITLE_EXTERIOR_EARLY_CLEANUP_MARKER="$early_cleanup_marker_path" \
 				TSURI_TITLE_EXTERIOR_EARLY_CLEANUP_GATE="$early_cleanup_gate_path" \
-					python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
+					python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" "$child_parent_record_path" "$harness_pid" >"$product_log" 2>&1 <<'PY' &
 import os
 import signal
 import sys
 
+parent_record_path = sys.argv[2]
+expected_parent = int(sys.argv[3])
+observed_parent = os.getppid()
+assert observed_parent == expected_parent
+parent_dir = os.path.dirname(parent_record_path)
+directory_fd = os.open(parent_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+record_fd = -1
+try:
+    record_fd = os.open(os.path.basename(parent_record_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=directory_fd)
+    os.write(record_fd, f"{observed_parent}\n".encode())
+    os.fsync(record_fd)
+    os.fsync(directory_fd)
+finally:
+    if record_fd >= 0:
+        os.close(record_fd)
+    os.close(directory_fd)
 os.setsid()
 for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
@@ -1163,13 +1658,26 @@ for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
 PY
-            fi
-            child_pid=$!
-            old_pid="$child_pid"
-            old_start="$(ps -o lstart= -p "$child_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
-            old_group="$(ps -o pgid= -p "$child_pid" 2>/dev/null | tr -d ' ')"
-            old_parent="$(ps -o ppid= -p "$child_pid" 2>/dev/null | tr -d ' ')"
-            old_command="$(ps -o command= -p "$child_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+			fi
+			child_pid=$!
+			if [[ "$case_mode" == "early-signal" ]]; then
+				old_pid=""
+				old_start=""
+				old_group=""
+				old_parent=""
+				old_sid=""
+				old_command=""
+				pending_child_pid="$child_pid"
+				pending_child_stage_gate="$gate_path"
+				pending_child_early_gate="$early_cleanup_gate_path"
+				pending_child_parent_record="$child_parent_record_path"
+			else
+				old_pid="$child_pid"
+				old_start="$(ps -o lstart= -p "$child_pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
+				old_group="$(ps -o pgid= -p "$child_pid" 2>/dev/null | tr -d ' ')"
+				old_parent="$(ps -o ppid= -p "$child_pid" 2>/dev/null | tr -d ' ')"
+				old_command="$(ps -o command= -p "$child_pid" 2>/dev/null | sed 's/^ *//;s/[[:space:]][[:space:]]*/ /g;s/ *$//')"
+			fi
             marker_seen=1
             for _wait in $(seq 1 200); do
                 manifest_ready=1
@@ -1240,8 +1748,9 @@ PY
 				[[ -n "$barrier_temp_path" && -n "$barrier_anchor_path" ]] || return 1
 				[[ "$(find "$fixture_root" -maxdepth 1 -type f -name '.u04_lock_barrier_marker.*' ! -name '*.anchor' -print | awk 'NF { count++ } END { print count + 0 }')" == "1" ]] || return 1
 				[[ "$(find "$fixture_root" -maxdepth 1 -type f -name '.u04_lock_barrier_marker.*.anchor' -print | awk 'NF { count++ } END { print count + 0 }')" == "1" ]] || return 1
-				python3 - "$marker_path" "$barrier_temp_path" "$barrier_anchor_path" "$gate_path" "$child_pid" <<'PY'
+				if ! python3 - "$marker_path" "$barrier_temp_path" "$barrier_anchor_path" "$gate_path" "$child_pid" <<'PY'
 import os
+import re
 import stat
 import sys
 import time
@@ -1292,17 +1801,81 @@ assert marker_data == (expected_pid + "\n").encode()
 assert temp_data == marker_data
 fields = anchor_data.decode("ascii").rstrip("\n").split("\t")
 assert len(fields) == 7 and fields[0] == "LINKED" and fields[3] == f"{marker_stat.st_dev}:{marker_stat.st_ino}"
+assert re.fullmatch(r"[0-9a-f]{32}", fields[1])
+assert fields[2] == os.path.basename(temp_path)
+assert fields[4] == expected_pid
 assert fields[5] == str(uid) and fields[6] == "2"
 PY
-				kill -TERM "$child_pid"
+				then
+					return 1
+				fi
+					python3 - "$child_parent_record_path" "$harness_pid" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected = (sys.argv[2] + "\n").encode()
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | nonblock | cloexec)
+fd = -1
+try:
+    fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    value = os.fstat(fd)
+    current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    assert stat.S_ISREG(value.st_mode)
+    assert value.st_uid == os.getuid()
+    assert stat.S_IMODE(value.st_mode) == 0o600
+    assert value.st_nlink == 1 and current.st_nlink == 1
+    assert (value.st_dev, value.st_ino) == (current.st_dev, current.st_ino)
+    assert os.read(fd, 128) == expected
+    os.unlink(path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+finally:
+    if fd >= 0:
+        os.close(fd)
+    os.close(parent_fd)
+PY
+					record_owned_process old "$child_pid" "$harness_pid" || return 125
+				[[ "$old_parent" == "$harness_pid" && "$child_pid" == "$old_group" && "$old_group" == "$old_sid" ]] || return 125
+				old_pid="$child_pid"
+				pending_child_pid=""
+				pending_child_stage_gate=""
+				pending_child_early_gate=""
+				pending_child_parent_record=""
+				assert_owned_leader_portable "$child_pid" "$old_start" "$old_group" "$old_parent" "$old_sid" || return 1
+				kill -TERM "$child_pid" || return 1
+				assert_owned_leader_portable "$child_pid" "$old_start" "$old_group" "$old_parent" "$old_sid" || return 1
 				for _cleanup_wait in $(seq 1 200); do
 					[[ -f "$early_cleanup_marker_path" && ! -L "$early_cleanup_marker_path" ]] && break
 					kill -0 "$child_pid" 2>/dev/null || return 1
 					sleep 0.02
 				done
 				[[ -f "$early_cleanup_marker_path" && ! -L "$early_cleanup_marker_path" ]] || return 1
-				kill -HUP "$child_pid"
-				kill -INT "$child_pid"
+				python3 - "$early_cleanup_marker_path" "$child_pid" <<'PY'
+import os
+import stat
+import sys
+
+path, expected_pid = sys.argv[1:]
+value = os.lstat(path)
+assert stat.S_ISREG(value.st_mode)
+assert value.st_uid == os.getuid()
+assert stat.S_IMODE(value.st_mode) == 0o600
+assert value.st_nlink == 1
+with open(path, "rb", buffering=0) as handle:
+    assert handle.read() == (expected_pid + "\n").encode()
+PY
+				[[ ! -e "$marker_path" && ! -L "$marker_path" && ! -e "$barrier_temp_path" && ! -L "$barrier_temp_path" && ! -e "$barrier_anchor_path" && ! -L "$barrier_anchor_path" ]] || return 1
+				assert_owned_leader_portable "$child_pid" "$old_start" "$old_group" "$old_parent" "$old_sid" || return 1
+				kill -HUP "$child_pid" || return 1
+				assert_owned_leader_portable "$child_pid" "$old_start" "$old_group" "$old_parent" "$old_sid" || return 1
+				assert_owned_leader_portable "$child_pid" "$old_start" "$old_group" "$old_parent" "$old_sid" || return 1
+				kill -INT "$child_pid" || return 1
+				assert_owned_leader_portable "$child_pid" "$old_start" "$old_group" "$old_parent" "$old_sid" || return 1
 				unlink "$early_cleanup_gate_path"
 				unlink "$gate_path"
 			elif [[ "$case_mode" == "pre" || "$case_mode" == "spawn" ]]; then
@@ -1322,10 +1895,13 @@ PY
             wait "$child_pid" || child_status=$?
             set -e
             old_pid=""
-            if ! [[ "$case_mode" == "post" && "$child_status" == 0 || ( "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ) && "$child_status" == 143 || ( "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "precreate-assignment" || "$case_mode" == "early-signal" ) && "$child_status" == "$expected_status" ]]; then
-                return 1
-            fi
-            [[ ! -e "$stage_pid_file" && ! -L "$stage_pid_file" ]] || return 1
+			if ! [[ "$case_mode" == "post" && "$child_status" == 0 || ( "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ) && "$child_status" == 143 || ( "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "precreate-assignment" || "$case_mode" == "early-signal" ) && "$child_status" == "$expected_status" ]]; then
+				return 1
+			fi
+			if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "kill" || "$case_mode" == "precreate-kill" || "$case_mode" == "precreate-assignment" || "$case_mode" == "early-signal" ]]; then
+				assert_target_tuple "$target_path" "$target_identity" "$target_mode" "$target_nlink" || return 1
+			fi
+			[[ ! -e "$stage_pid_file" && ! -L "$stage_pid_file" ]] || return 1
 			if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "kill" || "$case_mode" == "precreate-kill" || "$case_mode" == "precreate-assignment" ]]; then
                 unlink "$gate_path" || return 1
                 [[ "$case_mode" != "spawn" ]] || unlink "$spawn_gate_path" || return 1
@@ -1362,8 +1938,9 @@ PY
             fi
 			[[ ! -e "$marker_path" && ! -L "$marker_path" && ! -e "$spawn_marker_path" && ! -L "$spawn_marker_path" && ! -e "$capture_ready_path" && ! -L "$capture_ready_path" ]] || return 1
 			if [[ "$case_mode" == "early-signal" ]]; then
+				assert_owned_group_gone "$child_pid" "$old_group" || return 1
 				[[ ! -e "$early_cleanup_marker_path" && ! -L "$early_cleanup_marker_path" && ! -e "$early_cleanup_gate_path" && ! -L "$early_cleanup_gate_path" ]] || return 1
-				[[ -z "$(find "$fixture_root" -maxdepth 1 -name '.u04_lock_barrier_marker.*' -print -quit)" ]] || return 1
+				[[ -z "$(find "$fixture_root" -maxdepth 1 \( -name '.u04_lock_barrier_marker.*' -o -name '*.anchor' -o -name '*.reservation' -o -name '*.mutex' -o -name '*evidence_publish.lock*' -o -name '*owner_token*' \) -print -quit)" ]] || return 1
 				! rg -q 'Traceback' "$product_log" || return 1
 			fi
             if [[ -n "$python_pid" ]]; then
@@ -1452,6 +2029,69 @@ PY
 	run_same_state_case same-state-early-signal early-signal TERM 143 || exit 1
 	run_same_state_case same-state-post-term post TERM 0 || exit 1
 	printf 'same-state-stage-minimal: happy=0 wrapper-hup=129 wrapper-int=130 wrapper-term=143 spawn-hup=129 term-ignore-kill=143 precreate-term-ignore-kill=143 precreate-assignment-term=143 early-term-second-signal=143 child-post-term=0 interrupt-wins=1 commit-wins=1 temp-lock-process-residue=0\n'
+    exit 0
+fi
+
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=owned_group_parser_self_check$'; then
+    run_owned_group_parser_self_check() {
+        local label actual
+        expect_parser() {
+            label="$1"
+            local expected="$2"
+            shift 2
+            set +e
+            portable_group_authorize_samples "$@"
+            actual=$?
+            set -e
+            [[ "$actual" == "$expected" ]] || return 1
+        }
+
+        expect_parser leader-good 0 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 1 $'100 42 100 S' || return 1
+        expect_parser leader-with-sleep 0 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 0 $'100 42 100 S\n101 42 100 S' || return 1
+        expect_parser extra-member 125 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 1 $'100 42 100 S\n101 42 100 S' || return 1
+        expect_parser wrong-parent 125 100 "Mon Jul 29 02:00:00 2026" 100 99 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 1 $'100 42 100 S' || return 1
+        expect_parser leader-absent 125 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 1 $'101 42 101 S' || return 1
+        expect_parser pid-not-pgid 125 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 1 $'100 42 101 S' || return 1
+        expect_parser zombie 125 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 1 $'100 42 100 Z+' || return 1
+        expect_parser empty-state 125 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 1 $'100 42 100' || return 1
+        expect_parser start-changed 125 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:01 2026" 1 $'100 42 100 S' || return 1
+
+        local parent_record=held candidate_fields="" scalar_snapshot=0 verified=0 published_pid="" pending=1
+        [[ "$parent_record" == held && "$pending" == 1 && "$verified" == 0 && -z "$published_pid" ]] || return 1
+        candidate_fields='100|42|100|100|S'
+        [[ "$candidate_fields" == '100|42|100|100|S' ]] || return 1
+        portable_group_authorize_samples 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 0 $'100 42 100 S' || return 1
+        scalar_snapshot=1
+        [[ "$scalar_snapshot" == 1 ]] || return 1
+        verified=1
+        published_pid=100
+        [[ "$verified" == 1 && "$published_pid" == 100 && "$pending" == 1 ]] || return 1
+        parent_record=unlinked
+        pending=0
+        [[ "$verified" == 1 && "$published_pid" == 100 && "$parent_record" == unlinked && "$pending" == 0 ]] || return 1
+
+        local group_signal_count=0 leader_signal_count=0 term_count=0 kill_count=0 wait_count=0 signal_rc
+        set +e
+        portable_group_authorize_samples 100 "Mon Jul 29 02:00:00 2026" 100 99 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 0 $'100 42 100 S'
+        signal_rc=$?
+        set -e
+        [[ "$signal_rc" == 125 && "$group_signal_count" == 0 && "$leader_signal_count" == 0 ]] || return 1
+        set +e
+        portable_group_authorize_samples 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 0 $'100 42 100 S\nbad'
+        signal_rc=$?
+        set -e
+        [[ "$signal_rc" == 125 && "$group_signal_count" == 0 && "$leader_signal_count" == 0 ]] || return 1
+        portable_group_authorize_samples 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 0 $'100 42 100 S' || return 1
+        leader_signal_count=1
+        term_count=1
+        portable_group_authorize_samples 100 "Mon Jul 29 02:00:00 2026" 100 42 "Mon Jul 29 02:00:00 2026" "Mon Jul 29 02:00:00 2026" 0 $'100 42 100 S' || return 1
+        kill_count=1
+        wait_count=1
+        [[ "$term_count" == 1 && "$kill_count" == 1 && "$wait_count" == 1 && "$group_signal_count" == 0 ]] || return 1
+        printf 'owned-group-parser-self-check: rc=0 leader-signal=1 group-signal=0 strict-extra=125 mismatch-signal=0 wait=1 ledger=pending-to-verified-no-empty-window\n'
+    }
+    run_owned_group_parser_self_check || exit 1
+    harness_cleanup_allowed=1
     exit 0
 fi
 

@@ -453,23 +453,6 @@ cleanup_known_stage_pause_markers() {
 }
 
 cleanup_early_phase_pending_barrier_marker() {
-	if [[ "$title_exterior_barrier_marker_pending" != "1" ]]; then
-		return 0
-	fi
-	# The helper retires temp and anchor before publishing retired=1 to the
-	# caller.  If a signal is observed at that exact handoff, accept only the
-	# already-published marker after its normal identity/nlink=1 verification;
-	# never recreate or delete an unknown anchor/temp pathname.
-	if [[ "$title_exterior_barrier_marker_retired" != "1" \
-		&& -n "$title_exterior_barrier_marker_anchor" \
-		&& ! -e "$title_exterior_barrier_marker_anchor" \
-		&& ! -L "$title_exterior_barrier_marker_anchor" \
-		&& -e "$title_exterior_barrier_marker_path" \
-		&& ! -L "$title_exterior_barrier_marker_path" ]]; then
-		if title_exterior_remove_barrier_marker "$title_exterior_barrier_marker_path"; then
-			return 0
-		fi
-	fi
 	title_exterior_cleanup_pending_barrier_marker
 }
 
@@ -486,10 +469,16 @@ early_cleanup_capture() {
 	if ! cleanup_early_phase_pending_barrier_marker; then
 		cleanup_failed=1
 	fi
+	if [[ "$cleanup_failed" == "0" && ( "$title_exterior_barrier_marker_pending" == "1" \
+		|| -n "$title_exterior_barrier_marker_path" \
+		|| -n "$title_exterior_barrier_marker_tmp" \
+		|| -n "$title_exterior_barrier_marker_anchor" ) ]]; then
+		cleanup_failed=1
+	fi
 	# The after-link gate belongs only to the early-phase helper.  Do not let
 	# the diagnostic cleanup marker inherit that one-shot gate and wait forever.
 	unset TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE
-	if [[ -n "$early_cleanup_marker" ]]; then
+	if [[ "$cleanup_failed" == "0" && -n "$early_cleanup_marker" ]]; then
 		if title_exterior_prepare_barrier_marker "$early_cleanup_marker" "$early_cleanup_gate"; then
 			early_cleanup_marker_created=1
 			early_cleanup_marker_device_inode="$title_exterior_barrier_marker_inode"

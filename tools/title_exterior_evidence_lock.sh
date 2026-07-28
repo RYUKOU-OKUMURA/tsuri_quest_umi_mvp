@@ -1048,6 +1048,21 @@ title_exterior_barrier_marker_anchor=""
 title_exterior_barrier_marker_anchor_inode=""
 title_exterior_barrier_marker_nonce=""
 title_exterior_barrier_marker_retired=0
+title_exterior_barrier_marker_keep=0
+
+title_exterior_clear_barrier_marker_ledger() {
+	title_exterior_barrier_marker_pending=0
+	title_exterior_barrier_marker_path=""
+	title_exterior_barrier_marker_tmp=""
+	title_exterior_barrier_marker_anchor=""
+	title_exterior_barrier_marker_anchor_inode=""
+	title_exterior_barrier_marker_nonce=""
+	title_exterior_barrier_marker_retired=0
+	title_exterior_barrier_marker_keep=0
+	title_exterior_barrier_marker_inode=""
+	title_exterior_barrier_marker_owner=""
+	title_exterior_barrier_marker_content=""
+}
 
 title_exterior_remove_pending_barrier_path() {
 	local marker="$1" expected_uid="$2" helper_path
@@ -1105,187 +1120,278 @@ PY
 }
 
 title_exterior_cleanup_pending_barrier_marker() {
-	local cleanup_failed=0 expected_uid
+	local expected_uid
 	[[ "$title_exterior_barrier_marker_pending" == "1" ]] || return 0
 	expected_uid="$(id -u)"
 	if [[ "$title_exterior_barrier_marker_retired" == "1" ]]; then
-		title_exterior_remove_barrier_marker "$title_exterior_barrier_marker_path" || return 125
-		title_exterior_acknowledge_barrier_marker
+		if [[ -L "$title_exterior_barrier_marker_path" ]]; then
+			return 125
+		fi
+		if [[ -e "$title_exterior_barrier_marker_path" ]]; then
+			title_exterior_remove_barrier_marker "$title_exterior_barrier_marker_path" || return 125
+		fi
+		title_exterior_clear_barrier_marker_ledger
 		return 0
 	fi
 	if [[ -n "$title_exterior_barrier_marker_anchor" ]]; then
-		if ! title_exterior_remove_barrier_entries_from_anchor \
-			"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
-			"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$expected_uid" "$title_exterior_barrier_marker_content"; then
+		if [[ -z "$title_exterior_barrier_marker_anchor_inode" ]]; then
+			if [[ -e "$title_exterior_barrier_marker_path" || -L "$title_exterior_barrier_marker_path" || -e "$title_exterior_barrier_marker_tmp" || -L "$title_exterior_barrier_marker_tmp" ]]; then
+				return 125
+			fi
+			[[ "$title_exterior_barrier_marker_nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
+			[[ "$title_exterior_barrier_marker_tmp" == "" || "$(basename "$title_exterior_barrier_marker_tmp")" =~ ^[A-Za-z0-9._-]+$ ]] || return 125
+			[[ ! -L "$title_exterior_barrier_marker_anchor" ]] || return 125
+			local pending_record
+			printf -v pending_record 'PENDING\t%s\t%s' "$title_exterior_barrier_marker_nonce" "$(basename "$title_exterior_barrier_marker_tmp")"
+			if title_exterior_cleanup_durable_anchor_on_failure "$title_exterior_barrier_marker_anchor" "$pending_record"; then
+				title_exterior_clear_barrier_marker_ledger
+				return 0
+			fi
 			return 125
 		fi
-		title_exterior_barrier_marker_pending=0
-		title_exterior_barrier_marker_path=""
-		title_exterior_barrier_marker_tmp=""
-		title_exterior_barrier_marker_anchor=""
-		title_exterior_barrier_marker_anchor_inode=""
-		title_exterior_barrier_marker_nonce=""
+		if [[ ! "$title_exterior_barrier_marker_anchor_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+			return 125
+		fi
+		if [[ ! -e "$title_exterior_barrier_marker_anchor" && ! -L "$title_exterior_barrier_marker_anchor" ]]; then
+			# The anchor can disappear just before the helper publishes retired=1.
+			# Only the already-bound marker nlink=1 may be completed here; an
+			# unbound temp or any replacement is retained and fails closed.
+			if [[ -n "$title_exterior_barrier_marker_tmp" && ( -e "$title_exterior_barrier_marker_tmp" || -L "$title_exterior_barrier_marker_tmp" ) ]]; then
+				return 125
+			fi
+			if [[ -e "$title_exterior_barrier_marker_path" && ! -L "$title_exterior_barrier_marker_path" ]]; then
+				title_exterior_remove_barrier_marker "$title_exterior_barrier_marker_path" || return 125
+			elif [[ -L "$title_exterior_barrier_marker_path" ]]; then
+				return 125
+			fi
+			title_exterior_clear_barrier_marker_ledger
+			return 0
+		fi
+		if ! title_exterior_remove_barrier_entries_from_anchor \
+			"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
+			"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$expected_uid" "$title_exterior_barrier_marker_content" "$title_exterior_barrier_marker_keep"; then
+			return 125
+		fi
+		title_exterior_clear_barrier_marker_ledger
 		return 0
 	fi
-	if [[ -n "$title_exterior_barrier_marker_path" ]]; then
-		if [[ -L "$title_exterior_barrier_marker_path" || ! -e "$title_exterior_barrier_marker_path" ]]; then
-			cleanup_failed=1
-		else
-			title_exterior_remove_pending_barrier_path "$title_exterior_barrier_marker_path" "$expected_uid" || cleanup_failed=1
-		fi
+	if [[ -n "$title_exterior_barrier_marker_anchor_inode" || -n "$title_exterior_barrier_marker_anchor" ]]; then
+		return 125
 	fi
-	if [[ -n "$title_exterior_barrier_marker_tmp" ]]; then
-		if [[ -L "$title_exterior_barrier_marker_tmp" || ! -e "$title_exterior_barrier_marker_tmp" ]]; then
-			cleanup_failed=1
-		else
-			title_exterior_remove_pending_barrier_path "$title_exterior_barrier_marker_tmp" "$expected_uid" || cleanup_failed=1
-		fi
+	if [[ -e "$title_exterior_barrier_marker_path" || -L "$title_exterior_barrier_marker_path" || -e "$title_exterior_barrier_marker_tmp" || -L "$title_exterior_barrier_marker_tmp" ]]; then
+		return 125
 	fi
-	if [[ "$cleanup_failed" == "0" ]]; then
-		title_exterior_barrier_marker_pending=0
-		title_exterior_barrier_marker_path=""
-		title_exterior_barrier_marker_tmp=""
-	fi
-	[[ "$cleanup_failed" == "0" ]]
+	# A pending ledger with no anchor identity and no side effect is safe to
+	# retire: there is no pathname-derived object to adopt or remove.
+	title_exterior_clear_barrier_marker_ledger
+	return 0
 }
 
 title_exterior_remove_barrier_entries_from_anchor() {
-	local anchor="$1" anchor_inode="$2" nonce="$3" temp="$4" marker="$5" uid="$6" expected_content="$7"
-	python3 - "$anchor" "$anchor_inode" "$nonce" "$temp" "$marker" "$uid" "$expected_content" <<'PY'
+	local anchor="$1" anchor_inode="$2" nonce="$3" temp="$4" marker="$5" uid="$6" expected_content="$7" keep_marker="${8:-0}"
+	python3 - "$anchor" "$anchor_inode" "$nonce" "$temp" "$marker" "$uid" "$expected_content" "$keep_marker" <<'PY'
 import os
 import re
 import stat
 import sys
 from pathlib import Path
 
-anchor, expected_anchor, nonce, temp, marker, uid_text, expected_content = sys.argv[1:]
+anchor, expected_anchor, nonce, temp, marker, uid_text, expected_content, keep_marker = sys.argv[1:]
+keep_marker = keep_marker == "1"
 uid = int(uid_text)
 anchor_path = Path(anchor)
+if not re.fullmatch(r"[0-9]+:[0-9]+", expected_anchor):
+    raise SystemExit(125)
 expected_anchor = tuple(int(part) for part in expected_anchor.split(":", 1))
+if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+    raise SystemExit(125)
+if not temp or "/" in Path(temp).name or not re.fullmatch(r"[A-Za-z0-9._-]+", Path(temp).name):
+    raise SystemExit(125)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 nonblock = getattr(os, "O_NONBLOCK", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
-parent_fd = os.open(anchor_path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
-anchor_fd = -1
 try:
-    anchor_fd = os.open(anchor_path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    parent_fd = os.open(anchor_path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+except OSError:
+    raise SystemExit(125)
+anchor_fd = -1
+
+class BarrierStateError(Exception):
+    pass
+
+def lstat_entry(name):
+    if not name:
+        return False
+    try:
+        os.lstat(name, dir_fd=parent_fd)
+        return True
+    except FileNotFoundError:
+        return False
+
+def read_entry(name, identity, expected_nlink, content):
+    if not name:
+        return None
+    fd = -1
+    try:
+        try:
+            fd = os.open(name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        value = os.fstat(fd)
+        path_value = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        actual_identity = (value.st_dev, value.st_ino)
+        if (actual_identity != identity or (path_value.st_dev, path_value.st_ino) != identity
+                or not stat.S_ISREG(value.st_mode) or value.st_uid != uid
+                or stat.S_IMODE(value.st_mode) != 0o600
+                or (expected_nlink and value.st_nlink != expected_nlink)
+                or (expected_nlink and path_value.st_nlink != expected_nlink)
+                or (not expected_nlink and value.st_nlink not in {1, 2})
+                or (not expected_nlink and path_value.st_nlink not in {1, 2})
+                or os.pread(fd, 4096, 0).decode("ascii").rstrip("\n") != content):
+            raise BarrierStateError("barrier entry identity/state mismatch")
+        return value
+    except (FileNotFoundError, OSError) as exc:
+        if isinstance(exc, FileNotFoundError):
+            return None
+        raise BarrierStateError("barrier entry could not be verified") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+def unlink_entry(name, identity, expected_nlink, content):
+    if read_entry(name, identity, expected_nlink, content) is None:
+        return False
+    os.unlink(name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+    return True
+
+try:
+    try:
+        anchor_fd = os.open(anchor_path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise SystemExit(125)
     a = os.fstat(anchor_fd)
     ap = os.stat(anchor_path.name, dir_fd=parent_fd, follow_symlinks=False)
     if ((a.st_dev, a.st_ino) != expected_anchor or (ap.st_dev, ap.st_ino) != expected_anchor
             or not stat.S_ISREG(a.st_mode) or a.st_uid != uid or stat.S_IMODE(a.st_mode) != 0o600
             or a.st_nlink != 1 or ap.st_nlink != 1):
-        raise SystemExit(125)
-    fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
-    if not fields:
-        raise SystemExit(125)
-    if fields[0] == "PENDING":
-        if fields[1] != nonce or fields[2] != Path(temp).name or marker:
-            raise SystemExit(125)
-        if len(fields) == 7:
-            expected_temp = tuple(int(part) for part in fields[3].split(":", 1))
-            expected_content = fields[4]
-            if (fields[5] != str(uid) or fields[6] != "1"
-                    or not re.fullmatch(r"[0-9]+:[0-9]+", fields[3])):
-                raise SystemExit(125)
-        elif len(fields) == 3:
-            expected_temp = None
-        else:
-            raise SystemExit(125)
-        temp_fd = -1
-        try:
-            try:
-                temp_fd = os.open(Path(temp).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
-            except FileNotFoundError:
-                temp_fd = -1
-            if temp_fd >= 0:
-                if expected_temp is None:
-                    raise SystemExit(125)
-                temp_stat = os.fstat(temp_fd)
-                temp_path = os.stat(Path(temp).name, dir_fd=parent_fd, follow_symlinks=False)
-                content = os.pread(temp_fd, 4096, 0).decode("ascii").rstrip("\n")
-                if (not stat.S_ISREG(temp_stat.st_mode) or temp_stat.st_uid != uid
-                        or stat.S_IMODE(temp_stat.st_mode) != 0o600 or temp_stat.st_nlink != 1
-                        or temp_path.st_nlink != 1
-                        or (temp_stat.st_dev, temp_stat.st_ino) != (temp_path.st_dev, temp_path.st_ino)
-                        or (expected_temp is not None
-                            and ((temp_stat.st_dev, temp_stat.st_ino) != expected_temp
-                                 or content != expected_content))):
-                    raise SystemExit(125)
-            elif expected_temp is not None:
-                raise SystemExit(125)
-            else:
-                os.unlink(anchor_path.name, dir_fd=parent_fd)
-                os.fsync(parent_fd)
-                raise SystemExit(0)
-            os.unlink(Path(temp).name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
-        finally:
-            if temp_fd >= 0:
-                os.close(temp_fd)
+        raise BarrierStateError("barrier anchor identity/mode mismatch")
+    anchor_record = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n")
+    fields = anchor_record.split("\t")
+    if not fields or fields[1:3] != [nonce, Path(temp).name]:
+        raise BarrierStateError("barrier anchor schema mismatch")
+
+    def remove_anchor():
+        current = os.fstat(anchor_fd)
+        current_path = os.stat(anchor_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if ((current.st_dev, current.st_ino) != expected_anchor
+                or (current_path.st_dev, current_path.st_ino) != expected_anchor
+                or current.st_nlink != 1 or current_path.st_nlink != 1
+                or os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n") != anchor_record):
+            raise BarrierStateError("barrier anchor changed before retirement")
         os.unlink(anchor_path.name, dir_fd=parent_fd)
         os.fsync(parent_fd)
+
+    def identity_from_field(value):
+        if not re.fullmatch(r"[0-9]+:[0-9]+", value):
+            raise BarrierStateError("barrier entry identity schema mismatch")
+        return tuple(int(part) for part in value.split(":", 1))
+
+    if fields[0] == "PENDING":
+        if len(fields) not in {3, 7}:
+            raise BarrierStateError("PENDING anchor schema mismatch")
+        if marker and lstat_entry(Path(marker).name):
+            raise BarrierStateError("PENDING marker must remain absent")
+        if len(fields) == 3:
+            if lstat_entry(Path(temp).name):
+                raise BarrierStateError("PENDING3 temp identity is not bound")
+            remove_anchor()
+            raise SystemExit(0)
+        expected_entry = identity_from_field(fields[3])
+        if fields[4] != expected_content or fields[5] != str(uid) or fields[6] != "1":
+            raise BarrierStateError("PENDING7 anchor metadata mismatch")
+        temp_info = read_entry(Path(temp).name, expected_entry, 1, expected_content)
+        if temp_info is not None:
+            unlink_entry(Path(temp).name, expected_entry, 1, expected_content)
+        remove_anchor()
         raise SystemExit(0)
-    if len(fields) != 7 or fields[0] not in {"READY", "LINKED"} or fields[1] != nonce or fields[2] != Path(temp).name:
-        raise SystemExit(125)
-    expected_entry = tuple(int(part) for part in fields[3].split(":", 1))
-    expected_content = fields[4]
-    if fields[5] != str(uid) or fields[6] not in {"1", "2"}:
-        raise SystemExit(125)
-    marker_present = False
-    if marker:
-        try:
-            os.stat(Path(marker).name, dir_fd=parent_fd, follow_symlinks=False)
-            marker_present = True
-        except FileNotFoundError:
-            marker_present = False
-    if fields[0] == "LINKED" and not marker:
-        # Normal retirement deliberately omits the published marker path: the
-        # marker is retained, while this FD-bound pass retires only temp (nlink2)
-        # and the lease.  Recovery paths pass marker and must verify it exactly.
-        marker_present = True
-    elif fields[0] == "LINKED" and not marker_present:
-        raise SystemExit(125)
-    entries = (temp, marker) if fields[0] == "LINKED" else (marker, temp)
-    removed = 0
-    for entry in entries:
-        if not entry:
-            continue
-        path = Path(entry)
-        fd = -1
-        try:
-            fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
-            value = os.fstat(fd)
-            path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-            if fields[0] == "LINKED":
-                expected_nlink = 2 if removed == 0 else 1
-            elif marker_present:
-                expected_nlink = 2 if removed == 0 else 1
+
+    if len(fields) != 7 or fields[0] not in {"READY", "LINKED"}:
+        raise BarrierStateError("barrier anchor state/schema mismatch")
+    expected_entry = identity_from_field(fields[3])
+    expected_state_nlink = "1" if fields[0] == "READY" else "2"
+    if (fields[4] != expected_content or fields[5] != str(uid)
+            or fields[6] != expected_state_nlink):
+        raise BarrierStateError("barrier anchor metadata mismatch")
+
+    marker_name = Path(marker).name if marker else ""
+    marker_info = read_entry(marker_name, expected_entry, 0, expected_content) if marker_name and lstat_entry(marker_name) else None
+    temp_info = read_entry(Path(temp).name, expected_entry, 0, expected_content)
+    if fields[0] == "READY":
+        if marker_name and marker_info is not None:
+            if temp_info is not None:
+                # A link was published before the READY->LINKED anchor update.
+                # Both names are the same exact inode and must be retired as a pair.
+                if marker_info.st_nlink != 2:
+                    raise BarrierStateError("READY marker nlink mismatch")
+                unlink_entry(Path(temp).name, expected_entry, 2, expected_content)
+                unlink_entry(marker_name, expected_entry, 1, expected_content)
             else:
-                expected_nlink = 1
-            if ((value.st_dev, value.st_ino) != expected_entry or (path_value.st_dev, path_value.st_ino) != expected_entry
-                    or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or value.st_nlink != expected_nlink
-                    or path_value.st_nlink != expected_nlink):
-                raise SystemExit(125)
-            content = os.read(fd, 4096).decode("ascii").rstrip("\n")
-            if content != expected_content:
-                raise SystemExit(125)
-            os.unlink(path.name, dir_fd=parent_fd)
-            removed += 1
-        except FileNotFoundError:
-            if fields[0] == "LINKED":
-                raise SystemExit(125)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-    anchor_now = os.fstat(anchor_fd)
-    anchor_path_now = os.stat(anchor_path.name, dir_fd=parent_fd, follow_symlinks=False)
-    if ((anchor_now.st_dev, anchor_now.st_ino) != expected_anchor
-            or (anchor_path_now.st_dev, anchor_path_now.st_ino) != expected_anchor
-            or anchor_now.st_nlink != 1 or anchor_path_now.st_nlink != 1):
-        raise SystemExit(125)
-    os.unlink(anchor_path.name, dir_fd=parent_fd)
-    os.fsync(parent_fd)
+                # A prior exact pass may already have retired the temp.
+                if marker_info.st_nlink != 1:
+                    raise BarrierStateError("READY partial marker nlink mismatch")
+                unlink_entry(marker_name, expected_entry, 1, expected_content)
+        elif temp_info is not None:
+            if temp_info.st_nlink != 1:
+                raise BarrierStateError("READY temp nlink mismatch")
+            unlink_entry(Path(temp).name, expected_entry, 1, expected_content)
+        remove_anchor()
+        raise SystemExit(0)
+
+    if keep_marker:
+        if not marker_name or marker_info is None:
+            raise BarrierStateError("normal retirement marker identity is unavailable")
+        if temp_info is None:
+            if marker_info.st_nlink != 1:
+                raise BarrierStateError("normal retirement marker nlink mismatch")
+            remove_anchor()
+            raise SystemExit(0)
+        if temp_info.st_nlink != 2 or marker_info.st_nlink != 2:
+            raise BarrierStateError("normal retirement pair nlink mismatch")
+        unlink_entry(Path(temp).name, expected_entry, 2, expected_content)
+        if read_entry(marker_name, expected_entry, 1, expected_content) is None:
+            raise BarrierStateError("normal retirement marker changed")
+        remove_anchor()
+        raise SystemExit(0)
+
+    if not marker_name:
+        # Recovery without a marker path is not allowed: normal retirement
+        # must use keep_marker=1 so the published marker is still verified.
+        raise BarrierStateError("marker identity is required for recovery")
+
+    if marker_info is None and temp_info is None:
+        # Both entries were already retired; only the exact lease remains.
+        remove_anchor()
+        raise SystemExit(0)
+    if temp_info is None and marker_info is not None:
+        if marker_info.st_nlink != 1:
+            raise BarrierStateError("LINKED marker partial nlink mismatch")
+        unlink_entry(marker_name, expected_entry, 1, expected_content)
+        remove_anchor()
+        raise SystemExit(0)
+    if temp_info is None or marker_info is None:
+        raise BarrierStateError("LINKED partial retirement state mismatch")
+    if temp_info.st_nlink != 2 or marker_info.st_nlink != 2:
+        raise BarrierStateError("LINKED pair nlink mismatch")
+    unlink_entry(Path(temp).name, expected_entry, 2, expected_content)
+    unlink_entry(marker_name, expected_entry, 1, expected_content)
+    remove_anchor()
+    raise SystemExit(0)
+except BarrierStateError:
+    raise SystemExit(125)
+except (FileNotFoundError, OSError):
+    raise SystemExit(125)
 finally:
     if anchor_fd >= 0:
         os.close(anchor_fd)
@@ -1294,8 +1400,11 @@ PY
 }
 
 title_exterior_acknowledge_barrier_marker() {
-	title_exterior_barrier_marker_pending=0
-	title_exterior_barrier_marker_retired=0
+	# The caller has copied the exact identity into its hook-owned ledger before
+	# acknowledging.  Do not leave a generic path/identity ledger behind: a
+	# later early-phase signal must not mistake transferred state for pending
+	# cleanup work.
+	title_exterior_clear_barrier_marker_ledger
 }
 
 title_exterior_wait_barrier_creation_gate() {
@@ -1494,6 +1603,7 @@ PY
 
 title_exterior_prepare_barrier_marker() {
 	local marker="$1" gate="$2" fixture_root parent gate_parent marker_base gate_base
+	title_exterior_barrier_marker_keep=0
 	fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
 	title_exterior_is_owned_fixture_root "$fixture_root" || return 1
 	parent="$(dirname "$marker")"
@@ -1539,9 +1649,10 @@ title_exterior_prepare_barrier_marker() {
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
 		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$marker" || return 125
 	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE || return 1
+	title_exterior_barrier_marker_keep=1
 	title_exterior_remove_barrier_entries_from_anchor \
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
-		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "" "$(id -u)" "$title_exterior_barrier_marker_content" || return 125
+		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$(id -u)" "$title_exterior_barrier_marker_content" 1 || return 125
 	title_exterior_barrier_marker_retired=1
 	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_RETIRE_GATE || return 1
 	# The marker remains published; the helper above only retires the temporary
