@@ -33,9 +33,15 @@ ACTIVE_RUNNER_GROUP=""
 ACTIVE_RUNNER_COMMAND=""
 PENDING_RUNNER_SIGNAL=""
 PENDING_RUNNER_EXIT_CODE=0
+RUNNER_PENDING_ERROR=0
+RUNNER_SIGNAL_RESULT_CODE=0
+RUNNER_RETURN_CODE=0
+RUNNER_TEST_SHELL_EXEC="0"
 SPAWN_TEST_MARKER=""
 SPAWN_TEST_DELAY_SECONDS="0.2"
 RUNNER_TEST_IDENTITY_MISMATCH="0"
+WAIT_TEST_MARKER=""
+CLEAR_TEST_MARKER=""
 
 fail() {
 	echo "export_launch_verify: FAIL: $*" >&2
@@ -52,20 +58,12 @@ trap cleanup_version_log EXIT
 interrupt_export() {
 	local signal_name="$1"
 	local exit_code="$2"
-	if [[ "$ACTIVE_RUNNER_STATE" == "spawning" || "$ACTIVE_RUNNER_STATE" == "clearing" ]]; then
+	if [[ "$ACTIVE_RUNNER_STATE" != "idle" ]]; then
 		PENDING_RUNNER_SIGNAL="$signal_name"
 		PENDING_RUNNER_EXIT_CODE="$exit_code"
 		return 0
 	fi
 	trap - INT TERM HUP
-	if [[ -n "$ACTIVE_RUNNER_PID" ]] && kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null && runner_identity_matches; then
-		kill -s "$signal_name" "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-		wait "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-	elif [[ -n "$ACTIVE_RUNNER_PID" ]] && kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
-		exit 125
-	fi
-	ACTIVE_RUNNER_PID=""
-	ACTIVE_RUNNER_STATE="idle"
 	exit "$exit_code"
 }
 trap 'interrupt_export INT 130' INT
@@ -76,7 +74,6 @@ run_export_command() {
 	local timeout_seconds="$1"
 	local log_path="$2"
 	local replay="$3"
-	local return_code=0 pending_signal_name=""
 	shift 3
 	local -a runner=(
 		python3 "$COMMAND_RUNNER" run
@@ -87,76 +84,73 @@ run_export_command() {
 	if [[ "$replay" == "yes" ]]; then
 		runner+=(--echo)
 	fi
-	ACTIVE_RUNNER_STATE="spawning"
+	[[ "$ACTIVE_RUNNER_STATE" == "idle" ]] || return 125
 	PENDING_RUNNER_SIGNAL=""
 	PENDING_RUNNER_EXIT_CODE=0
-	"${runner[@]}" -- "$@" &
+	RUNNER_PENDING_ERROR=0
+	RUNNER_SIGNAL_RESULT_CODE=0
+	ACTIVE_RUNNER_STATE="spawning"
+	if [[ "$RUNNER_TEST_SHELL_EXEC" == "1" ]]; then
+		sh -c 'exec python3 "$@"' sh "${runner[@]:1}" -- "$@" &
+	else
+		"${runner[@]}" -- "$@" &
+	fi
 	if [[ -n "$SPAWN_TEST_MARKER" ]]; then
 		mkdir "$SPAWN_TEST_MARKER"
 		sleep "$SPAWN_TEST_DELAY_SECONDS" || true
 	fi
 	ACTIVE_RUNNER_PID=$!
-	ACTIVE_RUNNER_START="$(ps -o lstart= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
-	ACTIVE_RUNNER_PARENT="$(ps -o ppid= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | tr -d ' ' || true)"
-	ACTIVE_RUNNER_GROUP="$(ps -o pgid= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | tr -d ' ' || true)"
-	ACTIVE_RUNNER_COMMAND="$(ps -o command= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
-	if [[ "$RUNNER_TEST_IDENTITY_MISMATCH" == "1" ]]; then
-		ACTIVE_RUNNER_COMMAND="__test_identity_mismatch__"
-	fi
-	if [[ -z "$ACTIVE_RUNNER_START" || -z "$ACTIVE_RUNNER_PARENT" || -z "$ACTIVE_RUNNER_GROUP" || -z "$ACTIVE_RUNNER_COMMAND" ]]; then
+	if ! reserve_runner_identity; then
 		ACTIVE_RUNNER_STATE="clearing"
-		wait "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-		ACTIVE_RUNNER_STATE="idle"
-		ACTIVE_RUNNER_PID=""
-		return 125
+		wait_for_active_runner
+		finish_active_runner 125
+		return $?
+	fi
+	if [[ "$RUNNER_TEST_IDENTITY_MISMATCH" == "1" ]]; then
+		ACTIVE_RUNNER_GROUP="__test_identity_mismatch__"
+		RUNNER_PENDING_ERROR=1
 	fi
 	ACTIVE_RUNNER_STATE="waiting"
-	if [[ -n "$PENDING_RUNNER_SIGNAL" ]]; then
-		pending_signal_name="$PENDING_RUNNER_SIGNAL"
-		if kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null && runner_identity_matches; then
-			kill -s "$pending_signal_name" "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-			wait "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-			ACTIVE_RUNNER_STATE="idle"
-			ACTIVE_RUNNER_PID=""
-			PENDING_RUNNER_SIGNAL=""
-			return "$PENDING_RUNNER_EXIT_CODE"
-		fi
-		if kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
-			wait "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-			ACTIVE_RUNNER_STATE="idle"
-			ACTIVE_RUNNER_PID=""
-			PENDING_RUNNER_SIGNAL=""
-			return 125
-		fi
-		ACTIVE_RUNNER_STATE="idle"
-		ACTIVE_RUNNER_PID=""
-		return "$PENDING_RUNNER_EXIT_CODE"
+	if [[ -n "$WAIT_TEST_MARKER" ]]; then
+		mkdir "$WAIT_TEST_MARKER"
+		WAIT_TEST_MARKER=""
 	fi
-	if wait "$ACTIVE_RUNNER_PID"; then
-		return_code=0
-	else
-		return_code=$?
-	fi
+	wait_for_active_runner
 	ACTIVE_RUNNER_STATE="clearing"
-	if [[ -n "$PENDING_RUNNER_SIGNAL" ]]; then
-		if kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null && runner_identity_matches; then
-			kill -s "$PENDING_RUNNER_SIGNAL" "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-			wait "$ACTIVE_RUNNER_PID" 2>/dev/null || true
-			return_code="$PENDING_RUNNER_EXIT_CODE"
-		elif kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
-			return_code=125
-		else
-			return_code="$PENDING_RUNNER_EXIT_CODE"
-		fi
+	if [[ -n "$CLEAR_TEST_MARKER" ]]; then
+		mkdir "$CLEAR_TEST_MARKER"
+		sleep 0.3 || true
 	fi
-	ACTIVE_RUNNER_PID=""
-	ACTIVE_RUNNER_STATE="idle"
-	ACTIVE_RUNNER_START=""
-	ACTIVE_RUNNER_PARENT=""
-	ACTIVE_RUNNER_GROUP=""
-	ACTIVE_RUNNER_COMMAND=""
-	PENDING_RUNNER_SIGNAL=""
-	return "$return_code"
+	finish_active_runner "$RUNNER_RETURN_CODE"
+}
+
+reserve_runner_identity() {
+	local pid="$ACTIVE_RUNNER_PID" previous="" sample stable_count=0
+	local current_start current_parent current_group current_command
+	for _identity_attempt in $(seq 1 50); do
+		current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+		current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+		current_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+		current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+		if [[ "$current_parent" == "$$" && -n "$current_start" && -n "$current_group" ]]; then
+			sample="$current_start|$current_parent|$current_group"
+			if [[ "$sample" == "$previous" ]]; then
+				stable_count=$((stable_count + 1))
+			else
+				previous="$sample"
+				stable_count=1
+			fi
+			if [[ "$stable_count" -ge 2 ]]; then
+				ACTIVE_RUNNER_START="$current_start"
+				ACTIVE_RUNNER_PARENT="$current_parent"
+				ACTIVE_RUNNER_GROUP="$current_group"
+				ACTIVE_RUNNER_COMMAND="$current_command"
+				return 0
+			fi
+		fi
+		sleep 0.01
+	done
+	return 1
 }
 
 runner_identity_matches() {
@@ -164,7 +158,64 @@ runner_identity_matches() {
 	[[ "$(ps -o lstart= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | sed 's/[[:space:]]*$//' || true)" == "$ACTIVE_RUNNER_START" ]] || return 1
 	[[ "$(ps -o ppid= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | tr -d ' ' || true)" == "$ACTIVE_RUNNER_PARENT" ]] || return 1
 	[[ "$(ps -o pgid= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | tr -d ' ' || true)" == "$ACTIVE_RUNNER_GROUP" ]] || return 1
-	[[ "$(ps -o command= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | sed 's/[[:space:]]*$//' || true)" == "$ACTIVE_RUNNER_COMMAND" ]] || return 1
+}
+
+wait_for_active_runner() {
+	local wait_status=0 pending_name pending_code
+	while true; do
+		if [[ -n "$PENDING_RUNNER_SIGNAL" && -n "$ACTIVE_RUNNER_PID" ]] && kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
+			pending_name="$PENDING_RUNNER_SIGNAL"
+			pending_code="$PENDING_RUNNER_EXIT_CODE"
+			PENDING_RUNNER_SIGNAL=""
+			PENDING_RUNNER_EXIT_CODE=0
+			if runner_identity_matches; then
+				if kill -s "$pending_name" "$ACTIVE_RUNNER_PID" 2>/dev/null; then
+					RUNNER_SIGNAL_RESULT_CODE="$pending_code"
+				else
+					RUNNER_PENDING_ERROR=1
+				fi
+			else
+				RUNNER_PENDING_ERROR=1
+			fi
+		fi
+		if wait "$ACTIVE_RUNNER_PID" 2>/dev/null; then
+			wait_status=0
+		else
+			wait_status=$?
+		fi
+		[[ "$wait_status" -ne 127 ]] || break
+		if [[ -z "$PENDING_RUNNER_SIGNAL" ]]; then
+			break
+		fi
+		if ! kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
+			break
+		fi
+	done
+	RUNNER_RETURN_CODE="$wait_status"
+}
+
+finish_active_runner() {
+	local result="$1" pending_code pending_signal
+	ACTIVE_RUNNER_PID=""
+	ACTIVE_RUNNER_START=""
+	ACTIVE_RUNNER_PARENT=""
+	ACTIVE_RUNNER_GROUP=""
+	ACTIVE_RUNNER_COMMAND=""
+	ACTIVE_RUNNER_STATE="idle"
+	pending_signal="$PENDING_RUNNER_SIGNAL"
+	pending_code="$PENDING_RUNNER_EXIT_CODE"
+	PENDING_RUNNER_SIGNAL=""
+	PENDING_RUNNER_EXIT_CODE=0
+	if [[ "$result" == "125" || "$RUNNER_PENDING_ERROR" == "1" ]]; then
+		return 125
+	fi
+	if [[ "$RUNNER_SIGNAL_RESULT_CODE" != "0" ]]; then
+		return "$RUNNER_SIGNAL_RESULT_CODE"
+	fi
+	if [[ -n "$pending_signal" ]]; then
+		return "$pending_code"
+	fi
+	return "$result"
 }
 
 SPAWN_FOCUS_ROOT=""
@@ -175,7 +226,7 @@ cleanup_spawn_focus() {
 }
 
 run_spawn_window_focus() {
-	local focus_status child_pid wrapper_pid target_pid signal_pid
+	local focus_status child_pid signal_pid
 	local focus_root focus_marker child_script child_pid_path focus_log
 	focus_root="$(mktemp -d /private/tmp/tsuri_export_wrapper_spawn_focus.XXXXXX)"
 	SPAWN_FOCUS_ROOT="$focus_root"
@@ -197,24 +248,18 @@ Path(os.environ["TSURI_EXPORT_SPAWN_FOCUS_PID_PATH"]).write_text(str(os.getpid()
 time.sleep(30)
 PY
 	(
-		trap - EXIT
-		trap 'interrupt_export INT 130' INT
-		trap 'interrupt_export TERM 143' TERM
-		trap 'interrupt_export HUP 129' HUP
-		TSURI_EXPORT_SPAWN_FOCUS_PID_PATH="$child_pid_path" \
-			run_export_command 3 "$focus_log" no python3 "$child_script"
-	) &
-	wrapper_pid=$!
-	target_pid="$wrapper_pid"
-	(
 		while [[ ! -d "$focus_marker" ]]; do
 			sleep 0.01
 		done
-		kill -TERM "$target_pid"
+		kill -TERM "$$"
 	) &
 	signal_pid=$!
 	set +e
-	wait "$wrapper_pid"
+	trap 'interrupt_export INT 130' INT
+	trap 'interrupt_export TERM 143' TERM
+	trap 'interrupt_export HUP 129' HUP
+	TSURI_EXPORT_SPAWN_FOCUS_PID_PATH="$child_pid_path" \
+		run_export_command 3 "$focus_log" no python3 "$child_script"
 	focus_status=$?
 	set -e
 	wait "$signal_pid" 2>/dev/null || true
@@ -239,7 +284,7 @@ PY
 }
 
 run_spawn_identity_mismatch_focus() {
-	local focus_status wrapper_pid target_pid signal_pid
+	local focus_status signal_pid
 	local focus_marker child_script focus_log
 	focus_marker="$SPAWN_FOCUS_ROOT/immediate.marker"
 	child_script="$SPAWN_FOCUS_ROOT/immediate.py"
@@ -251,23 +296,17 @@ PY
 	SPAWN_TEST_DELAY_SECONDS="0.3"
 	RUNNER_TEST_IDENTITY_MISMATCH="1"
 	(
-		trap - EXIT
-		trap 'interrupt_export INT 130' INT
-		trap 'interrupt_export TERM 143' TERM
-		trap 'interrupt_export HUP 129' HUP
-		run_export_command 3 "$focus_log" no python3 "$child_script"
-	) &
-	wrapper_pid=$!
-	target_pid="$wrapper_pid"
-	(
 		while [[ ! -d "$focus_marker" ]]; do
 			sleep 0.01
 		done
-		kill -TERM "$target_pid"
+		kill -TERM "$$"
 	) &
 	signal_pid=$!
 	set +e
-	wait "$wrapper_pid"
+	trap 'interrupt_export INT 130' INT
+	trap 'interrupt_export TERM 143' TERM
+	trap 'interrupt_export HUP 129' HUP
+	run_export_command 3 "$focus_log" no python3 "$child_script"
 	focus_status=$?
 	set -e
 	wait "$signal_pid" 2>/dev/null || true
@@ -275,9 +314,96 @@ PY
 	echo "export_launch_verify: spawn-window identity-mismatch reap pass rc=125"
 }
 
+run_signal_phase_focus() {
+	local phase="$1" expected_status="$2" mode="$3"
+	local marker="$SPAWN_FOCUS_ROOT/$phase.marker" focus_script="$SPAWN_FOCUS_ROOT/$phase.py"
+	local pid_path="$SPAWN_FOCUS_ROOT/$phase.pid" focus_log="$SPAWN_FOCUS_ROOT/$phase.log"
+	local signal_pid focus_status child_pid
+if [[ "$mode" == "mismatch" ]]; then
+cat >"$focus_script" <<'PY'
+import os
+import time
+from pathlib import Path
+
+Path(os.environ["TSURI_EXPORT_FOCUS_PID_PATH"]).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(0.2)
+PY
+else
+cat >"$focus_script" <<'PY'
+import os
+import signal
+import time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(os.environ["TSURI_EXPORT_FOCUS_PID_PATH"]).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(30)
+PY
+fi
+	SPAWN_TEST_MARKER=""
+	WAIT_TEST_MARKER=""
+	CLEAR_TEST_MARKER=""
+	RUNNER_TEST_IDENTITY_MISMATCH="0"
+	RUNNER_TEST_SHELL_EXEC="0"
+	case "$mode" in
+		wait) WAIT_TEST_MARKER="$marker" ;;
+		clear) CLEAR_TEST_MARKER="$marker" ;;
+		transition) WAIT_TEST_MARKER="$marker"; RUNNER_TEST_SHELL_EXEC="1" ;;
+		mismatch) SPAWN_TEST_MARKER="$marker"; RUNNER_TEST_IDENTITY_MISMATCH="1" ;;
+		*) return 125 ;;
+	esac
+	(
+		while [[ ! -d "$marker" ]]; do
+			sleep 0.01
+		done
+		if [[ "$mode" != "clear" ]]; then
+			while [[ ! -s "$pid_path" ]]; do
+				sleep 0.01
+			done
+		fi
+		kill -TERM "$$"
+	) &
+	signal_pid=$!
+	set +e
+	trap 'interrupt_export INT 130' INT
+	trap 'interrupt_export TERM 143' TERM
+	trap 'interrupt_export HUP 129' HUP
+	if [[ "$mode" == "clear" ]]; then
+		run_export_command 3 "$focus_log" no python3 -c 'import time; time.sleep(0.05)'
+	elif [[ "$mode" == "transition" ]]; then
+		TSURI_EXPORT_FOCUS_PID_PATH="$pid_path" \
+			run_export_command 3 "$focus_log" no python3 "$focus_script"
+	else
+		TSURI_EXPORT_FOCUS_PID_PATH="$pid_path" \
+			run_export_command 3 "$focus_log" no python3 "$focus_script"
+	fi
+	focus_status=$?
+	set -e
+	wait "$signal_pid" 2>/dev/null || true
+	[[ "$focus_status" == "$expected_status" ]] || return 125
+	if [[ "$mode" != "clear" ]]; then
+		[[ -s "$pid_path" ]] || return 125
+		child_pid="$(<"$pid_path")"
+		for _focus_attempt in $(seq 1 100); do
+			if ! kill -0 "$child_pid" 2>/dev/null; then
+				break
+			fi
+			sleep 0.02
+		done
+		if kill -0 "$child_pid" 2>/dev/null; then
+			return 125
+		fi
+	fi
+	echo "export_launch_verify: $phase lifecycle focus pass rc=$focus_status"
+}
+
 if [[ "${1:-}" == "--spawn-window-focus" ]]; then
 	run_spawn_window_focus
 	run_spawn_identity_mismatch_focus
+	run_signal_phase_focus wait 143 wait
+	run_signal_phase_focus clearing 143 clear
+	run_signal_phase_focus exec-transition 143 transition
+	run_signal_phase_focus identity-failure 125 mismatch
 	exit $?
 fi
 

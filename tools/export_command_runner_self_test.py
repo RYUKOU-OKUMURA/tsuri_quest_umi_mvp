@@ -160,6 +160,14 @@ def short_lived_descendant_command(ready: Path, marker: Path, pid_path: Path) ->
 with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as temporary:
     root = Path(temporary)
 
+    lifecycle_focus = subprocess.run(
+        ["bash", str(EXPORT_SCRIPT), "--spawn-window-focus"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    assert lifecycle_focus.returncode == 0, lifecycle_focus
+
     success_log = root / "success.log"
     success = invoke(
         success_log,
