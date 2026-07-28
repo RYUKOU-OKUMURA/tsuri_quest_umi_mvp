@@ -109,6 +109,7 @@ owned_pgids=()
 owned_starts=()
 owned_commands=()
 owned_pid_files=()
+pid_registry_critical=0
 
 track_owned_pid_file() {
   local path="$1" existing
@@ -153,7 +154,7 @@ register_owned_pid() {
   elif [[ "${#owned_pids[@]}" -gt 0 ]]; then
     for existing in "${owned_pids[@]}"; do
       if [[ "$existing" == "$pid" ]]; then
-        restore_fixture_signal_traps
+        [[ "$pid_registry_critical" == "1" ]] || restore_fixture_signal_traps
         return 0
       fi
     done
@@ -173,7 +174,7 @@ register_owned_pid() {
       owned_commands+=("$command")
     fi
   fi
-  restore_fixture_signal_traps
+  [[ "$pid_registry_critical" == "1" ]] || restore_fixture_signal_traps
   return "$result"
 }
 
@@ -211,15 +212,21 @@ write_owned_pid_record() {
 }
 
 register_owned_pid_file() {
-  local path="$1" pid
-  [[ -s "$path" && -f "$path" && ! -L "$path" ]] || return 1
-  pid="$(<"$path")"
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  register_owned_pid "$pid" || return 1
-  write_owned_pid_record "$pid" "$path" || {
-    unregister_owned_pid "$pid"
-    return 1
-  }
+  local path="$1" pid result=0
+  trap '' HUP INT TERM
+  pid_registry_critical=1
+  if [[ ! -s "$path" || ! -f "$path" || -L "$path" ]]; then
+    result=1
+  else
+    pid="$(<"$path")"
+    if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! register_owned_pid "$pid" || ! write_owned_pid_record "$pid" "$path"; then
+      result=1
+      [[ -z "${pid:-}" ]] || unregister_owned_pid "$pid"
+    fi
+  fi
+  pid_registry_critical=0
+  restore_fixture_signal_traps
+  return "$result"
 }
 
 register_owned_pid_file_for_cleanup() {
@@ -266,6 +273,7 @@ register_owned_pid_file_for_cleanup() {
 unregister_owned_pid() {
   local sought="$1" index
   local -a next_pids=() next_ppids=() next_pgids=() next_starts=() next_commands=()
+  trap '' HUP INT TERM
   for index in "${!owned_pids[@]}"; do
     if [[ "${owned_pids[$index]}" == "$sought" ]]; then
       continue
@@ -289,6 +297,7 @@ unregister_owned_pid() {
     owned_starts=()
     owned_commands=()
   fi
+  [[ "$pid_registry_critical" == "1" ]] || restore_fixture_signal_traps
 }
 
 owned_pid_is_current() {
@@ -511,8 +520,16 @@ mkdir -p "$fixture_tools" "$fixture_evidence"
 cp "$ROOT/tools/title_exterior_visual_qa_persist.sh" "$fixture_tools/title_exterior_visual_qa_persist.sh"
 cp "$ROOT/tools/title_exterior_boot_publish.sh" "$fixture_tools/title_exterior_boot_publish.sh"
 cp "$ROOT/tools/title_exterior_evidence_lock.sh" "$fixture_tools/title_exterior_evidence_lock.sh"
+cp "$ROOT/tools/title_exterior_atomic_publish.py" "$fixture_tools/title_exterior_atomic_publish.py"
 cp "$ROOT/tools/export_command_runner.py" "$fixture_tools/export_command_runner.py"
-chmod +x "$fixture_tools/title_exterior_visual_qa_persist.sh" "$fixture_tools/title_exterior_boot_publish.sh" "$fixture_tools/title_exterior_evidence_lock.sh"
+chmod +x "$fixture_tools/title_exterior_visual_qa_persist.sh" "$fixture_tools/title_exterior_boot_publish.sh" "$fixture_tools/title_exterior_evidence_lock.sh" "$fixture_tools/title_exterior_atomic_publish.py"
+product_worktree="$fixture_root/product_worktree"
+mkdir -p "$product_worktree/tools" "$product_worktree/assets/product" "$product_worktree/docs/qa/evidence/title"
+cp "$ROOT/tools/build_title_exterior_product_evidence.py" "$product_worktree/tools/build_title_exterior_product_evidence.py"
+cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
+cp "$ROOT/assets/product/tsuri_quest_product_icon.png" "$product_worktree/assets/product/tsuri_quest_product_icon.png"
+cp "$ROOT/assets/product/tsuri_quest_product_splash.png" "$product_worktree/assets/product/tsuri_quest_product_splash.png"
+cp "$ROOT/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png" "$product_worktree/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png"
 if rg -n 'mktemp .*XXXXXX\.log' "$ROOT/tools/title_exterior_visual_qa_persist.sh" >/dev/null; then
   echo "persist wrapper still appends a literal suffix after BSD mktemp XXXXXX" >&2
   exit 1
@@ -1408,6 +1425,7 @@ TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$parallel_lock_root_a/tsuri_title_exteri
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_root_a/lock.trace" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$parallel_root_a/logs" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD="$parallel_log_record_a" \
+TSURI_PERSIST_CONTRACT_ROOT="$parallel_root_a" \
   "$parallel_root_a/tools/title_exterior_visual_qa_persist.sh" >"$parallel_root_a/wrapper.log" 2>&1 &
 parallel_persist_a=$!
 register_owned_pid "$parallel_persist_a"
@@ -1422,6 +1440,7 @@ TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$parallel_lock_root_b/tsuri_title_exteri
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE="$parallel_root_b/lock.trace" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$parallel_root_b/logs" \
 TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD="$parallel_log_record_b" \
+TSURI_PERSIST_CONTRACT_ROOT="$parallel_root_b" \
   "$parallel_root_b/tools/title_exterior_visual_qa_persist.sh" >"$parallel_root_b/wrapper.log" 2>&1 &
 parallel_persist_b=$!
 register_owned_pid "$parallel_persist_b"
@@ -1767,11 +1786,10 @@ find "$identity_traversal_root" -depth -delete
 # Product writer TOCTOU barrier: the real product evidence builder must stage
 # its PNG, revalidate the inherited lock immediately before replace, and retain
 # the staged temp when a new owner publishes during the pause.
-product_barrier_dir="$fixture_root/product_barrier_evidence"
+product_barrier_dir="$product_worktree/docs/qa/evidence/title"
 product_barrier_marker="$fixture_root/product_before_replace.marker"
 product_barrier_gate="$fixture_root/product_before_replace.gate"
 mkdir -p "$product_barrier_dir"
-cp "$ROOT/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png" "$product_barrier_dir/2026-07-27_u04_boot_splash_runtime.png"
 printf 'old-product-evidence\n' >"$product_barrier_dir/2026-07-27_u04_product_icon_shrink.png"
 : >"$product_barrier_gate"
 unset TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN
@@ -1783,7 +1801,8 @@ set +e
 TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_MARKER="$product_barrier_marker" \
 TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE="$product_barrier_gate" \
 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
-  python3 "$ROOT/tools/build_title_exterior_product_evidence.py" "$product_barrier_dir" >"$fixture_root/product_barrier_old.log" 2>&1 &
+TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+  python3 "$product_worktree/tools/build_title_exterior_product_evidence.py" "$product_barrier_dir" >"$fixture_root/product_barrier_old.log" 2>&1 &
 product_barrier_pid=$!
 for _attempt in $(seq 1 300); do
   [[ -e "$product_barrier_marker" ]] && break

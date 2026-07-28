@@ -40,6 +40,25 @@ pause_marker_created=0
 pause_marker_device_inode=""
 pause_marker_owner=""
 pause_marker_content=""
+capture_root=""
+baseline_home=""
+after_home=""
+transaction_root=""
+transaction_committed=0
+
+early_cleanup_capture() {
+	local exit_status="${1:-$?}"
+	trap - EXIT HUP INT TERM ERR
+	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
+		if [[ -n "${_early_path:-}" && -d "$_early_path" && ! -L "$_early_path" ]]; then
+			find "$_early_path" -depth -delete
+		fi
+	done
+	exit "$exit_status"
+}
+trap 'early_cleanup_capture 129' HUP
+trap 'early_cleanup_capture 130' INT
+trap 'early_cleanup_capture 143' TERM
 validate_pause_path() {
 	local kind="$1" requested="$2" parent base canonical pause_root
 	[[ -n "$requested" ]] || return 0
@@ -90,8 +109,6 @@ baseline_root="$capture_root/baseline"
 after_root="$capture_root/after"
 baseline_home="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_baseline_home.XXXXXX")"
 after_home="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_after_home.XXXXXX")"
-transaction_root=""
-transaction_committed=0
 transaction_parent="${TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT:-/private/tmp}"
 transaction_targets=()
 for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
@@ -106,8 +123,24 @@ transaction_targets+=(
 	"$EVIDENCE_DIR/2026-07-27_u04_same_state_capture_manifest.txt"
 )
 
+atomic_replace_locked() {
+	local source_path="$1" target_path="$2" gate_path="${3:-}" helper="$ROOT/tools/title_exterior_atomic_publish.py"
+	local -a args=(replace
+		--source "$source_path" --target "$target_path"
+		--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
+		--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"
+		--expected-pid "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID"
+		--expected-token "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN"
+		--expected-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE"
+		--expected-token-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE")
+	if [[ -n "$gate_path" ]]; then
+		args+=(--gate "$gate_path")
+	fi
+	python3 "$helper" "${args[@]}"
+}
+
 rollback_transaction() {
-	local target target_base restore_tmp recovery_tmp
+	local target target_base restore_tmp recovery_tmp barrier_marker barrier_gate
 	if [[ -z "$transaction_root" || ! -d "$transaction_root/backup" ]]; then
 		return 0
 	fi
@@ -137,12 +170,22 @@ rollback_transaction() {
 			echo "same-state rollback refused immediately before restore; retained staged recovery: $recovery_tmp" >&2
 			return 1
 		fi
+		barrier_marker=""
+		barrier_gate=""
 		if [[ "$target" == "${transaction_targets[0]}" && -n "${TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER:-}" ]]; then
-			title_exterior_prepare_barrier_marker "$TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_GATE:-}" || return 1
-			title_exterior_wait_barrier_gate "$TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_GATE:-}" || return 1
-			lock_matches_snapshot || return 1
+			barrier_marker="$TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER"
+			barrier_gate="${TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_GATE:-}"
+			title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || return 1
 		fi
-		mv -f "$restore_tmp" "$target" || return 1
+		if ! atomic_replace_locked "$restore_tmp" "$target" "$barrier_gate"; then
+			mkdir -p "$transaction_root/recovery"
+			recovery_tmp="$transaction_root/recovery/${target_base}.$$.restore"
+			mv -f "$restore_tmp" "$recovery_tmp" || return 1
+			[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || true
+			echo "same-state rollback refused at atomic restore boundary; retained staged recovery: $recovery_tmp" >&2
+			return 1
+		fi
+		[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || return 1
 	done
 }
 
@@ -420,12 +463,19 @@ fi
 publish_move_count=0
 for target in "${transaction_targets[@]}"; do
 	assert_publish_lock_owner
+	barrier_marker=""
+	barrier_gate=""
 	if [[ "$publish_move_count" == "0" && -n "${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER:-}" ]]; then
-		title_exterior_prepare_barrier_marker "$TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_GATE:-}" || exit 125
-		title_exterior_wait_barrier_gate "$TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER" "${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_GATE:-}" || exit 125
-		assert_publish_lock_owner || exit 125
+		barrier_marker="$TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER"
+		barrier_gate="${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_GATE:-}"
+		title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || exit 125
 	fi
-	mv -f "$transaction_root/stage/${target##*/}" "$target"
+	if ! atomic_replace_locked "$transaction_root/stage/${target##*/}" "$target" "$barrier_gate"; then
+		[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || true
+		echo "same-state publish refused at atomic replace boundary" >&2
+		exit 125
+	fi
+	[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || exit 125
 	publish_move_count=$((publish_move_count + 1))
 	if [[ "${TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES:-}" == "$publish_move_count" ]]; then
 		echo "injected same-state publish failure after move $publish_move_count" >&2

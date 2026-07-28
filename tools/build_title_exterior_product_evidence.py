@@ -9,14 +9,28 @@ import subprocess
 import tempfile
 import time
 import re
+import signal
 from pathlib import Path
 
 from PIL import Image, ImageChops
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from title_exterior_atomic_publish import atomic_replace, safe_remove_marker, LockBoundaryError
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ICON = ROOT / "assets/product/tsuri_quest_product_icon.png"
 SPLASH = ROOT / "assets/product/tsuri_quest_product_splash.png"
+
+
+class _PublishSignal(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__(f"product evidence interrupted ({code})")
+        self.code = code
+
+
+def _handle_publish_signal(signum: int, _frame: object) -> None:
+    raise _PublishSignal(129 if signum == signal.SIGHUP else 130 if signum == signal.SIGINT else 143)
 
 
 def _is_owned_fixture_root(path: Path) -> bool:
@@ -33,6 +47,18 @@ def _is_owned_fixture_root(path: Path) -> bool:
 def _is_owned_fixture_worktree(worktree: Path, fixture_root: Path) -> bool:
     if not _is_owned_fixture_root(fixture_root):
         return False
+
+
+def _has_symlink_component(path: Path) -> bool:
+    current = Path(path.root)
+    for component in path.parts[1:]:
+        current /= component
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
     try:
         if worktree.is_symlink() or not worktree.is_dir() or worktree.resolve() != worktree:
             return False
@@ -124,17 +150,22 @@ def _pause_before_replace() -> None:
         raise RuntimeError("product publish pause files are invalid")
     fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
-    for _ in range(600):
-        if not gate.exists() and not gate.is_symlink():
-            return
-        time.sleep(0.05)
-    raise RuntimeError("product publish pause gate timed out")
+    marker_stat = marker.lstat()
+    try:
+        for _ in range(600):
+            if not gate.exists() and not gate.is_symlink():
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("product publish pause gate timed out")
+    finally:
+        safe_remove_marker(marker, f"{marker_stat.st_dev}:{marker_stat.st_ino}", os.getuid(), b"")
 
 
-def _pause_after_lock_check() -> None:
+def _pause_after_lock_check() -> tuple[Path, os.stat_result] | None:
     marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_MARKER", "")
     if not marker_name:
-        return
+        return None
     marker = Path(marker_name)
     gate = Path(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE", ""))
     fixture_root_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
@@ -154,22 +185,7 @@ def _pause_after_lock_check() -> None:
         raise RuntimeError("product final-check barrier files are invalid")
     fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
-    marker_stat = marker.lstat()
-    try:
-        for _ in range(600):
-            if not gate.exists() and not gate.is_symlink():
-                break
-            time.sleep(0.05)
-        else:
-            raise RuntimeError("product final-check barrier gate timed out")
-    finally:
-        try:
-            current = marker.lstat()
-            if (current.st_dev, current.st_ino, current.st_uid, current.st_size) != (marker_stat.st_dev, marker_stat.st_ino, marker_stat.st_uid, 0):
-                raise RuntimeError("product final-check barrier marker identity changed")
-            marker.unlink()
-        except FileNotFoundError:
-            pass
+    return marker, marker.lstat()
 
 
 def _mean_difference(left: Image.Image, right: Image.Image) -> float:
@@ -185,13 +201,18 @@ def main() -> int:
         print("usage: build_title_exterior_product_evidence.py <evidence-dir>", file=sys.stderr)
         return 2
     lock_snapshot = _lock_snapshot()
-    evidence_dir = Path(sys.argv[1]).resolve()
+    requested_evidence_dir = Path(sys.argv[1])
+    if _has_symlink_component(requested_evidence_dir):
+        raise RuntimeError("product evidence output path contains a symlink component")
+    evidence_dir = requested_evidence_dir.resolve()
     canonical_evidence_dir = (ROOT / "docs/qa/evidence/title").resolve()
     configured_lock = Path(os.environ.get(
         "TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR",
         "/private/tmp/tsuri_title_exterior_evidence_publish.lock",
     )).resolve()
     fixture_root_for_lock = Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", str(ROOT)))
+    if evidence_dir != canonical_evidence_dir and not _is_owned_fixture_worktree(ROOT, fixture_root_for_lock):
+        raise RuntimeError("product evidence output must be the canonical directory or an owned fixture worktree directory")
     if evidence_dir == canonical_evidence_dir and not _is_owned_fixture_worktree(ROOT, fixture_root_for_lock) and configured_lock != Path("/private/tmp/tsuri_title_exterior_evidence_publish.lock"):
         raise RuntimeError("canonical repository product evidence cannot override the production evidence lock path")
     if evidence_dir == canonical_evidence_dir and lock_snapshot is None:
@@ -213,19 +234,41 @@ def main() -> int:
     temp_fd, temp_name = tempfile.mkstemp(prefix=".title_exterior_product_shrink.", suffix=".png", dir=evidence_dir)
     os.close(temp_fd)
     preserve_temp = False
+    barrier_info: tuple[Path, os.stat_result] | None = None
     try:
         shrink.save(temp_name, format="PNG", optimize=False, compress_level=9)
         _assert_lock_snapshot(lock_snapshot)
         _pause_before_replace()
         _assert_lock_snapshot(lock_snapshot)
-        _pause_after_lock_check()
-        _assert_lock_snapshot(lock_snapshot)
-        os.replace(temp_name, product_target)
+        barrier_info = _pause_after_lock_check()
+        if lock_snapshot is None:
+            os.replace(temp_name, product_target)
+        else:
+            atomic_replace(
+                Path(temp_name),
+                product_target,
+                lock_snapshot["lock_path"],
+                lock_snapshot["token_path"],
+                str(lock_snapshot["owner_pid"]),
+                str(lock_snapshot["token"]),
+                str(lock_snapshot["inode"]),
+                str(lock_snapshot["token_inode"]),
+                Path(os.environ["TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE"])
+                if barrier_info is not None else None,
+            )
+        if barrier_info is not None:
+            safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")
+            barrier_info = None
         temp_name = ""
-    except RuntimeError as error:
+    except (RuntimeError, LockBoundaryError) as error:
         preserve_temp = "lock" in str(error) or "product publish pause" in str(error)
         raise
     finally:
+        if barrier_info is not None:
+            try:
+                safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")
+            except (OSError, LockBoundaryError):
+                pass
         if temp_name and not preserve_temp:
             try:
                 os.unlink(temp_name)
@@ -249,8 +292,13 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGHUP, _handle_publish_signal)
+    signal.signal(signal.SIGTERM, _handle_publish_signal)
+    signal.signal(signal.SIGINT, _handle_publish_signal)
     try:
         raise SystemExit(main())
+    except _PublishSignal as interrupted:
+        raise SystemExit(interrupted.code)
     except RuntimeError as error:
         print(f"title_exterior_product_evidence: {error}", file=sys.stderr)
         raise SystemExit(125)

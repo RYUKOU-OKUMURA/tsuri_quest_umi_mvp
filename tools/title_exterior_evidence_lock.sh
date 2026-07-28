@@ -240,14 +240,30 @@ acquire_title_exterior_evidence_lock() {
 	printf '%s\n' "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" >"$token_tmp"
 	mv -f "$token_tmp" "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=1
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID=""
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN=""
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE=""
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE=""
+	snapshot_title_exterior_evidence_lock || {
+		echo "外装evidence lockを取得したがowner snapshotを保存できませんでした" >&2
+		TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
+		return 1
+	}
 	trace_title_exterior_evidence_lock acquired
 }
 
 release_title_exterior_evidence_lock() {
-	local owner token
+	local owner token helper_path
 	trace_title_exterior_evidence_lock release_attempt
 	if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED" != "1" || ! -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" ]]; then
 		return 0
+	fi
+	if [[ -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" || -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" ]]; then
+		snapshot_title_exterior_evidence_lock || {
+			echo "外装evidence lock release refused: could not snapshot current owner" >&2
+			TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
+			return 1
+		}
 	fi
 	owner="$(cat "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" 2>/dev/null || true)"
 	token="$(cat "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" 2>/dev/null || true)"
@@ -255,13 +271,19 @@ release_title_exterior_evidence_lock() {
 		printf '%s owner=%s expected_pid=%s token_match=%s\n' "$(date +%s)" "$owner" "${TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-<empty>}" "$([[ "$token" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" ]] && printf yes || printf no)" >>"$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE"
 	fi
 	if [[ "$owner" == "${TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-$$}" && "$token" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" ]]; then
+		helper_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/title_exterior_atomic_publish.py"
+		if ! python3 "$helper_path" release \
+			--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+			--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
+			--expected-pid "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" \
+			--expected-token "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" \
+			--expected-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" \
+			--expected-token-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE"; then
+			echo "外装evidence lock release refused: owner changed before atomic release" >&2
+			TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
+			return 1
+		fi
 		trace_title_exterior_evidence_lock released
-		if [[ -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" ]]; then
-			unlink "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"
-		fi
-		if [[ -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" ]]; then
-			unlink "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
-		fi
 	fi
 	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
 }
