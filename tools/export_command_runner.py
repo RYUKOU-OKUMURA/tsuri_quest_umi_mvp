@@ -320,6 +320,11 @@ class CommandInterrupted(BaseException):
         self.signum = signum
 
 
+def _unblock_handled_signals_in_child() -> None:
+    """Undo the supervisor-only reservation mask before child exec."""
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+
+
 def positive_finite(value: str, label: str) -> float:
     try:
         parsed = float(value)
@@ -1072,6 +1077,7 @@ def run_command(
                             stdout=log_file,
                             stderr=subprocess.STDOUT,
                             start_new_session=True,
+                            preexec_fn=_unblock_handled_signals_in_child,
                             **({"pass_fds": (owner_lease_fd,)} if owner_lease_fd is not None else {}),
                         )
                         reservation_identity = _process_identity(process.pid)

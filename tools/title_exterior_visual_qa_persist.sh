@@ -1289,6 +1289,49 @@ PY
 	exit 0
 fi
 
+if [[ "${1:-}" == "--graceful-term-focus" && "$#" -eq 1 ]]; then
+	graceful_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_graceful_term_focus.XXXXXX)"
+	graceful_focus_script="$graceful_focus_root/graceful_term.py"
+	graceful_focus_marker="$graceful_focus_root/handled"
+	graceful_focus_status=125
+	cat >"$graceful_focus_script" <<'PY'
+import pathlib
+import signal
+import sys
+import time
+
+marker = pathlib.Path(sys.argv[1])
+
+def on_term(_signum, _frame):
+    marker.write_text("handled", encoding="utf-8")
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+time.sleep(30)
+PY
+	cleanup_graceful_focus() {
+		if [[ -d "$graceful_focus_root" && ! -L "$graceful_focus_root" ]]; then
+			find "$graceful_focus_root" -depth -delete
+		fi
+	}
+	trap cleanup_graceful_focus EXIT
+	set +e
+	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=0.3 \
+		run_managed python3 "$graceful_focus_script" "$graceful_focus_marker"
+	graceful_focus_status=$?
+	set -e
+	[[ "$graceful_focus_status" == "124" ]] || {
+		echo "graceful TERM focus expected rc124, got $graceful_focus_status" >&2
+		exit 1
+	}
+	[[ -s "$graceful_focus_marker" ]] || {
+		echo "graceful TERM handler did not execute before runner grace expired" >&2
+		exit 1
+	}
+	echo "title_exterior_visual_qa_persist: graceful TERM handler pass rc=$graceful_focus_status"
+	exit 0
+fi
+
 if [[ "${1:-}" == "--same-session-close-fds-focus" && "$#" -eq 1 ]]; then
 	same_session_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_same_session_focus.XXXXXX)"
 	same_session_focus_script="$same_session_focus_root/close_fds_child.py"
