@@ -23,6 +23,7 @@ def invoke(
     timeout: str = "2",
     grace: str = "0.1",
     echo: bool = False,
+    environment: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     arguments = [
         sys.executable,
@@ -38,34 +39,13 @@ def invoke(
     if echo:
         arguments.append("--echo")
     arguments.extend(["--", *command])
-    return subprocess.run(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-
-
-def invoke_lifecycle_focus(timeout_seconds: float = 30.0) -> subprocess.CompletedProcess[bytes]:
-    arguments = ["bash", str(EXPORT_SCRIPT), "--spawn-window-focus"]
-    process = subprocess.Popen(
+    return subprocess.run(
         arguments,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=True,
+        check=False,
+        env=environment,
     )
-    try:
-        stdout, stderr = process.communicate(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired as timeout_error:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            stdout, stderr = process.communicate(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            stdout, stderr = process.communicate()
-        raise AssertionError("export wrapper lifecycle focus timed out") from timeout_error
-    return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
 
 
 def assert_process_gone(process_id: int) -> None:
@@ -187,8 +167,20 @@ def short_lived_descendant_command(ready: Path, marker: Path, pid_path: Path) ->
 with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as temporary:
     root = Path(temporary)
 
-    lifecycle_focus = invoke_lifecycle_focus()
-    assert lifecycle_focus.returncode == 0, lifecycle_focus
+    focus_parent = Path(tempfile.mkdtemp(prefix="tsuri_export_focus_parent.", dir="/private/tmp"))
+    try:
+        assert not list(focus_parent.iterdir())
+        lifecycle_focus = invoke(
+            root / "lifecycle_focus.log",
+            ["bash", str(EXPORT_SCRIPT), "--spawn-window-focus"],
+            timeout="30",
+            grace="1",
+            environment={**os.environ, "TSURI_EXPORT_FOCUS_PARENT": str(focus_parent)},
+        )
+        assert lifecycle_focus.returncode == 0, lifecycle_focus
+        assert not list(focus_parent.iterdir())
+    finally:
+        shutil.rmtree(focus_parent, ignore_errors=True)
 
     success_log = root / "success.log"
     success = invoke(

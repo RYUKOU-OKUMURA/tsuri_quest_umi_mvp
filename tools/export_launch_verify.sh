@@ -41,8 +41,10 @@ SPAWN_TEST_MARKER=""
 SPAWN_TEST_DELAY_SECONDS="0.2"
 RUNNER_TEST_IDENTITY_MISMATCH="0"
 WAIT_TEST_MARKER=""
+WAIT_TEST_ACK=""
 CLEAR_TEST_MARKER=""
 WAIT_BEFORE_BLOCK_MARKER=""
+WAIT_BEFORE_BLOCK_ACK=""
 
 fail() {
 	echo "export_launch_verify: FAIL: $*" >&2
@@ -97,6 +99,7 @@ run_export_command() {
 	RUNNER_PENDING_ERROR=0
 	RUNNER_SIGNAL_RESULT_CODE=0
 	WAIT_BEFORE_BLOCK_MARKER=""
+	WAIT_BEFORE_BLOCK_ACK=""
 	ACTIVE_RUNNER_STATE="spawning"
 	if [[ "$RUNNER_TEST_SHELL_EXEC" == "1" ]]; then
 		sh -c 'exec python3 "$@"' sh "${runner[@]:1}" -- "$@" &
@@ -121,7 +124,9 @@ run_export_command() {
 	ACTIVE_RUNNER_STATE="waiting"
 	if [[ -n "$WAIT_TEST_MARKER" ]]; then
 		WAIT_BEFORE_BLOCK_MARKER="$WAIT_TEST_MARKER"
+		WAIT_BEFORE_BLOCK_ACK="$WAIT_TEST_ACK"
 		WAIT_TEST_MARKER=""
+		WAIT_TEST_ACK=""
 	fi
 	wait_for_active_runner
 	ACTIVE_RUNNER_STATE="clearing"
@@ -162,19 +167,33 @@ reserve_runner_identity() {
 }
 
 runner_identity_state() {
+	local snapshot current_weekday current_month current_day current_clock current_year
 	local current_start current_parent current_group current_state
 	[[ -n "$ACTIVE_RUNNER_PID" ]] || return 1
 	if ! kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
 		return 1
 	fi
-	current_start="$(ps -o lstart= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
-	current_parent="$(ps -o ppid= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | tr -d ' ' || true)"
-	current_group="$(ps -o pgid= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | tr -d ' ' || true)"
-	current_state="$(ps -o stat= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | tr -d ' ' || true)"
-	[[ "$current_state" == Z* ]] && return 3
-	if [[ "$current_start" == "$ACTIVE_RUNNER_START" && "$current_parent" == "$ACTIVE_RUNNER_PARENT" && "$current_group" == "$ACTIVE_RUNNER_GROUP" ]]; then
-		return 0
-	fi
+	for _identity_snapshot_attempt in 1 2; do
+		snapshot="$(ps -o lstart=,ppid=,pgid=,stat= -p "$ACTIVE_RUNNER_PID" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
+		if [[ -z "$snapshot" ]]; then
+			if ! kill -0 "$ACTIVE_RUNNER_PID" 2>/dev/null; then
+				return 1
+			fi
+			[[ "$_identity_snapshot_attempt" == "2" ]] && return 1
+			continue
+		fi
+		read -r current_weekday current_month current_day current_clock current_year current_parent current_group current_state <<<"$snapshot"
+		if [[ -z "$current_weekday" || -z "$current_month" || -z "$current_day" || -z "$current_clock" || -z "$current_year" || -z "$current_parent" || -z "$current_group" || -z "$current_state" ]]; then
+			[[ "$_identity_snapshot_attempt" == "2" ]] && return 2
+			continue
+		fi
+		current_start="$current_weekday $current_month $current_day $current_clock $current_year"
+		[[ "$current_state" == Z* ]] && return 3
+		if [[ "$current_start" == "$ACTIVE_RUNNER_START" && "$current_parent" == "$ACTIVE_RUNNER_PARENT" && "$current_group" == "$ACTIVE_RUNNER_GROUP" ]]; then
+			return 0
+		fi
+		[[ "$_identity_snapshot_attempt" == "2" ]] && return 2
+	done
 	return 2
 }
 
@@ -229,6 +248,14 @@ wait_for_active_runner() {
 		if [[ -n "$WAIT_BEFORE_BLOCK_MARKER" ]]; then
 			mkdir "$WAIT_BEFORE_BLOCK_MARKER"
 			WAIT_BEFORE_BLOCK_MARKER=""
+			if [[ -n "$WAIT_BEFORE_BLOCK_ACK" ]]; then
+				for _wait_gate_attempt in $(seq 1 300); do
+					[[ -f "$WAIT_BEFORE_BLOCK_ACK" ]] && break
+					sleep 0.01
+				done
+				[[ -f "$WAIT_BEFORE_BLOCK_ACK" ]] || RUNNER_PENDING_ERROR=1
+				WAIT_BEFORE_BLOCK_ACK=""
+			fi
 		fi
 		if wait "$ACTIVE_RUNNER_PID" 2>/dev/null; then
 			wait_status=0
@@ -288,11 +315,31 @@ finish_active_runner() {
 	return "$result"
 }
 
+SPAWN_FOCUS_PARENT=""
+SPAWN_FOCUS_PARENT_CREATED=0
 SPAWN_FOCUS_ROOT=""
 cleanup_spawn_focus() {
 	if [[ -n "$SPAWN_FOCUS_ROOT" && -d "$SPAWN_FOCUS_ROOT" && ! -L "$SPAWN_FOCUS_ROOT" ]]; then
 		find "$SPAWN_FOCUS_ROOT" -depth -delete 2>/dev/null || true
 	fi
+	if [[ "$SPAWN_FOCUS_PARENT_CREATED" == "1" && -n "$SPAWN_FOCUS_PARENT" && -d "$SPAWN_FOCUS_PARENT" && ! -L "$SPAWN_FOCUS_PARENT" ]]; then
+		find "$SPAWN_FOCUS_PARENT" -depth -delete 2>/dev/null || true
+	fi
+	cleanup_version_log
+}
+
+validate_focus_parent() {
+	local requested="$1" physical mode owner
+	[[ -d "$requested" && ! -L "$requested" ]] || return 1
+	physical="$(cd "$requested" 2>/dev/null && pwd -P)" || return 1
+	[[ "$physical" == "$requested" ]] || return 1
+	[[ "$(dirname "$physical")" == "/private/tmp" ]] || return 1
+	[[ "$(basename "$physical")" == tsuri_* ]] || return 1
+	owner="$(stat -f '%u' "$physical" 2>/dev/null || stat -c '%u' "$physical" 2>/dev/null)" || return 1
+	[[ "$owner" == "$(id -u)" ]] || return 1
+	mode="$(stat -f '%Lp' "$physical" 2>/dev/null || stat -c '%a' "$physical" 2>/dev/null)" || return 1
+	mode="${mode#0}"
+	[[ "$mode" == "700" ]]
 }
 
 wait_for_focus_ready() {
@@ -318,13 +365,20 @@ focus_monotonic_ns() {
 run_spawn_window_focus() {
 	local focus_status child_pid signal_pid signal_status
 	local focus_root focus_marker child_script child_pid_path focus_log
-	focus_root="$(mktemp -d /private/tmp/tsuri_export_wrapper_spawn_focus.XXXXXX)"
+	SPAWN_FOCUS_PARENT="${TSURI_EXPORT_FOCUS_PARENT:-}"
+	SPAWN_FOCUS_PARENT_CREATED=0
+	if [[ -z "$SPAWN_FOCUS_PARENT" ]]; then
+		SPAWN_FOCUS_PARENT="$(mktemp -d /private/tmp/tsuri_export_focus_parent.XXXXXX)"
+		SPAWN_FOCUS_PARENT_CREATED=1
+	fi
+	trap cleanup_spawn_focus EXIT
+	validate_focus_parent "$SPAWN_FOCUS_PARENT" || return 125
+	focus_root="$(mktemp -d "$SPAWN_FOCUS_PARENT/tsuri_export_wrapper_spawn_focus.XXXXXX")"
 	SPAWN_FOCUS_ROOT="$focus_root"
 	focus_marker="$focus_root/spawning.marker"
 	child_script="$focus_root/child.py"
 	child_pid_path="$focus_root/child.pid"
 	focus_log="$focus_root/runner.log"
-	trap cleanup_spawn_focus EXIT
 	SPAWN_TEST_MARKER="$focus_marker"
 	SPAWN_TEST_DELAY_SECONDS="0.3"
 	cat >"$child_script" <<'PY'
@@ -413,6 +467,7 @@ run_signal_phase_focus() {
 	local marker="$SPAWN_FOCUS_ROOT/$phase.marker" focus_script="$SPAWN_FOCUS_ROOT/$phase.py"
 	local pid_path="$SPAWN_FOCUS_ROOT/$phase.pid" focus_log="$SPAWN_FOCUS_ROOT/$phase.log"
 	local sent_at_path="$SPAWN_FOCUS_ROOT/$phase.signal_ns"
+	local ack_path="$SPAWN_FOCUS_ROOT/$phase.ack"
 	local signal_pid focus_status signal_status child_pid sent_at_ns returned_at_ns elapsed_ms
 	if [[ "$mode" == "mismatch" ]]; then
 		cat >"$focus_script" <<'PY'
@@ -440,13 +495,14 @@ PY
 	fi
 	SPAWN_TEST_MARKER=""
 	WAIT_TEST_MARKER=""
+	WAIT_TEST_ACK=""
 	CLEAR_TEST_MARKER=""
 	RUNNER_TEST_IDENTITY_MISMATCH="0"
 	RUNNER_TEST_SHELL_EXEC="0"
 	case "$mode" in
-		wait) WAIT_TEST_MARKER="$marker" ;;
+		wait) WAIT_TEST_MARKER="$marker"; WAIT_TEST_ACK="$ack_path" ;;
 		clear) CLEAR_TEST_MARKER="$marker" ;;
-		transition) WAIT_TEST_MARKER="$marker"; RUNNER_TEST_SHELL_EXEC="1" ;;
+		transition) WAIT_TEST_MARKER="$marker"; WAIT_TEST_ACK="$ack_path"; RUNNER_TEST_SHELL_EXEC="1" ;;
 		mismatch) SPAWN_TEST_MARKER="$marker"; RUNNER_TEST_IDENTITY_MISMATCH="1" ;;
 		*) return 125 ;;
 	esac
@@ -458,6 +514,7 @@ PY
 		fi
 		printf '%s\n' "$(focus_monotonic_ns)" >"$sent_at_path"
 		kill -s "$signal_name" "$$"
+		printf 'ack\n' >"$ack_path"
 	) &
 	signal_pid=$!
 	set +e
