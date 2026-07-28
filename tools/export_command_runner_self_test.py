@@ -15,6 +15,7 @@ import time
 
 RUNNER = Path(__file__).with_name("export_command_runner.py").resolve()
 EXPORT_SCRIPT = Path(__file__).with_name("export_launch_verify.sh").resolve()
+PERSIST_CONTRACT_SCRIPT = Path(__file__).with_name("title_exterior_visual_qa_persist_contract.sh").resolve()
 
 
 def invoke(
@@ -381,5 +382,26 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
     assert timeout_ready.exists() and timeout_pid_path.exists()
     assert_process_gone(int(timeout_pid_path.read_text()))
     assert not timeout_marker.exists(), "export wrapper timeout後にdescendantがmarkerを書きました"
+
+process_contract = subprocess.run(
+    ["bash", str(PERSIST_CONTRACT_SCRIPT), "--process-contract-focus"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    check=False,
+)
+assert process_contract.returncode == 0, process_contract
+assert b"process-contract-focus pass prefix-residue=0" in process_contract.stdout, process_contract.stdout
+expected_process_contract_diagnostics = (
+    b"persist cleanup refused TERM for an unverifiable outer runner",
+    b"export_command_runner: handoff record already exists:",
+    b"export_command_runner: handoff record parent contains a symlink:",
+    b"export_command_runner: handoff record path is not a local regular-file target:",
+)
+for diagnostic in expected_process_contract_diagnostics:
+    assert diagnostic in process_contract.stderr, (diagnostic, process_contract.stderr)
+assert all(
+    any(line.startswith(prefix) for prefix in expected_process_contract_diagnostics)
+    for line in process_contract.stderr.splitlines()
+), process_contract.stderr
 
 print("export command runner self-test: ok")

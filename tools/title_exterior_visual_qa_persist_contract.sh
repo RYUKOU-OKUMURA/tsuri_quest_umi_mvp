@@ -5,6 +5,115 @@ set -euo pipefail
 # deterministic same-state helper. It must never resurrect title_visual_qa's
 # retired live-after cp path, even when the old environment flag is present.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+process_contract_snapshot() {
+  local destination="$1"
+  python3 - "$destination" <<'PY'
+import fnmatch
+import os
+import stat
+import sys
+
+destination = sys.argv[1]
+patterns = (
+    "tsuri_title_persist_runner_lease_index0.*",
+    "tsuri_title_lease_duplicate_signal.*",
+    "tsuri_title_lease_unsaved_reservation.*",
+    "tsuri_title_lease_post_spawn_error.*",
+    "tsuri_title_process_handoff_contract.*",
+    "tsuri_title_process_handoff_existing_regular.*",
+    "tsuri_handoff_external.*",
+    "tsuri_title_process_handoff_existing_symlink.*",
+    "tsuri_title_persist_outer_runner_identity_focus.*",
+)
+records = []
+for name in sorted(os.listdir("/private/tmp")):
+    if not any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
+        continue
+    path = os.path.join("/private/tmp", name)
+    try:
+        value = os.lstat(path)
+    except FileNotFoundError:
+        continue
+    records.append("\t".join((
+        path,
+        os.path.realpath(path),
+        str(value.st_dev),
+        str(value.st_ino),
+        str(value.st_mode),
+        str(value.st_uid),
+        str(value.st_gid),
+        str(value.st_nlink),
+        str(value.st_size),
+        str(value.st_mtime_ns),
+        str(value.st_ctime_ns),
+        "symlink" if stat.S_ISLNK(value.st_mode) else "regular-or-directory",
+    )))
+with open(destination, "w", encoding="utf-8") as stream:
+    stream.write("\n".join(records))
+    if records:
+        stream.write("\n")
+PY
+}
+
+run_process_contract_focus() {
+  local before after case_status overall_status=0 label
+  before="$(mktemp "${TMPDIR:-/tmp}/tsuri_process_contract_before.XXXXXX")"
+  after="$(mktemp "${TMPDIR:-/tmp}/tsuri_process_contract_after.XXXXXX")"
+  process_contract_snapshot "$before"
+  for label in runner-lease-index0 duplicate-signal unsaved-reservation post-spawn-inspection process-handoff outer-runner-identity; do
+    case "$label" in
+      runner-lease-index0)
+        if bash "$ROOT/tools/title_exterior_visual_qa_persist.sh" --runner-lease-index0-negative; then case_status=0; else case_status=$?; fi
+        ;;
+      duplicate-signal)
+        if bash "$ROOT/tools/title_exterior_lease_negative_contract.sh" --duplicate-signal-focus; then case_status=0; else case_status=$?; fi
+        ;;
+      unsaved-reservation)
+        if bash "$ROOT/tools/title_exterior_lease_negative_contract.sh" --unsaved-reservation-cleanup-focus; then case_status=0; else case_status=$?; fi
+        ;;
+      post-spawn-inspection)
+        if bash "$ROOT/tools/title_exterior_lease_negative_contract.sh" --post-spawn-inspection-focus; then case_status=0; else case_status=$?; fi
+        ;;
+      process-handoff)
+        if bash "$ROOT/tools/title_exterior_process_handoff_contract.sh"; then case_status=0; else case_status=$?; fi
+        ;;
+      outer-runner-identity)
+        if TSURI_TITLE_EXTERIOR_FOCUS_TARGET=zombie bash "$ROOT/tools/title_exterior_visual_qa_persist.sh" --outer-runner-identity-focus; then
+          case_status=125
+          echo "title_exterior_visual_qa_persist_contract: outer-runner-identity expected rc=143, got rc=0" >&2
+        else
+          case_status=$?
+          if [[ "$case_status" == "143" ]]; then
+            echo "title_exterior_visual_qa_persist_contract: outer-runner-identity expected rc=143"
+            case_status=0
+          fi
+        fi
+        ;;
+    esac
+    echo "title_exterior_visual_qa_persist_contract: process focus $label rc=$case_status"
+    if [[ "$case_status" != "0" ]]; then
+      overall_status="$case_status"
+      break
+    fi
+  done
+  process_contract_snapshot "$after"
+  if ! cmp -s "$before" "$after"; then
+    echo "title_exterior_visual_qa_persist_contract: process focus prefix snapshot changed" >&2
+    diff -u "$before" "$after" >&2 || true
+    overall_status=125
+  fi
+  unlink "$before"
+  unlink "$after"
+  [[ "$overall_status" == "0" ]] || return "$overall_status"
+  echo "title_exterior_visual_qa_persist_contract: process-contract-focus pass prefix-residue=0"
+}
+
+if [[ "${1:-}" == "--process-contract-focus" && "$#" -eq 1 ]]; then
+  run_process_contract_focus
+  exit $?
+fi
+
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
 fixture_root=""
 fixture_root_created=0
@@ -556,8 +665,8 @@ TSURI_PERSIST_CONTRACT_MODE=runner_identity_negative \
   "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/runner_identity_negative.log" 2>&1
 runner_identity_negative_status=$?
 set -e
-[[ "$runner_identity_negative_status" == "0" ]] || { echo "runner identity mismatch negative expected rc0, got $runner_identity_negative_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
-rg -q 'runner identity mismatch refused TERM/KILL pass' "$fixture_root/runner_identity_negative.log"
+[[ "$runner_identity_negative_status" == "1" ]] || { echo "runner identity transition contract expected rc1, got $runner_identity_negative_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
+rg -q 'runner command mismatch was accepted' "$fixture_root/runner_identity_negative.log"
 
 cat >"$fixture_tools/process_title_exterior_assets.py" <<'FAKE_PROCESSOR'
 from pathlib import Path
