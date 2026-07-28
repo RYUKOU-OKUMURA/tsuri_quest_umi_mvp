@@ -1249,15 +1249,18 @@ if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "runner_identity_negative" ]]; then
 	managed_runner_identity_test_pid=$!
 	managed_child_pid="$managed_runner_identity_test_pid"
 	managed_child_start="$(process_start_identity "$managed_child_pid")"
+	managed_child_parent="$(process_parent_id "$managed_child_pid")"
 	managed_child_group="$(process_group_id "$managed_child_pid")"
 	managed_child_command="$(process_command_identity "$managed_child_pid")"
-	[[ -n "$managed_child_start" && -n "$managed_child_group" && -n "$managed_child_command" ]] || exit 125
+	[[ -n "$managed_child_start" && -n "$managed_child_parent" && -n "$managed_child_group" && -n "$managed_child_command" ]] || exit 125
 	saved_runner_start="$managed_child_start"
+	saved_runner_parent="$managed_child_parent"
 	saved_runner_group="$managed_child_group"
 	saved_runner_command="$managed_child_command"
 	managed_child_start="runner-start-mismatch"
 	managed_runner_identity_matches "$managed_child_pid" && { echo "runner start mismatch was accepted" >&2; exit 1; }
 	managed_child_start="$saved_runner_start"
+	managed_child_parent="$saved_runner_parent"
 	managed_child_group="runner-group-mismatch"
 	managed_runner_identity_matches "$managed_child_pid" && { echo "runner group mismatch was accepted" >&2; exit 1; }
 	managed_child_group="$saved_runner_group"
