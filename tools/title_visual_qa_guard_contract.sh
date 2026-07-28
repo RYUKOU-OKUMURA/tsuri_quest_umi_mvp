@@ -909,7 +909,7 @@ marker.write_text("orphan", encoding="utf-8")
 PY
   : >"$TSURI_TITLE_GUARD_FAKE_READY"
   spawn_term_late_daemon() {
-    python3 "${TSURI_TITLE_GUARD_FAKE_TERM_LATE_DAEMON_PID_PATH}" <<'PY' &
+    python3 - "${TSURI_TITLE_GUARD_FAKE_TERM_LATE_DAEMON_PID_PATH}" <<'PY' &
 import os, signal, sys
 path = sys.argv[1]
 child = os.fork()
@@ -929,13 +929,16 @@ PY
     trap '' HUP INT TERM
   fi
   if [[ "${TSURI_TITLE_GUARD_FAKE_STATIC_HANG:-0}" == "1" ]]; then
-    python3 - <<'PY'
+    static_pid=0
+    python3 - <<'PY' &
 import signal
 import time
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 time.sleep(30)
 PY
+    static_pid=$!
+    wait "$static_pid"
   else
     while :; do
       sleep 1
