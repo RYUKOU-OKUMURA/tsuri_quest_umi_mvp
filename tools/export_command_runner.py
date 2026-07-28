@@ -736,8 +736,9 @@ def _signal_lease_holders(
         if covered_group_id is not None:
             covered_pairs = coordinator.group_covered.get(signum, set()) if coordinator else set()
             if coordinator is not None and (holder.pid, holder.start) in covered_pairs:
-                # The verified group signal already covers this holder.  Do
-                # not send a second per-holder signal in the same phase.
+                # A successful group syscall covers this exact snapshot.
+                # Later PGID changes do not justify a duplicate signal in
+                # the same phase.
                 continue
         _signal_one_lease_holder(lease_configuration, holder, signum, signaled_keys)
     return holders
@@ -899,7 +900,9 @@ def _signal_verified_group_once(
     except ProcessLookupError:
         # The snapshot was not covered.  Re-enter through exact saved
         # identities so a holder that moved out of the group is not skipped.
-        ledger.discard(process_group_id)
+        # Keep the phase attempt ledger: a normal cleanup followed by
+        # emergency cleanup must not retry the same group syscall against a
+        # reused numeric PGID.  Only successful coverage is discarded.
         if coordinator is not None:
             coordinator.group_covered.pop(signum, None)
         for identity in verified_members:
@@ -1059,11 +1062,12 @@ def _signal_reserved_group_once(
     if current_group is not None and current_group != process_group_id:
         raise OwnerLeaseError("reserved child PID/PGID boundary changed")
     verified_pairs: set[tuple[int, str]] | None = None
-    if coordinator is not None and current_group is not None:
+    if coordinator is not None:
         try:
             verified_members = _process_group_members(process_group_id)
             verified_pairs = {
-            (int(identity["pid"]), identity["start"]) for identity in verified_members
+                (int(identity["pid"]), identity["start"])
+                for identity in verified_members
             }
         except OwnerLeaseError:
             # Numeric emergency capability remains valid, but no frozen

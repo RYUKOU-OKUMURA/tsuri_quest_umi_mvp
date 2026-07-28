@@ -379,9 +379,13 @@ child_script.write_text(
 
 trace = []
 coverage = []
+individual = []
+group_wait_calls = 0
 original_killpg = module.os.killpg
 original_group_signal = module._signal_verified_group_once
 original_process_signal = module._signal_saved_process
+original_wait_for_process = module._wait_for_process_exit
+original_wait_for_group = module._wait_for_group_exit
 
 def fail_group_signal(process_group, signum):
     trace.append(signum)
@@ -393,8 +397,27 @@ def traced_group_signal(process_group, saved_members, saved_identity, signum, co
         coverage.append((signum, set(coordinator.group_covered.get(signum, set()))))
     return result
 
+def traced_process_signal(identity, signum, signaled_keys=None):
+    result = original_process_signal(identity, signum, signaled_keys)
+    if result:
+        individual.append((int(identity["pid"]), identity["start"], signum))
+    return result
+
+def fail_wait_for_process(*_args, **_kwargs):
+    raise module.OwnerLeaseError("B3 post-ESRCH scanner failure")
+
+def staged_group_wait(*_args, **_kwargs):
+    global group_wait_calls
+    group_wait_calls += 1
+    if group_wait_calls == 1:
+        return False
+    raise module.OwnerLeaseError("B3 post-ESRCH group scanner failure")
+
 module.os.killpg = fail_group_signal
 module._signal_verified_group_once = traced_group_signal
+module._signal_saved_process = traced_process_signal
+module._wait_for_process_exit = fail_wait_for_process
+module._wait_for_group_exit = staged_group_wait
 try:
     result = module.run_command(
         [sys.executable, str(child_script)],
@@ -406,10 +429,23 @@ try:
 finally:
     module.os.killpg = original_killpg
     module._signal_verified_group_once = original_group_signal
+    module._signal_saved_process = original_process_signal
+    module._wait_for_process_exit = original_wait_for_process
+    module._wait_for_group_exit = original_wait_for_group
 
-assert result == 124, result
+assert result == 125, result
 assert trace == [signal.SIGTERM, signal.SIGKILL], trace
 assert coverage == [(signal.SIGTERM, set()), (signal.SIGKILL, set())], coverage
+assert group_wait_calls == 2, group_wait_calls
+assert len(individual) == 4, individual
+assert [signum for _pid, _start, signum in individual] == [
+    signal.SIGTERM,
+    signal.SIGTERM,
+    signal.SIGKILL,
+    signal.SIGKILL,
+], individual
+assert len({(pid, start) for pid, start, _signum in individual if _signum == signal.SIGTERM}) == 2
+assert len({(pid, start) for pid, start, _signum in individual if _signum == signal.SIGKILL}) == 2
 assert direct_term.is_file() and inner_term.is_file()
 assert inner_pid.is_file()
 pid = int(inner_pid.read_text(encoding="utf-8"))
@@ -424,7 +460,7 @@ while time.monotonic() < deadline:
     time.sleep(0.02)
 else:
     raise AssertionError(f"B3 group ESRCH descendant survived: {pid}")
-print("title_exterior_lease_negative_contract: B3 group ESRCH TERM/KILL pass rc=124 coverage=empty individual-real-signal=2 residue=0")
+print("title_exterior_lease_negative_contract: B3 group ESRCH emergency handoff pass rc=125 group_term=1 group_kill=1 individual_phase_each=2 wait=1 coverage=empty residue=0")
 PY
     focus_status=$?
     set -e
@@ -466,8 +502,21 @@ assert spec is not None and spec.loader is not None
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
-module.os.environ.pop(module.OWNER_LEASE_PATH_ENV, None)
-module.os.environ.pop(module.OWNER_LEASE_ID_ENV, None)
+import stat
+lease_path = root / "owner.lease"
+fd = os.open(
+    lease_path,
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+    0o600,
+)
+try:
+    lease_stat = os.fstat(fd)
+    assert lease_stat.st_uid == os.getuid() and stat.S_ISREG(lease_stat.st_mode)
+    lease_identity = f"{lease_stat.st_dev}:{lease_stat.st_ino}"
+finally:
+    os.close(fd)
+module.os.environ[module.OWNER_LEASE_PATH_ENV] = str(lease_path)
+module.os.environ[module.OWNER_LEASE_ID_ENV] = lease_identity
 
 ready = root / "ready"
 outer_term = root / "outer.term"
@@ -487,7 +536,7 @@ child_script.write_text(
     "    marker.write_text('term', encoding='utf-8')\n"
     "    raise SystemExit(0)\n"
     "signal.signal(signal.SIGTERM, on_term)\n"
-    f"inner = subprocess.Popen([sys.executable, '-c', {inner_code!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    f"inner = subprocess.Popen([sys.executable, '-c', {inner_code!r}], pass_fds=(9,))\n"
     f"pathlib.Path({str(inner_pid)!r}).write_text(str(inner.pid), encoding='utf-8')\n"
     f"pathlib.Path({str(ready)!r}).write_text('ready', encoding='utf-8')\n"
     "time.sleep(30)\n",
@@ -495,6 +544,8 @@ child_script.write_text(
 )
 
 trace = []
+coverage = []
+individual = []
 counts = {"wait": 0}
 leader_pid = {"value": None}
 original_reserve = module._reserve_process_identity
@@ -502,6 +553,8 @@ original_killpg = module.os.killpg
 original_getpgid = module.os.getpgid
 original_reserved_group = module._signal_reserved_group_once
 original_wait_once = module._CleanupCoordinator.wait_once
+original_lease_signal = module._signal_one_lease_holder
+original_secondary_signal = module._signal_one_secondary_holder
 
 def blocked_reservation(process_id, initial_identity):
     leader_pid["value"] = process_id
@@ -524,10 +577,30 @@ def traced_reserved_group(process_group, signum, coordinator=None):
     if signum == signal.SIGKILL:
         module.os.getpgid = esrch_getpgid
         try:
-            return original_reserved_group(process_group, signum, coordinator)
+            result = original_reserved_group(process_group, signum, coordinator)
         finally:
             module.os.getpgid = original_getpgid
-    return original_reserved_group(process_group, signum, coordinator)
+    else:
+        result = original_reserved_group(process_group, signum, coordinator)
+    if coordinator is not None:
+        coverage.append((signum, set(coordinator.group_covered.get(signum, set()))))
+    return result
+
+def traced_lease_signal(*args, **kwargs):
+    holder = args[1]
+    signum = args[2]
+    result = original_lease_signal(*args, **kwargs)
+    if result:
+        individual.append((holder.pid, holder.start, signum, "lease"))
+    return result
+
+def traced_secondary_signal(*args, **kwargs):
+    holder = args[1]
+    signum = args[2]
+    result = original_secondary_signal(*args, **kwargs)
+    if result:
+        individual.append((holder.pid, holder.start, signum, "stdio"))
+    return result
 
 def traced_wait_once(self, callback):
     counts["wait"] += 1
@@ -537,6 +610,8 @@ module._reserve_process_identity = blocked_reservation
 module.os.killpg = traced_killpg
 module._signal_reserved_group_once = traced_reserved_group
 module._CleanupCoordinator.wait_once = traced_wait_once
+module._signal_one_lease_holder = traced_lease_signal
+module._signal_one_secondary_holder = traced_secondary_signal
 try:
     result = module.run_command(
         [sys.executable, str(child_script)],
@@ -551,10 +626,15 @@ finally:
     module.os.getpgid = original_getpgid
     module._signal_reserved_group_once = original_reserved_group
     module._CleanupCoordinator.wait_once = original_wait_once
+    module._signal_one_lease_holder = original_lease_signal
+    module._signal_one_secondary_holder = original_secondary_signal
 
 assert result == 125, result
 assert [signum for _group, signum in trace] == [signal.SIGTERM, signal.SIGKILL], trace
 assert counts["wait"] == 1, counts
+assert [signum for signum, _pairs in coverage] == [signal.SIGTERM, signal.SIGKILL], coverage
+assert coverage[-1][1], coverage
+assert individual == [], individual
 assert outer_term.is_file() and not inner_term.exists()
 assert inner_pid.is_file()
 pid = int(inner_pid.read_text(encoding="utf-8"))
@@ -569,7 +649,10 @@ while time.monotonic() < deadline:
     time.sleep(0.02)
 else:
     raise AssertionError(f"B3 emergency ESRCH descendant survived: {pid}")
-print("title_exterior_lease_negative_contract: B3 emergency ESRCH zombie PGID pass rc=125 TERM/KILL=1 wait=1 residue=0")
+holders = [holder for holder in module.scan_owner_lease_holders(str(lease_path), lease_identity) if holder.pid != os.getpid()]
+assert holders == holders[:0], holders
+lease_path.unlink()
+print("title_exterior_lease_negative_contract: B3 emergency ESRCH zombie PGID snapshot pass rc=125 TERM/KILL=1 coverage=lease+stdio individual=0 wait=1 residue=0")
 PY
     focus_status=$?
     set -e
@@ -581,6 +664,178 @@ PY
 
 if [[ "${1:-}" == "--b3-emergency-esrch-focus" ]]; then
     run_b3_emergency_esrch_focus
+    exit $?
+fi
+
+b3_pgid_detach_focus_root=""
+cleanup_b3_pgid_detach_focus() {
+    if [[ -n "$b3_pgid_detach_focus_root" && -d "$b3_pgid_detach_focus_root" && ! -L "$b3_pgid_detach_focus_root" ]]; then
+        find "$b3_pgid_detach_focus_root" -depth -delete 2>/dev/null || true
+    fi
+}
+
+run_b3_pgid_detach_focus() {
+    local focus_status
+    b3_pgid_detach_focus_root="$(mktemp -d /private/tmp/tsuri_title_lease_b3_pgid_detach.XXXXXX)"
+    trap cleanup_b3_pgid_detach_focus EXIT
+    set +e
+    python3 - "$ROOT/tools/export_command_runner.py" "$b3_pgid_detach_focus_root" <<'PY'
+import importlib.util
+import os
+from pathlib import Path
+import signal
+import stat
+import sys
+import time
+
+module_path, raw_root = sys.argv[1:]
+root = Path(raw_root)
+spec = importlib.util.spec_from_file_location("b3_pgid_detach_runner", module_path)
+assert spec is not None and spec.loader is not None
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+lease_path = root / "owner.lease"
+fd = os.open(
+    lease_path,
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+    0o600,
+)
+try:
+    lease_stat = os.fstat(fd)
+    assert lease_stat.st_uid == os.getuid() and stat.S_ISREG(lease_stat.st_mode)
+    lease_identity = f"{lease_stat.st_dev}:{lease_stat.st_ino}"
+finally:
+    os.close(fd)
+module.os.environ[module.OWNER_LEASE_PATH_ENV] = str(lease_path)
+module.os.environ[module.OWNER_LEASE_ID_ENV] = lease_identity
+
+detach_request = root / "detach.request"
+detached = root / "detached"
+inner_term = root / "inner.term"
+inner_pid = root / "inner.pid"
+child_script = root / "child.py"
+inner_code = (
+    "import os, pathlib, signal, time\n"
+    f"request = pathlib.Path({str(detach_request)!r})\n"
+    f"marker = pathlib.Path({str(inner_term)!r})\n"
+    "def on_term(_signum, _frame):\n"
+    "    marker.write_text('term', encoding='utf-8')\n"
+    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "signal.signal(signal.SIGTERM, on_term)\n"
+    "while not request.exists():\n"
+    "    time.sleep(0.005)\n"
+    "os.setsid()\n"
+    f"pathlib.Path({str(detached)!r}).write_text('setsid', encoding='utf-8')\n"
+    "time.sleep(30)\n"
+)
+child_script.write_text(
+    "import pathlib, signal, subprocess, sys, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    f"inner = subprocess.Popen([sys.executable, '-c', {inner_code!r}], pass_fds=(9,))\n"
+    f"pathlib.Path({str(inner_pid)!r}).write_text(str(inner.pid), encoding='utf-8')\n"
+    "time.sleep(30)\n",
+    encoding="utf-8",
+)
+
+trace = []
+lease_trace = []
+secondary_trace = []
+saved_trace = []
+inner_pid_value = {"value": None}
+original_killpg = module.os.killpg
+original_saved_signal = module._signal_saved_process
+original_lease_signal = module._signal_one_lease_holder
+original_secondary_signal = module._signal_one_secondary_holder
+
+def fail_after_detach(process_group, signum):
+    trace.append(signum)
+    if signum == signal.SIGTERM:
+        detach_request.write_text("detach", encoding="utf-8")
+        deadline = time.monotonic() + 2.0
+        while not detached.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert detached.exists()
+        raise ProcessLookupError(process_group)
+    return original_killpg(process_group, signum)
+
+def traced_saved_signal(identity, signum, signaled_keys=None):
+    result = original_saved_signal(identity, signum, signaled_keys)
+    saved_trace.append((int(identity["pid"]), identity["start"], signum, bool(result)))
+    return result
+
+def traced_lease_signal(*args, **kwargs):
+    holder = args[1]
+    signum = args[2]
+    result = original_lease_signal(*args, **kwargs)
+    if result:
+        lease_trace.append((holder.pid, holder.start, signum))
+    return result
+
+def traced_secondary_signal(*args, **kwargs):
+    holder = args[1]
+    signum = args[2]
+    result = original_secondary_signal(*args, **kwargs)
+    if result:
+        secondary_trace.append((holder.pid, holder.start, signum))
+    return result
+
+module.os.killpg = fail_after_detach
+module._signal_saved_process = traced_saved_signal
+module._signal_one_lease_holder = traced_lease_signal
+module._signal_one_secondary_holder = traced_secondary_signal
+try:
+    result = module.run_command(
+        [sys.executable, str(child_script)],
+        timeout_seconds=0.2,
+        grace_seconds=0.1,
+        log_path=root / "runner.log",
+        echo=False,
+    )
+finally:
+    module.os.killpg = original_killpg
+    module._signal_saved_process = original_saved_signal
+    module._signal_one_lease_holder = original_lease_signal
+    module._signal_one_secondary_holder = original_secondary_signal
+
+assert result == 124, result
+assert trace == [signal.SIGTERM, signal.SIGKILL], trace
+assert detached.is_file() and inner_pid.is_file()
+inner_pid_value["value"] = int(inner_pid.read_text(encoding="utf-8"))
+assert any(pid == inner_pid_value["value"] and signum == signal.SIGTERM and not delivered for pid, _start, signum, delivered in saved_trace), saved_trace
+assert any(pid == inner_pid_value["value"] and signum == signal.SIGKILL and not delivered for pid, _start, signum, delivered in saved_trace) is False, saved_trace
+inner_lease_signals = [signum for pid, _start, signum in lease_trace if pid == inner_pid_value["value"]]
+assert inner_lease_signals == [signal.SIGTERM, signal.SIGKILL], lease_trace
+assert secondary_trace == [], secondary_trace
+assert inner_term.is_file()
+pid = inner_pid_value["value"]
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        break
+    if module._process_field(pid, "stat").startswith("Z"):
+        break
+    time.sleep(0.02)
+else:
+    raise AssertionError(f"B3 PGID-detached lease holder survived: {pid}")
+holders = [holder for holder in module.scan_owner_lease_holders(str(lease_path), lease_identity) if holder.pid != os.getpid()]
+assert holders == holders[:0], holders
+lease_path.unlink()
+print("title_exterior_lease_negative_contract: B3 PGID detach ESRCH lease fallback pass rc=124 group_term=1 group_kill=1 saved_detached=0 lease_term=1 lease_kill=1 secondary=0 residue=0")
+PY
+    focus_status=$?
+    set -e
+    [[ "$focus_status" == "0" ]] || return 125
+    trap - EXIT
+    cleanup_b3_pgid_detach_focus
+    b3_pgid_detach_focus_root=""
+}
+
+if [[ "${1:-}" == "--b3-pgid-detach-focus" ]]; then
+    run_b3_pgid_detach_focus
     exit $?
 fi
 
