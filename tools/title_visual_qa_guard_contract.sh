@@ -2077,6 +2077,12 @@ case "${TSURI_TITLE_GUARD_CONTRACT_FOCUSED:-}" in
   pending_wait_hup)
     run_pending_wait_focus_case HUP 129
     ;;
+  pending_wait_int)
+    run_pending_wait_focus_case INT 130
+    ;;
+  pending_wait_term)
+    run_pending_wait_focus_case TERM 143
+    ;;
   term_late)
     run_term_late_focus_case
     ;;
