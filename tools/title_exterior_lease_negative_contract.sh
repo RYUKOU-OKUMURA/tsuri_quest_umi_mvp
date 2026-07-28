@@ -2,15 +2,22 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+duplicate_signal_focus_root=""
+cleanup_duplicate_signal_focus() {
+    if [[ -n "$duplicate_signal_focus_root" && -d "$duplicate_signal_focus_root" && ! -L "$duplicate_signal_focus_root" ]]; then
+        find "$duplicate_signal_focus_root" -depth -delete 2>/dev/null || true
+    fi
+}
 
 run_duplicate_signal_focus() {
     local focus_root focus_lease focus_log focus_count focus_script lease_identity focus_status
     focus_root="$(mktemp -d /private/tmp/tsuri_title_lease_duplicate_signal.XXXXXX)"
+    duplicate_signal_focus_root="$focus_root"
     focus_lease="$focus_root/owner.lease"
     focus_log="$focus_root/runner.log"
     focus_count="$focus_root/term.count"
     focus_script="$focus_root/child.py"
-    trap 'find "$focus_root" -depth -delete 2>/dev/null || true' EXIT
+    trap cleanup_duplicate_signal_focus EXIT
     lease_identity="$(python3 - "$focus_lease" <<'PY'
 import os
 import stat
@@ -58,11 +65,121 @@ PY
     }
     echo "title_exterior_lease_negative_contract: TERM/KILL identity dedup pass count=1 rc=124"
     trap - EXIT
-    find "$focus_root" -depth -delete
+    cleanup_duplicate_signal_focus
+    duplicate_signal_focus_root=""
 }
 
 if [[ "${1:-}" == "--duplicate-signal-focus" ]]; then
     run_duplicate_signal_focus
+    exit $?
+fi
+
+unsaved_reservation_focus_root=""
+cleanup_unsaved_reservation_focus() {
+    if [[ -n "$unsaved_reservation_focus_root" && -d "$unsaved_reservation_focus_root" && ! -L "$unsaved_reservation_focus_root" ]]; then
+        find "$unsaved_reservation_focus_root" -depth -delete 2>/dev/null || true
+    fi
+}
+run_unsaved_reservation_cleanup_focus() {
+    local focus_root
+    focus_root="$(mktemp -d /private/tmp/tsuri_title_lease_unsaved_reservation.XXXXXX)"
+    unsaved_reservation_focus_root="$focus_root"
+    trap cleanup_unsaved_reservation_focus EXIT
+    cat >"$focus_root/child.py" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+descendant = subprocess.Popen(
+    [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)"]
+)
+Path(os.environ["UNSAVED_RESERVATION_CHILD_PID"]).write_text(str(descendant.pid), encoding="utf-8")
+time.sleep(30)
+PY
+    python3 - "$ROOT/tools/export_command_runner.py" "$focus_root" <<'PY'
+import importlib.util
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+module_path, root = sys.argv[1:]
+root = Path(root)
+spec = importlib.util.spec_from_file_location("unsaved_reservation_runner", module_path)
+assert spec is not None and spec.loader is not None
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+module.os.environ.pop(module.OWNER_LEASE_PATH_ENV, None)
+module.os.environ.pop(module.OWNER_LEASE_ID_ENV, None)
+original_reserve = module._reserve_process_identity
+original_identity = module._process_identity
+
+def wait_child_gone(pid_path):
+    child_pid = int(pid_path.read_text())
+    for _ in range(100):
+        try:
+            module.os.kill(child_pid, 0)
+        except ProcessLookupError:
+            return
+        if module._process_field(child_pid, "stat").startswith("Z"):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"unsaved reservation descendant remained: {child_pid}")
+
+def run_case(name, reserve_failure, identity_failure=False):
+    case_root = root / name
+    case_root.mkdir()
+    pid_path = case_root / "child.pid"
+    log_path = case_root / "runner.log"
+    module.os.environ["UNSAVED_RESERVATION_CHILD_PID"] = str(pid_path)
+    module._reserve_process_identity = reserve_failure
+    if identity_failure:
+        module._process_identity = lambda _pid: None
+    result = module.run_command(
+        ["python3", str(root / "child.py")],
+        timeout_seconds=5.0,
+        grace_seconds=0.1,
+        log_path=log_path,
+        echo=False,
+    )
+    assert pid_path.is_file()
+    wait_child_gone(pid_path)
+    return result
+
+def fail_owner(_pid, _initial):
+    pid_path = Path(os.environ["UNSAVED_RESERVATION_CHILD_PID"])
+    for _ in range(100):
+        if pid_path.exists():
+            break
+        time.sleep(0.01)
+    raise module.OwnerLeaseError("synthetic unsaved reservation failure")
+
+def fail_interrupt(_pid, _initial):
+    pid_path = Path(os.environ["UNSAVED_RESERVATION_CHILD_PID"])
+    for _ in range(100):
+        if pid_path.exists():
+            break
+        time.sleep(0.01)
+    raise module.CommandInterrupted(signal.SIGTERM)
+
+assert run_case("owner", fail_owner, identity_failure=True) == 125
+module._process_identity = original_identity
+assert run_case("pending", fail_interrupt) == 128 + signal.SIGTERM
+module._reserve_process_identity = original_reserve
+print("title_exterior_lease_negative_contract: unsaved reservation/pending emergency reap pass rc125/143")
+PY
+    trap - EXIT
+    cleanup_unsaved_reservation_focus
+    unsaved_reservation_focus_root=""
+}
+if [[ "${1:-}" == "--unsaved-reservation-cleanup-focus" ]]; then
+    run_unsaved_reservation_cleanup_focus
     exit $?
 fi
 
