@@ -15,6 +15,7 @@ REGISTRY_BARRIER_DIR="${TSURI_TITLE_GUARD_CONTRACT_REGISTRY_BARRIER_DIR:-}"
 REGISTRY_BARRIER_PARENT_ID=""
 REGISTRY_BARRIER_ID=""
 UNTRACKED_TEST_PID=""
+TEST_PID_IDENTITY_DIAGNOSTIC_EMITTED=0
 HANG_PID_PATH=""
 HANG_SWAP_TARGET=""
 HANG_SWAP_TARGET_ID=""
@@ -23,6 +24,7 @@ ACTIVE_TEST_START_IDENTITIES=()
 ACTIVE_TEST_COMMANDS=()
 ACTIVE_TEST_PARENT_PIDS=()
 ACTIVE_TEST_PROCESS_GROUPS=()
+ACTIVE_TEST_LABELS=()
 CONTRACT_REAP_WAIT_ATTEMPTS=800
 REGISTRY_BARRIER_WAIT_ATTEMPTS=1500
 
@@ -256,6 +258,7 @@ registry_commit_barrier_wait() {
 
 register_test_pid() {
   local process_id="$1"
+  local label="${2:-contract-child}"
   local start_identity command parent_pid process_group pending_code existing_index identity_attempt
   local settled_start settled_command settled_parent settled_group
   for existing_index in "${!ACTIVE_TEST_PIDS[@]}"; do
@@ -313,6 +316,7 @@ register_test_pid() {
   ACTIVE_TEST_COMMANDS+=("$command")
   ACTIVE_TEST_PARENT_PIDS+=("$parent_pid")
   ACTIVE_TEST_PROCESS_GROUPS+=("$process_group")
+  ACTIVE_TEST_LABELS+=("$label")
   REGISTRY_COMMIT_IN_PROGRESS=0
   if [[ -n "$PENDING_CONTRACT_SIGNAL" ]]; then
     pending_code="$PENDING_CONTRACT_SIGNAL"
@@ -364,6 +368,18 @@ test_pid_matches() {
   return 0
 }
 
+diagnose_test_pid_identity() {
+  local index="$1"
+  local process_id="${ACTIVE_TEST_PIDS[$index]:-}"
+  local current_start current_command current_parent current_group current_state
+  current_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
+  current_command="$(process_command "$process_id" 2>/dev/null || true)"
+  current_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+  current_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+  current_state="$(process_state "$process_id" 2>/dev/null || true)"
+  echo "contract child identity診断: label=${ACTIVE_TEST_LABELS[$index]:-contract-child} pid=$process_id saved_start=${ACTIVE_TEST_START_IDENTITIES[$index]:-} current_start=$current_start saved_command=${ACTIVE_TEST_COMMANDS[$index]:-} current_command=$current_command saved_ppid=${ACTIVE_TEST_PARENT_PIDS[$index]:-} current_ppid=$current_parent saved_pgid=${ACTIVE_TEST_PROCESS_GROUPS[$index]:-} current_pgid=$current_group current_state=$current_state" >&2
+}
+
 refresh_test_pid_command() {
   local index="$1"
   local count="${#ACTIVE_TEST_PIDS[@]}"
@@ -409,7 +425,7 @@ register_tree_pid() {
     echo "${label}のPPIDが変化しました: pid=$process_id expected=$expected_parent actual=$actual_parent" >&2
     return 125
   fi
-  if ! register_test_pid "$process_id"; then
+  if ! register_test_pid "$process_id" "$label"; then
     echo "${label}のidentityをregistryへ登録できませんでした: $process_id" >&2
     return 125
   fi
@@ -475,6 +491,7 @@ clear_test_pids() {
   ACTIVE_TEST_COMMANDS=()
   ACTIVE_TEST_PARENT_PIDS=()
   ACTIVE_TEST_PROCESS_GROUPS=()
+  ACTIVE_TEST_LABELS=()
   UNTRACKED_TEST_PID=""
 }
 
@@ -483,7 +500,8 @@ registry_is_consistent() {
   if [[ "${#ACTIVE_TEST_START_IDENTITIES[@]}" -ne "$count" || \
     "${#ACTIVE_TEST_COMMANDS[@]}" -ne "$count" || \
     "${#ACTIVE_TEST_PARENT_PIDS[@]}" -ne "$count" || \
-    "${#ACTIVE_TEST_PROCESS_GROUPS[@]}" -ne "$count" ]]; then
+    "${#ACTIVE_TEST_PROCESS_GROUPS[@]}" -ne "$count" || \
+    "${#ACTIVE_TEST_LABELS[@]}" -ne "$count" ]]; then
     return 1
   fi
   return 0
@@ -508,6 +526,10 @@ terminate_test_pids() {
       fi
       if ! test_pid_matches "$index"; then
         echo "contract childのidentity照合に失敗したためsignalを拒否しました: $process_id" >&2
+        if [[ "$TEST_PID_IDENTITY_DIAGNOSTIC_EMITTED" == "0" ]]; then
+          diagnose_test_pid_identity "$index"
+          TEST_PID_IDENTITY_DIAGNOSTIC_EMITTED=1
+        fi
         status=125
         continue
       fi
@@ -539,6 +561,10 @@ terminate_test_pids() {
             break
           fi
           echo "contract childのcleanup中にidentityが変化したため追加signalを拒否しました: $process_id" >&2
+          if [[ "$TEST_PID_IDENTITY_DIAGNOSTIC_EMITTED" == "0" ]]; then
+            diagnose_test_pid_identity "$index"
+            TEST_PID_IDENTITY_DIAGNOSTIC_EMITTED=1
+          fi
           status=125
           break
         fi
@@ -552,6 +578,10 @@ terminate_test_pids() {
             kill -KILL "$process_id" 2>/dev/null || true
           fi
         else
+          if [[ "$TEST_PID_IDENTITY_DIAGNOSTIC_EMITTED" == "0" ]]; then
+            diagnose_test_pid_identity "$index"
+            TEST_PID_IDENTITY_DIAGNOSTIC_EMITTED=1
+          fi
           status=125
         fi
       fi
@@ -1885,7 +1915,7 @@ run_pending_wait_focus_case() {
     TSURI_TITLE_GUARD_FAKE_MARKER="$CONTRACT_ROOT/${prefix}.marker" \
     "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
   guard_pid=$!
-  if ! register_test_pid "$guard_pid"; then exit 125; fi
+  if ! register_test_pid "$guard_pid" guard; then exit 125; fi
   for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
   if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then cat "$log_path" >&2 || true; exit 1; fi
   if ! refresh_test_pid_command 0 || ! test_pid_matches 0; then terminate_test_pids || true; exit 125; fi
@@ -1894,8 +1924,12 @@ run_pending_wait_focus_case() {
     [[ -n "$runner_pid" ]] && break
     sleep 0.02
   done
-  if [[ -z "$runner_pid" ]] || ! register_test_pid "$runner_pid" || ! test_pid_matches 1; then terminate_test_pids || true; exit 125; fi
-  kill -s "$signal_name" "$guard_pid"; kill -s "$signal_name" "$guard_pid" 2>/dev/null || true; kill -s "$signal_name" "$guard_pid" 2>/dev/null || true
+  if [[ -z "$runner_pid" ]] || ! register_test_pid "$runner_pid" runner || ! test_pid_matches 1; then terminate_test_pids || true; exit 125; fi
+  if ! test_pid_matches 0; then
+    terminate_test_pids || true
+    exit 125
+  fi
+  kill -s "$signal_name" "$guard_pid"
   for _attempt in {1..100}; do [[ -f "$marker" ]] && break; sleep 0.02; done
   if [[ ! -f "$marker" ]]; then
     cat "$log_path" >&2 || true
@@ -1972,6 +2006,9 @@ case "${TSURI_TITLE_GUARD_CONTRACT_FOCUSED:-}" in
       case "$pending_signal" in HUP) pending_status=129 ;; INT) pending_status=130 ;; TERM) pending_status=143 ;; esac
       run_pending_wait_focus_case "$pending_signal" "$pending_status"
     done
+    ;;
+  pending_wait_hup)
+    run_pending_wait_focus_case HUP 129
     ;;
   term_late)
     run_term_late_focus_case
