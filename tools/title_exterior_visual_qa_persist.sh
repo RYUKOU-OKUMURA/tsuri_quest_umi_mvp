@@ -2286,6 +2286,11 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	focus_target_registration_in_progress=0
 	focus_target_registration_case=""
 	focus_target_registration_child_pid=""
+	focus_target_registration_child_identity=""
+	focus_target_registration_force_failure=0
+	focus_registration_holder_start=""
+	focus_registration_holder_group=""
+	focus_registration_holder_used_kill=0
 	focus_target_pending_signal=0
 	focus_target_handle_signal() {
 		trap '' HUP INT TERM
@@ -2310,6 +2315,9 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		focus_target_process_start=""
 		focus_target_process_parent=""
 		focus_target_process_group=""
+		if [[ "$focus_target_registration_force_failure" == "1" ]]; then
+			return 1
+		fi
 		if focus_reserve_target_process "$pid"; then
 			focus_target_process_start="$focus_test_start"
 			focus_target_process_parent="$focus_test_parent"
@@ -2324,9 +2332,165 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		focus_target_process_parent=""
 		focus_target_process_group=""
 	}
+	focus_reserve_registration_holder_identity() {
+		local pid="$1" previous_sample="" current_sample current_start current_parent current_group stable_samples=0
+		focus_registration_holder_start=""
+		focus_registration_holder_group=""
+		for _registration_holder_attempt in $(seq 1 40); do
+			current_start="$(process_start_identity "$pid")"
+			current_parent="$(process_parent_id "$pid")"
+			current_group="$(process_group_id "$pid")"
+			if [[ -n "$current_start" && "$current_parent" == "$$" && "$current_group" =~ ^[0-9]+$ ]]; then
+				current_sample="$current_start|$current_parent|$current_group"
+				if [[ "$current_sample" == "$previous_sample" ]]; then
+					stable_samples=$((stable_samples + 1))
+				else
+					previous_sample="$current_sample"
+					stable_samples=1
+				fi
+				if [[ "$stable_samples" -ge 2 ]]; then
+					focus_registration_holder_start="$current_start"
+					focus_registration_holder_group="$current_group"
+					return 0
+				fi
+			else
+				previous_sample=""
+				stable_samples=0
+			fi
+			sleep 0.01
+		done
+		return 1
+	}
+	focus_prepare_registration_child_pair() {
+		local case_dir="$outer_identity_focus_root/$focus_target_registration_case" pid_file identity_file pid previous_sample="" current_sample current_start current_parent current_group stable_samples=0
+		focus_target_registration_child_identity=""
+		[[ -n "$focus_target_registration_child_pid" ]] || return 0
+		pid_file="$case_dir/child.pid"
+		identity_file="$case_dir/child.identity"
+		[[ -f "$pid_file" && ! -L "$pid_file" && -s "$pid_file" ]] || return 1
+		pid="$(<"$pid_file")"
+		[[ "$pid" =~ ^[0-9]+$ && "$pid" == "$focus_target_registration_child_pid" ]] || return 1
+		for _registration_child_attempt in $(seq 1 40); do
+			current_start="$(process_start_identity "$pid")"
+			current_parent="$(process_parent_id "$pid")"
+			current_group="$(process_group_id "$pid")"
+			if [[ -n "$current_start" && "$current_parent" == "$focus_target_process_pid" && "$current_group" =~ ^[0-9]+$ ]]; then
+				current_sample="$current_start|$current_parent|$current_group"
+				if [[ "$current_sample" == "$previous_sample" ]]; then
+					stable_samples=$((stable_samples + 1))
+				else
+					previous_sample="$current_sample"
+					stable_samples=1
+				fi
+				if [[ "$stable_samples" -ge 2 ]]; then
+					create_owned_fixture_file "$identity_file" "$pid|$current_start|$current_parent|$current_group" || return 1
+					focus_target_registration_child_identity="$identity_file"
+					return 0
+				fi
+			else
+				previous_sample=""
+				stable_samples=0
+			fi
+			sleep 0.01
+		done
+		return 1
+	}
+	focus_stop_registration_holder_fallback() {
+		local pid="$1" saved_start="$2" saved_group="$3" holder_status
+		focus_registration_holder_used_kill=0
+		[[ "$(process_parent_id "$pid")" == "$$" ]] || return 1
+		kill -TERM "$pid" 2>/dev/null || return 1
+		for _registration_holder_term_attempt in $(seq 1 40); do
+			focus_classify_wrapper_identity "$pid" "$saved_start" "$$" "$saved_group"
+			holder_status=$?
+			if [[ "$holder_status" != "0" ]]; then
+				case "$focus_wrapper_state" in
+					unknown) sleep 0.05; continue;;
+					*) return 1;;
+				esac
+			fi
+			case "$focus_wrapper_state" in
+				gone) wait "$pid" 2>/dev/null || true; return 0;;
+				reused) return 0;;
+				zombie)
+					[[ "$focus_wrapper_parent" == "$$" ]] && wait "$pid" 2>/dev/null || true
+					;;
+				owned) ;;
+				*) return 1;;
+			esac
+			sleep 0.05
+		done
+		focus_classify_wrapper_identity "$pid" "$saved_start" "$$" "$saved_group"
+		holder_status=$?
+		[[ "$holder_status" == "0" && "$focus_wrapper_state" == "owned" && "$focus_wrapper_parent" == "$$" ]] || return 1
+		kill -KILL "$pid" 2>/dev/null || return 1
+		focus_registration_holder_used_kill=1
+		for _registration_holder_kill_attempt in $(seq 1 120); do
+			focus_classify_wrapper_identity "$pid" "$saved_start" "$$" "$saved_group"
+			holder_status=$?
+			if [[ "$holder_status" != "0" ]]; then
+				case "$focus_wrapper_state" in
+					unknown) sleep 0.05; continue;;
+					*) return 1;;
+				esac
+			fi
+			case "$focus_wrapper_state" in
+				gone) wait "$pid" 2>/dev/null || true; return 0;;
+				reused) return 0;;
+				zombie)
+					[[ "$focus_wrapper_parent" == "$$" ]] && wait "$pid" 2>/dev/null || true
+					;;
+				owned) ;;
+				*) return 1;;
+			esac
+			sleep 0.05
+		done
+		return 1
+	}
+	focus_retire_registration_child_pair() {
+		local identity_file="$focus_target_registration_child_identity" pid_file pid pair_status child_state
+		[[ -n "$identity_file" ]] || return 0
+		pid_file="${identity_file%.identity}.pid"
+		focus_classify_recorded_pair "$pid_file" "$identity_file"
+		pair_status=$?
+		[[ "$pair_status" == "0" ]] || return 1
+		case "$focus_pair_state" in
+			none|gone|reused|pending-gone) ;;
+			owned|zombie)
+				if [[ "$focus_registration_holder_used_kill" == "1" ]]; then
+					focus_classify_recorded_pair "$pid_file" "$identity_file"
+					pair_status=$?
+					[[ "$pair_status" == "0" && "$focus_pair_state" == "owned" ]] || return 1
+					kill -KILL "$focus_pair_pid" 2>/dev/null || return 1
+					for _registration_child_kill_attempt in $(seq 1 120); do
+						focus_classify_recorded_pair "$pid_file" "$identity_file"
+						pair_status=$?
+						[[ "$pair_status" == "0" ]] || return 1
+						case "$focus_pair_state" in
+							gone|reused|pending-gone) break;;
+							zombie)
+								[[ "$focus_pair_parent" == "$$" ]] && wait "$focus_pair_pid" 2>/dev/null || true
+								;;
+							owned) ;;
+							*) return 1;;
+						 esac
+						sleep 0.05
+					done
+					[[ "$focus_pair_state" == "gone" || "$focus_pair_state" == "reused" || "$focus_pair_state" == "pending-gone" ]] || return 1
+				else
+					focus_signal_recorded_identity "$identity_file" || return 1
+				fi
+				;;
+			*) return 1;;
+		esac
+		unlink "$pid_file" || return 1
+		unlink "$identity_file" || return 1
+		focus_target_registration_child_pid=""
+		focus_target_registration_child_identity=""
+	}
 	focus_target_cleanup() {
 		trap '' HUP INT TERM
-		local status="$1" cleanup_status=0 current_parent extra_status case_key registration_child_state
+		local status="$1" cleanup_status=0 current_parent extra_status case_key registration_child_state holder_status child_status
 		trap - EXIT
 		set +e
 		if [[ -n "$focus_target_cleanup_entry_marker" ]]; then
@@ -2340,14 +2504,31 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 			fi
 		fi
 		if [[ "$focus_target_registration_in_progress" == "1" && -n "$focus_target_registration_case" && -n "$focus_target_process_pid" ]]; then
-			focus_stop_case_wrapper "$focus_target_process_pid" "$focus_target_process_start" "$focus_target_process_parent" "$focus_target_process_group" 0 || cleanup_status=1
-			wait "$focus_target_process_pid" 2>/dev/null || true
-			if [[ -n "$focus_target_registration_child_pid" ]]; then
-				registration_child_state="$(ps -o stat= -p "$focus_target_registration_child_pid" 2>/dev/null | tr -d ' ' || true)"
-				[[ -z "$registration_child_state" ]] || cleanup_status=1
+			focus_prepare_registration_child_pair
+			child_status=$?
+			if [[ "$child_status" == "0" ]]; then
+				if [[ -n "$focus_target_process_start" && -n "$focus_target_process_parent" && -n "$focus_target_process_group" ]]; then
+					focus_stop_case_wrapper "$focus_target_process_pid" "$focus_target_process_start" "$focus_target_process_parent" "$focus_target_process_group" 0
+					holder_status=$?
+				else
+					if focus_reserve_registration_holder_identity "$focus_target_process_pid"; then
+						focus_stop_registration_holder_fallback "$focus_target_process_pid" "$focus_registration_holder_start" "$focus_registration_holder_group"
+						holder_status=$?
+					else
+						holder_status=1
+					fi
+				fi
+				if [[ "$holder_status" == "0" ]]; then
+					focus_retire_registration_child_pair
+					child_status=$?
+				fi
 			fi
-			focus_target_clear_process
-			focus_target_registration_child_pid=""
+			if [[ "$holder_status" != "0" || "$child_status" != "0" ]]; then
+				cleanup_status=1
+			else
+				focus_target_clear_process
+				focus_target_registration_child_pid=""
+			fi
 		fi
 		if [[ -n "$focus_target_signal_marker" ]]; then
 			create_owned_fixture_file "$focus_target_signal_marker" "cleanup-start" || cleanup_status=1
@@ -2382,11 +2563,11 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		# Every targeted case uses this same post-process teardown. It is safe to
 		# remove a case directory only after its recorded process pairs and
 		# handoff/lease/log resources have been identity-checked and retired.
-		for case_key in pending-invalid zombie reparent registration-before-signal record-pair pgid tristate normal-success double-signal cleanup-entry-signal forced-failure cleanup-failure-preserve; do
+		for case_key in pending-invalid zombie reparent registration-before-signal registration-failure-zombie registration-failure-reparent record-pair pgid tristate normal-success double-signal cleanup-entry-signal forced-failure cleanup-failure-preserve; do
 			if [[ -d "$outer_identity_focus_root/$case_key" && ! -L "$outer_identity_focus_root/$case_key" ]]; then
 				focus_cleanup_case_recorded_processes "$case_key" || cleanup_status=1
 				case "$case_key" in
-					pending-invalid|zombie|reparent|registration-before-signal|record-pair|pgid|tristate|double-signal|cleanup-entry-signal|forced-failure|cleanup-failure-preserve)
+					pending-invalid|zombie|reparent|registration-before-signal|registration-failure-zombie|registration-failure-reparent|record-pair|pgid|tristate|double-signal|cleanup-entry-signal|forced-failure|cleanup-failure-preserve)
 						focus_cleanup_case_handoff "$case_key" 1 || cleanup_status=1
 						;;
 					*)
@@ -2787,6 +2968,62 @@ PY
 		[[ "$focus_target_pending_signal" == "143" ]]
 		return "$focus_target_pending_signal"
 	}
+	focus_targeted_registration_failure_case() {
+		local case_key="$1" reparent_mode="$2" case_dir="$outer_identity_focus_root/$1" child_pid_file gate_file holder_pid child_pid registration_status
+		mkdir -m 700 "$case_dir"
+		child_pid_file="$case_dir/child.pid"
+		gate_file="$case_dir/registration.gate"
+		focus_target_registration_in_progress=1
+		focus_target_registration_case="$case_key"
+		python3 - "$child_pid_file" "$gate_file" "$reparent_mode" <<'PY' &
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+child_path = Path(sys.argv[1])
+gate_path = Path(sys.argv[2])
+reparent_mode = sys.argv[3]
+child_pid = os.fork()
+if child_pid == 0:
+    time.sleep(30)
+    os._exit(0)
+child_path.write_text(str(child_pid) + "\n", encoding="utf-8")
+
+def stop_holder(_signum, _frame):
+    if reparent_mode == "1":
+        os._exit(0)
+    try:
+        os.kill(child_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        os.waitpid(child_pid, 0)
+    finally:
+        os._exit(0)
+
+signal.signal(signal.SIGTERM, stop_holder)
+while not gate_path.exists():
+    time.sleep(0.01)
+PY
+		holder_pid=$!
+		focus_target_process_pid="$holder_pid"
+		for _registration_failure_ready_attempt in $(seq 1 120); do
+			[[ -s "$child_pid_file" ]] && break
+			sleep 0.01
+		done
+		[[ -s "$child_pid_file" ]] || return 1
+		child_pid="$(<"$child_pid_file")"
+		[[ "$child_pid" =~ ^[0-9]+$ ]] || return 1
+		focus_target_registration_child_pid="$child_pid"
+		focus_target_registration_force_failure=1
+		focus_target_register_process "$holder_pid"
+		registration_status=$?
+		focus_target_registration_force_failure=0
+		[[ "$registration_status" != "0" ]] || return 1
+		return 125
+	}
 	focus_targeted_double_signal_case() {
 		local case_dir="$outer_identity_focus_root/double-signal" marker pid sender
 		mkdir -m 700 "$case_dir"
@@ -2879,6 +3116,8 @@ PY
 			zombie) focus_targeted_zombie_case;;
 			reparent) focus_targeted_reparent_case;;
 			registration-before-signal) focus_targeted_registration_before_signal_case;;
+			registration-failure-zombie) focus_targeted_registration_failure_case registration-failure-zombie 0;;
+			registration-failure-reparent) focus_targeted_registration_failure_case registration-failure-reparent 1;;
 			record-pair) focus_targeted_record_pair_case;;
 			pgid) focus_targeted_pgid_case;;
 			tristate) focus_targeted_tristate_case;;
