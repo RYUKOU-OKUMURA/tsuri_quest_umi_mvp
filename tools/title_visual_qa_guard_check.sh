@@ -663,14 +663,17 @@ discover_all_active_runner_descendants() {
   fi
   for (( attempt = 0; attempt < 100; attempt += 1 )); do
     if ! discover_owned_lease_processes; then
+      echo "owned lease scannerのhandshakeに失敗しました。" >&2
       return 125
     fi
     if ! discover_active_runner_descendants "$ACTIVE_RUNNER_PID"; then
+      echo "runner直下descendantのhandshakeに失敗しました。" >&2
       return 125
     fi
     for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
       parent_pid="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
       if ! discover_active_runner_descendants "$parent_pid"; then
+        echo "runner descendant配下のhandshakeに失敗しました: parent=$parent_pid" >&2
         return 125
       fi
     done
@@ -707,6 +710,7 @@ discover_all_active_runner_descendants() {
 refresh_active_runner_descendants_once() {
   local index parent_pid initial_count
   if ! discover_owned_lease_processes; then
+    echo "owned lease scannerのrefreshに失敗しました。" >&2
     return 125
   fi
   if ! discover_active_runner_descendants "$ACTIVE_RUNNER_PID"; then
@@ -748,7 +752,7 @@ terminate_active_runner_descendants() {
         return 125
       fi
       process_group="${ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS[$index]}"
-      if [[ "$process_group" == "$process_id" ]]; then
+      if [[ "${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]:-0}" != "1" && "$process_group" == "$process_id" ]]; then
         kill -TERM -- -"$process_group" 2>/dev/null || true
       else
         kill -TERM "$process_id" 2>/dev/null || true
@@ -796,7 +800,7 @@ terminate_active_runner_descendants() {
         return 125
       fi
       process_group="${ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS[$index]}"
-      if [[ "$process_group" == "$process_id" ]]; then
+      if [[ "${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]:-0}" != "1" && "$process_group" == "$process_id" ]]; then
         kill -KILL -- -"$process_group" 2>/dev/null || true
       else
         kill -KILL "$process_id" 2>/dev/null || true
@@ -913,7 +917,7 @@ try:
             raise SystemExit(1)
     elif sys.platform == "darwin":
         result = subprocess.run(
-            ["/usr/sbin/lsof", "-n", "-l", "-F", "pufDitn", "-p", pid, "-d", "9", "--", path],
+            ["/usr/sbin/lsof", "-a", "-n", "-l", "-F", "pufDitn", "-p", pid, "-d", "9", path],
             check=False, capture_output=True, text=True, timeout=1.0,
         )
         fields = {line[0]: line[1:] for line in result.stdout.splitlines() if line}
@@ -978,25 +982,52 @@ if sys.platform.startswith("linux"):
 elif sys.platform == "darwin":
     lsof_path = "/usr/sbin/lsof"
     control_fd = os.open(control_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        result = subprocess.run([lsof_path, "-n", "-l", "-F", "pufDitn", "--", control_path], check=False, capture_output=True, text=True, timeout=1.0)
-        if result.returncode != 0 or f"p{os.getpid()}" not in result.stdout:
+    def parse_records(result, path, expected_identity, require_fd):
+        if result.returncode not in (0, 1) or result.stderr.strip():
+            print(f"lsof取得失敗 path={path} rc={result.returncode} stderr={result.stderr!r}", file=sys.stderr)
             raise SystemExit(125)
-        result = subprocess.run([lsof_path, "-n", "-l", "-F", "pufDitn", "--", lease_path], check=False, capture_output=True, text=True, timeout=1.0)
-        if result.returncode not in (0, 1):
-            raise SystemExit(125)
-        fields = {}
+        expected_ino = expected_identity.split(":", 1)[1]
+        records = []
+        current = None
+        def flush():
+            if current is None:
+                return
+            fd = current.get("f", "")
+            device = current.get("D", "")
+            if (current.get("p", "").isdigit() and current.get("u") == str(os.getuid()) and
+                    current.get("t") == "REG" and current.get("i") == expected_ino and
+                    current.get("n") == path and (device == expected_identity.split(":", 1)[0] or device == hex(int(expected_identity.split(":", 1)[0]))) and
+                    (not require_fd or fd.rstrip("rwu") == "9")):
+                records.append(current["p"])
         for line in result.stdout.splitlines():
-            if line: fields[line[0]] = line[1:]
-        if fields.get("u") == str(os.getuid()) and fields.get("t") == "REG" and fields.get("f", "").rstrip("rwu") == "9" and fields.get("i") == lease_identity.split(":", 1)[1] and fields.get("n") == lease_path:
-            print(fields.get("p", ""))
+            if not line or line[0] not in "pufDitn":
+                raise SystemExit(125)
+            if line[0] == "p":
+                flush()
+                current = {"p": line[1:]}
+            elif current is None:
+                raise SystemExit(125)
+            else:
+                current[line[0]] = line[1:]
+        flush()
+        return records
+    try:
+        result = subprocess.run([lsof_path, "-a", "-n", "-l", "-F", "pufDitn", control_path], check=False, capture_output=True, text=True, timeout=1.0)
+        control_records = parse_records(result, control_path, control_identity, False)
+        if str(os.getpid()) not in control_records:
+            print(f"control lease holder不在 pid={os.getpid()} records={control_records}", file=sys.stderr)
+            raise SystemExit(125)
+        result = subprocess.run([lsof_path, "-a", "-n", "-l", "-F", "pufDitn", lease_path], check=False, capture_output=True, text=True, timeout=1.0)
+        for pid in parse_records(result, lease_path, lease_identity, True):
+            print(pid)
     finally:
         os.close(control_fd)
 else:
     raise SystemExit(125)
 PY
-)"; then
-    echo "owned lease fileの再収集に失敗しました。" >&2
+) 2>"$RUN_ROOT/scanner.err")"; then
+    echo "owned lease fileの再収集に失敗しました: lease=$OWNER_LEASE_PATH:$OWNER_LEASE_ID control=$OWNER_CONTROL_LEASE_PATH:$OWNER_CONTROL_LEASE_ID" >&2
+    if [[ -f "$RUN_ROOT/scanner.err" ]]; then cat "$RUN_ROOT/scanner.err" >&2; fi
     return 125
   fi
   if ! python3 - "$OWNER_LEASE_PATH" "$OWNER_LEASE_ID" "$OWNER_CONTROL_LEASE_PATH" "$OWNER_CONTROL_LEASE_ID" <<'PY'
@@ -1014,8 +1045,14 @@ PY
   while IFS= read -r pid; do
     if [[ -z "$pid" || "$pid" == "$ACTIVE_RUNNER_PID" || "$pid" == "$$" ]]; then continue; fi
     parent_pid="$(process_parent_pid "$pid" 2>/dev/null || true)"
-    if [[ -z "$parent_pid" ]]; then return 125; fi
+    if [[ -z "$parent_pid" ]]; then
+      if kill -0 "$pid" 2>/dev/null; then return 125; fi
+      continue
+    fi
     if ! record_active_runner_descendant "$pid" "$parent_pid" 1; then return 125; fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      continue
+    fi
     if ! verify_owned_lease_process "$pid"; then return 125; fi
     if ! existing_index="$(active_runner_descendant_index "$pid")" || ! active_runner_descendant_matches "$existing_index"; then return 125; fi
     ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$existing_index]=1
