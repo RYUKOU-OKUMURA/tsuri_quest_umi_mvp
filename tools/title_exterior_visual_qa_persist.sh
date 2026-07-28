@@ -1227,7 +1227,7 @@ from pathlib import Path
 ready_path = Path(sys.argv[1])
 pid_path = Path(sys.argv[2])
 if os.fork():
-    time.sleep(0.6)
+    time.sleep(2.5)
     raise SystemExit(0)
 os.setsid()
 if os.fork():

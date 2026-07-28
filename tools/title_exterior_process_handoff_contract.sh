@@ -59,7 +59,7 @@ run_runner() {
 
 run_runner "$record" "$log"
 [[ -s "$record" ]]
-python3 - "$record" <<'PY'
+python3 - "$record" "$lease_path" "$lease_identity" <<'PY'
 import json
 import sys
 
@@ -71,14 +71,14 @@ assert record["lease"] == sys.argv[2]
 assert record["lease_id"] == sys.argv[3]
 PY
 
-preexisting="$fixture_root/preexisting"
+preexisting_regular_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_existing_regular.XXXXXX)"
+preexisting="$preexisting_regular_root/handoff.json"
 printf '%s\n' sentinel >"$preexisting"
-set +e
-TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$preexisting" \
-    python3 "$ROOT/tools/export_command_runner.py" run --timeout-seconds 3 --term-grace-seconds 0.5 --log "$fixture_root/preexisting.log" -- \
-    python3 -c 'import time; time.sleep(0.2)'
-preexisting_status=$?
-set -e
+if run_runner "$preexisting" "$fixture_root/preexisting.log"; then
+    preexisting_status=0
+else
+    preexisting_status=$?
+fi
 [[ "$preexisting_status" != "0" ]]
 [[ "$(<"$preexisting")" == sentinel ]]
 
@@ -94,16 +94,16 @@ set -e
 [[ ! -e "$external_record" && ! -L "$external_record" ]]
 find "$external_root" -depth -delete
 
-symlink_target="$fixture_root/symlink_target"
-symlink_record="$fixture_root/symlink-record"
+preexisting_symlink_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_existing_symlink.XXXXXX)"
+symlink_target="$preexisting_symlink_root/target"
+symlink_record="$preexisting_symlink_root/handoff.json"
 printf '%s\n' protected >"$symlink_target"
 ln -s "$symlink_target" "$symlink_record"
-set +e
-TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$symlink_record" \
-    python3 "$ROOT/tools/export_command_runner.py" run --timeout-seconds 3 --term-grace-seconds 0.5 --log "$fixture_root/symlink.log" -- \
-    python3 -c 'import time; time.sleep(0.2)'
-symlink_status=$?
-set -e
+if run_runner "$symlink_record" "$fixture_root/symlink.log"; then
+    symlink_status=0
+else
+    symlink_status=$?
+fi
 [[ "$symlink_status" != "0" ]]
 [[ -L "$symlink_record" && "$(<"$symlink_target")" == protected ]]
 
