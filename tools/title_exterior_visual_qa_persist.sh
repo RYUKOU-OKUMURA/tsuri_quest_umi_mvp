@@ -1704,7 +1704,7 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return 0
 	}
 	focus_wait_recorded_pair_retired() {
-		local pid_file="$1" identity_file="$2" pair_status
+		local pid_file="$1" identity_file="$2" allow_owned_after_kill="${3:-0}" owned_after_kill_marker="${4:-}" pair_status
 		for _focus_retire_attempt in $(seq 1 160); do
 			focus_classify_recorded_pair "$pid_file" "$identity_file"
 			pair_status=$?
@@ -1716,7 +1716,14 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 						wait "$focus_pair_pid" 2>/dev/null || true
 					fi
 					;;
-				owned) return 1;;
+				owned)
+					if [[ "$allow_owned_after_kill" != "1" ]]; then
+						return 1
+					fi
+					if [[ -n "$owned_after_kill_marker" && ! -e "$owned_after_kill_marker" && ! -L "$owned_after_kill_marker" ]]; then
+						create_owned_fixture_file "$owned_after_kill_marker" "owned-after-kill" || return 1
+					fi
+					;;
 				*) return 1;;
 			esac
 			sleep 0.05
@@ -2290,6 +2297,10 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	focus_target_registration_force_failure=0
 	focus_target_registration_force_child_pair_failure=0
 	focus_target_registration_force_holder_failure=0
+	focus_target_registration_owned_after_kill_marker=""
+	focus_target_registration_child_kill_count=0
+	focus_target_registration_defer_child_kill=0
+	focus_target_registration_child_kill_sender_pid=""
 	focus_registration_holder_start=""
 	focus_registration_holder_group=""
 	focus_registration_holder_used_kill=0
@@ -2471,8 +2482,18 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 					focus_classify_recorded_pair "$pid_file" "$identity_file"
 					pair_status=$?
 					[[ "$pair_status" == "0" && "$focus_pair_state" == "owned" ]] || return 1
-					kill -KILL "$focus_pair_pid" 2>/dev/null || return 1
-					focus_wait_recorded_pair_retired "$pid_file" "$identity_file" || return 1
+					focus_target_registration_child_kill_count=$((focus_target_registration_child_kill_count + 1))
+					if [[ "$focus_target_registration_defer_child_kill" == "1" ]]; then
+						(sleep 0.2; kill -KILL "$focus_pair_pid" 2>/dev/null) &
+						focus_target_registration_child_kill_sender_pid=$!
+					else
+						kill -KILL "$focus_pair_pid" 2>/dev/null || return 1
+					fi
+					focus_wait_recorded_pair_retired "$pid_file" "$identity_file" 1 "$focus_target_registration_owned_after_kill_marker" || return 1
+					if [[ -n "$focus_target_registration_child_kill_sender_pid" ]]; then
+						wait "$focus_target_registration_child_kill_sender_pid" 2>/dev/null || return 1
+						focus_target_registration_child_kill_sender_pid=""
+					fi
 				else
 					focus_signal_recorded_identity "$identity_file" || return 1
 				fi
@@ -2518,6 +2539,10 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 				focus_retire_registration_child_pair
 				child_status=$?
 			fi
+			if [[ -n "$focus_target_registration_child_kill_sender_pid" ]]; then
+				wait "$focus_target_registration_child_kill_sender_pid" 2>/dev/null || cleanup_status=1
+				focus_target_registration_child_kill_sender_pid=""
+			fi
 			if [[ "$holder_status" != "0" || "$child_status" != "0" ]]; then
 				cleanup_status=1
 			else
@@ -2558,11 +2583,11 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		# Every targeted case uses this same post-process teardown. It is safe to
 		# remove a case directory only after its recorded process pairs and
 		# handoff/lease/log resources have been identity-checked and retired.
-		for case_key in pending-invalid zombie reparent registration-before-signal registration-failure-zombie registration-failure-reparent registration-failure-child-prep registration-failure-holder-fallback registration-failure-child-zombie record-pair pgid tristate normal-success double-signal cleanup-entry-signal forced-failure cleanup-failure-preserve; do
+		for case_key in pending-invalid zombie reparent registration-before-signal registration-failure-zombie registration-failure-reparent registration-failure-child-prep registration-failure-holder-fallback registration-failure-child-zombie registration-failure-child-kill-race record-pair pgid tristate normal-success double-signal cleanup-entry-signal forced-failure cleanup-failure-preserve; do
 			if [[ -d "$outer_identity_focus_root/$case_key" && ! -L "$outer_identity_focus_root/$case_key" ]]; then
 				focus_cleanup_case_recorded_processes "$case_key" || cleanup_status=1
 				case "$case_key" in
-					pending-invalid|zombie|reparent|registration-before-signal|registration-failure-zombie|registration-failure-reparent|registration-failure-child-prep|registration-failure-holder-fallback|registration-failure-child-zombie|record-pair|pgid|tristate|double-signal|cleanup-entry-signal|forced-failure|cleanup-failure-preserve)
+					pending-invalid|zombie|reparent|registration-before-signal|registration-failure-zombie|registration-failure-reparent|registration-failure-child-prep|registration-failure-holder-fallback|registration-failure-child-zombie|registration-failure-child-kill-race|record-pair|pgid|tristate|double-signal|cleanup-entry-signal|forced-failure|cleanup-failure-preserve)
 						focus_cleanup_case_handoff "$case_key" 1 || cleanup_status=1
 						;;
 					*)
@@ -2576,6 +2601,13 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		# log retirement failed. Deleting it is authorized only after every
 		# identity-bound cleanup above has succeeded; this keeps the recovery
 		# records available for the sticky rc125 path.
+		if [[ "$cleanup_status" == "0" && -n "$focus_target_registration_owned_after_kill_marker" ]]; then
+			if [[ "$focus_target_registration_child_kill_count" != "1" || ! -f "$focus_target_registration_owned_after_kill_marker" || -L "$focus_target_registration_owned_after_kill_marker" || "$(<"$focus_target_registration_owned_after_kill_marker")" != "owned-after-kill" ]]; then
+				cleanup_status=1
+			else
+				echo "B1e registration child-kill-count=$focus_target_registration_child_kill_count owned-after-kill=1" >&2
+			fi
+		fi
 		if [[ "$cleanup_status" == "0" ]]; then
 			if [[ -d "$outer_identity_focus_root" && ! -L "$outer_identity_focus_root" ]]; then
 				if validate_owned_fixture_root "$outer_identity_focus_root"; then
@@ -2992,7 +3024,7 @@ child_path.write_text(str(child_pid) + "\n", encoding="utf-8")
 def stop_holder(_signum, _frame):
     if reparent_mode == "1":
         os._exit(0)
-    if reparent_mode == "2":
+    if reparent_mode in {"2", "3"}:
         return
     try:
         os.kill(child_pid, signal.SIGTERM)
@@ -3032,6 +3064,10 @@ PY
 		case "$failure_kind" in
 			child-prep) focus_target_registration_force_child_pair_failure=1;;
 			holder-fallback) focus_target_registration_force_holder_failure=1;;
+			child-kill-race)
+				focus_target_registration_owned_after_kill_marker="$case_dir/child.owned-after-kill"
+				focus_target_registration_defer_child_kill=1
+				;;
 			child-zombie|none) ;;
 			*) return 1;;
 		esac
@@ -3134,6 +3170,7 @@ PY
 			registration-failure-child-prep) focus_targeted_registration_failure_case registration-failure-child-prep 0 child-prep;;
 			registration-failure-holder-fallback) focus_targeted_registration_failure_case registration-failure-holder-fallback 0 holder-fallback;;
 			registration-failure-child-zombie) focus_targeted_registration_failure_case registration-failure-child-zombie 2 child-zombie;;
+			registration-failure-child-kill-race) focus_targeted_registration_failure_case registration-failure-child-kill-race 3 child-kill-race;;
 			record-pair) focus_targeted_record_pair_case;;
 			pgid) focus_targeted_pgid_case;;
 			tristate) focus_targeted_tristate_case;;
