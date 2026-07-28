@@ -539,8 +539,15 @@ def _verified_group_members(
     ]
 
 
-def _signal_saved_process(identity: dict[str, str], signum: int) -> None:
+def _signal_saved_process(
+    identity: dict[str, str],
+    signum: int,
+    signaled_keys: set[tuple[int, str]] | None = None,
+) -> bool:
     process_id = int(identity["pid"])
+    identity_key = (process_id, identity["start"])
+    if signaled_keys is not None and identity_key in signaled_keys:
+        return False
     pidfd: int | None = None
     if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
         try:
@@ -560,9 +567,12 @@ def _signal_saved_process(identity: dict[str, str], signum: int) -> None:
             else:
                 os.kill(process_id, signum)
         except ProcessLookupError:
-            return
+            return False
         except PermissionError as error:
             raise OwnerLeaseError("saved child process could not be signaled") from error
+        if signaled_keys is not None:
+            signaled_keys.add(identity_key)
+        return True
     finally:
         if pidfd is not None:
             os.close(pidfd)
@@ -573,9 +583,10 @@ def _signal_saved_group_members(
     saved_members: list[dict[str, str]],
     saved_identity: dict[str, str],
     signum: int,
+    signaled_keys: set[tuple[int, str]] | None = None,
 ) -> None:
     for identity in _verified_group_members(process_group_id, saved_members, saved_identity):
-        _signal_saved_process(identity, signum)
+        _signal_saved_process(identity, signum, signaled_keys)
 
 
 def _saved_group_is_empty(
@@ -605,7 +616,11 @@ def _signal_one_lease_holder(
     lease_configuration: tuple[str, str],
     holder: OwnerLeaseHolder,
     signum: int,
+    signaled_keys: set[tuple[int, str]] | None = None,
 ) -> bool:
+    identity_key = (holder.pid, holder.start)
+    if signaled_keys is not None and identity_key in signaled_keys:
+        return False
     pidfd: int | None = None
     if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
         try:
@@ -628,16 +643,22 @@ def _signal_one_lease_holder(
             return False
         except PermissionError as error:
             raise OwnerLeaseError("owned lease holder could not be signaled") from error
+        if signaled_keys is not None:
+            signaled_keys.add(identity_key)
         return True
     finally:
         if pidfd is not None:
             os.close(pidfd)
 
 
-def _signal_lease_holders(lease_configuration: tuple[str, str], signum: int) -> list[OwnerLeaseHolder]:
+def _signal_lease_holders(
+    lease_configuration: tuple[str, str],
+    signum: int,
+    signaled_keys: set[tuple[int, str]] | None = None,
+) -> list[OwnerLeaseHolder]:
     holders = _lease_holders_except_runner(lease_configuration)
     for holder in holders:
-        _signal_one_lease_holder(lease_configuration, holder, signum)
+        _signal_one_lease_holder(lease_configuration, holder, signum, signaled_keys)
     return holders
 
 
@@ -666,7 +687,11 @@ def _signal_one_secondary_holder(
     secondary_configuration: tuple[str, str],
     holder: OwnerLeaseHolder,
     signum: int,
+    signaled_keys: set[tuple[int, str]] | None = None,
 ) -> bool:
+    identity_key = (holder.pid, holder.start)
+    if signaled_keys is not None and identity_key in signaled_keys:
+        return False
     pidfd: int | None = None
     if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
         try:
@@ -689,6 +714,8 @@ def _signal_one_secondary_holder(
             return False
         except PermissionError as error:
             raise OwnerLeaseError("stdio lease holder could not be signaled") from error
+        if signaled_keys is not None:
+            signaled_keys.add(identity_key)
         return True
     finally:
         if pidfd is not None:
@@ -698,10 +725,11 @@ def _signal_one_secondary_holder(
 def _signal_secondary_holders(
     secondary_configuration: tuple[str, str],
     signum: int,
+    signaled_keys: set[tuple[int, str]] | None = None,
 ) -> list[OwnerLeaseHolder]:
     holders = _secondary_holders_except_runner(secondary_configuration)
     for holder in holders:
-        _signal_one_secondary_holder(secondary_configuration, holder, signum)
+        _signal_one_secondary_holder(secondary_configuration, holder, signum, signaled_keys)
     return holders
 
 
@@ -771,22 +799,28 @@ def terminate_process_group(
         and not secondary_holders
     ):
         return True
-    _signal_saved_group_members(process_group_id, saved_members, saved_identity, signal.SIGTERM)
+    term_signaled_keys: set[tuple[int, str]] = set()
+    _signal_saved_group_members(
+        process_group_id, saved_members, saved_identity, signal.SIGTERM, term_signaled_keys
+    )
     if lease_configuration is not None:
-        _signal_lease_holders(lease_configuration, signal.SIGTERM)
+        _signal_lease_holders(lease_configuration, signal.SIGTERM, term_signaled_keys)
     if secondary_configuration is not None:
-        _signal_secondary_holders(secondary_configuration, signal.SIGTERM)
+        _signal_secondary_holders(secondary_configuration, signal.SIGTERM, term_signaled_keys)
     if (
         _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
         and (lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds))
         and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
     ):
         return True
-    _signal_saved_group_members(process_group_id, saved_members, saved_identity, signal.SIGKILL)
+    kill_signaled_keys: set[tuple[int, str]] = set()
+    _signal_saved_group_members(
+        process_group_id, saved_members, saved_identity, signal.SIGKILL, kill_signaled_keys
+    )
     if lease_configuration is not None:
-        _signal_lease_holders(lease_configuration, signal.SIGKILL)
+        _signal_lease_holders(lease_configuration, signal.SIGKILL, kill_signaled_keys)
     if secondary_configuration is not None:
-        _signal_secondary_holders(secondary_configuration, signal.SIGKILL)
+        _signal_secondary_holders(secondary_configuration, signal.SIGKILL, kill_signaled_keys)
     return (
         _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
         and (lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds))

@@ -3,6 +3,69 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 
+run_duplicate_signal_focus() {
+    local focus_root focus_lease focus_log focus_count focus_script lease_identity focus_status
+    focus_root="$(mktemp -d /private/tmp/tsuri_title_lease_duplicate_signal.XXXXXX)"
+    focus_lease="$focus_root/owner.lease"
+    focus_log="$focus_root/runner.log"
+    focus_count="$focus_root/term.count"
+    focus_script="$focus_root/child.py"
+    trap 'find "$focus_root" -depth -delete 2>/dev/null || true' EXIT
+    lease_identity="$(python3 - "$focus_lease" <<'PY'
+import os
+import stat
+import sys
+
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    value = os.fstat(fd)
+    assert value.st_uid == os.getuid() and stat.S_ISREG(value.st_mode)
+    print(f"{value.st_dev}:{value.st_ino}")
+finally:
+    os.close(fd)
+PY
+    )"
+    cat >"$focus_script" <<'PY'
+import os
+import signal
+import time
+from pathlib import Path
+
+count_path = Path(os.environ["TSURI_DUPLICATE_SIGNAL_COUNT"])
+def on_term(_signum, _frame):
+    with count_path.open("a", encoding="utf-8") as stream:
+        stream.write("TERM\n")
+        stream.flush()
+
+signal.signal(signal.SIGTERM, on_term)
+time.sleep(30)
+PY
+    set +e
+    TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$focus_lease" \
+        TSURI_TITLE_GUARD_OWNER_LEASE_ID="$lease_identity" \
+        TSURI_DUPLICATE_SIGNAL_COUNT="$focus_count" \
+        python3 "$ROOT/tools/export_command_runner.py" run \
+        --timeout-seconds 0.2 --term-grace-seconds 0.1 --log "$focus_log" -- \
+        python3 "$focus_script"
+    focus_status=$?
+    set -e
+    [[ "$focus_status" == "124" ]] || return 125
+    [[ -s "$focus_count" ]] || return 125
+    [[ "$(wc -l <"$focus_count" | tr -d ' ')" == "1" ]] || {
+        echo "title_exterior_lease_negative_contract: duplicate TERM signal count was not one" >&2
+        cat "$focus_count" >&2
+        return 125
+    }
+    echo "title_exterior_lease_negative_contract: TERM/KILL identity dedup pass count=1 rc=124"
+    trap - EXIT
+    find "$focus_root" -depth -delete
+}
+
+if [[ "${1:-}" == "--duplicate-signal-focus" ]]; then
+    run_duplicate_signal_focus
+    exit $?
+fi
+
 run_post_spawn_inspection_focus() {
     local post_spawn_root post_spawn_pid_path post_spawn_log post_spawn_script
     local post_spawn_status post_spawn_pid post_spawn_state
