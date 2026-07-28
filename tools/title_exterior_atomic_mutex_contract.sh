@@ -257,6 +257,112 @@ if (
 PY
 }
 
+CONTRACT_GATE_VALUE=""
+CONTRACT_GATE_STATUS=125
+CONTRACT_GATE_CHILD_START=""
+CONTRACT_GATE_CHILD_PARENT=""
+CONTRACT_GATE_CHILD_GROUP=""
+
+contract_report_gate_failure() {
+    local label="$1" child="$2" gate="$3" case_root="$4" reason="$5" status="${6:-125}"
+    printf 'gate-diagnostic: label=%s reason=%s child=%s status=%s gate=%s\n' \
+        "$label" "$reason" "$child" "$status" "$gate" >&2
+    for _log in "$case_root/out" "$case_root/err"; do
+        if [[ -f "$_log" && ! -L "$_log" ]]; then
+            printf '%s:\n' "$_log" >&2
+            /bin/cat "$_log" >&2
+        fi
+    done
+    printf 'gate-namespace:%s:\n' "$case_root" >&2
+    python3 - "$case_root" <<'PY' >&2
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+if not root.is_dir() or root.is_symlink():
+    raise SystemExit(0)
+for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+    current_path = Path(current)
+    dirs[:] = sorted(dirs)
+    files[:] = sorted(files)
+    for name in dirs + files:
+        path = current_path / name
+        try:
+            value = os.lstat(path)
+        except OSError as exc:
+            print(f"{path}\tstat-error:{exc}")
+            continue
+        kind = "d" if stat.S_ISDIR(value.st_mode) else "l" if stat.S_ISLNK(value.st_mode) else "f" if stat.S_ISREG(value.st_mode) else "?"
+        print(f"{path}\t{kind}\t{value.st_dev}:{value.st_ino}\t{value.st_uid}\t{stat.S_IMODE(value.st_mode):04o}\t{value.st_nlink}")
+PY
+}
+
+contract_gate_child_matches() {
+    local child="$1" observed_start observed_parent observed_group
+    observed_start="$(ps -o lstart= -p "$child" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//' || true)"
+    observed_parent="$(ps -o ppid= -p "$child" 2>/dev/null | tr -d ' ' || true)"
+    observed_group="$(ps -o pgid= -p "$child" 2>/dev/null | tr -d ' ' || true)"
+    [[ -n "$observed_start" && "$observed_start" == "$CONTRACT_GATE_CHILD_START" \
+        && "$observed_parent" == "$CONTRACT_GATE_CHILD_PARENT" \
+        && "$observed_group" == "$CONTRACT_GATE_CHILD_GROUP" ]]
+}
+
+contract_wait_for_gate() {
+    local label="$1" child="$2" gate="$3" case_root="$4" wait_try gate_value
+    CONTRACT_GATE_VALUE=""
+    CONTRACT_GATE_STATUS=125
+    CONTRACT_GATE_CHILD_START=""
+    CONTRACT_GATE_CHILD_PARENT=""
+    CONTRACT_GATE_CHILD_GROUP=""
+    if ! record_owned_process CONTRACT_GATE_CHILD "$child"; then
+        contract_report_gate_failure "$label" "$child" "$gate" "$case_root" identity-capture 125
+        return 125
+    fi
+    CONTRACT_GATE_CHILD_START="${CONTRACT_GATE_CHILD_start:-}"
+    CONTRACT_GATE_CHILD_PARENT="${CONTRACT_GATE_CHILD_parent:-}"
+    CONTRACT_GATE_CHILD_GROUP="${CONTRACT_GATE_CHILD_group:-}"
+    if [[ -z "$CONTRACT_GATE_CHILD_START" || -z "$CONTRACT_GATE_CHILD_PARENT" || -z "$CONTRACT_GATE_CHILD_GROUP" ]]; then
+        contract_report_gate_failure "$label" "$child" "$gate" "$case_root" identity-empty 125
+        return 125
+    fi
+    for wait_try in $(seq 1 600); do
+        if [[ -s "$gate" && ! -L "$gate" ]]; then
+            gate_value="$(<"$gate")"
+            if [[ "$gate_value" =~ ^[0-9]+$ ]]; then
+                CONTRACT_GATE_VALUE="$gate_value"
+                return 0
+            fi
+            if contract_gate_child_matches "$child"; then
+                contract_report_gate_failure "$label" "$child" "$gate" "$case_root" malformed-gate 125
+            else
+                contract_report_gate_failure "$label" "$child" "$gate" "$case_root" child-identity-changed 125
+            fi
+            return 125
+        fi
+        if ! contract_gate_child_matches "$child"; then
+            local child_status=125 child_state
+            child_state="$(ps -o stat= -p "$child" 2>/dev/null | awk 'NF {print $1; exit}' || true)"
+            if [[ -z "$child_state" || "$child_state" == Z* ]]; then
+                if wait "$child"; then
+                    child_status=0
+                else
+                    child_status=$?
+                fi
+                CONTRACT_GATE_STATUS="$child_status"
+                contract_report_gate_failure "$label" "$child" "$gate" "$case_root" early-exit "$child_status"
+            else
+                contract_report_gate_failure "$label" "$child" "$gate" "$case_root" child-identity-changed 125
+            fi
+            return 125
+        fi
+        sleep 0.02
+    done
+    contract_report_gate_failure "$label" "$child" "$gate" "$case_root" timeout 125
+    return 125
+}
+
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; then
     source "$ROOT/tools/title_exterior_evidence_lock.sh"
     run_new_root_replacement() {
@@ -330,7 +436,10 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         assert_new_case_gate_layout "$gate_file" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$gate" \
             bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$gate_file" >"$case_root/out" 2>"$case_root/err" &
-        child=$!; for _wait in $(seq 1 600); do [[ -s "$gate" ]] && break; sleep .02; done; helper_rc="$(<"$gate")"; [[ "$helper_rc" =~ ^[0-9]+$ ]] || return 125; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
+        child=$!
+        contract_wait_for_gate barrier-after-temp "$child" "$gate" "$case_root" || return 125
+        helper_rc="$CONTRACT_GATE_VALUE"
+        kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
         temp_inode="$(stat -f '%d:%i' "$temp")"; temp_content="$(<"$temp")"; anchor_inode="$(stat -f '%d:%i' "$anchor")"; anchor_record="$(<"$anchor")"
         [[ "$anchor_record" == $'PENDING\t'* && "$(printf '%s' "$anchor_record" | awk -F '\t' '{print NF}')" == 7 ]] || return 125
         [[ "$(printf '%s' "$anchor_record" | awk -F '\t' '{print $4}')" == "$temp_inode" && "$(printf '%s' "$anchor_record" | awk -F '\t' '{print $5}')" == "$temp_content" && "$(printf '%s' "$anchor_record" | awk -F '\t' '{print $7}')" == 1 ]] || return 125
@@ -351,7 +460,9 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         : >"$gate"; : >"$gate_file"; assert_new_case_gate_layout "$gate" "$case_root"; assert_new_case_gate_layout "$gate_file" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$gate" \
             bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$gate_file" >"$case_root/out" 2>"$case_root/err" &
-        child=$!; for _wait in $(seq 1 200); do [[ -s "$gate" ]] && break; sleep .02; done; helper_rc="$(<"$gate")"; [[ "$helper_rc" =~ ^[0-9]+$ ]] || return 125
+        child=$!
+        contract_wait_for_gate barrier-extra-hardlink "$child" "$gate" "$case_root" || return 125
+        helper_rc="$CONTRACT_GATE_VALUE"
         ln "$temp" "$extra"; unlink "$gate"; wait "$child" 2>/dev/null || cleanup_rc=$?; cleanup_rc="${cleanup_rc:-0}"
         [[ "$cleanup_rc" == 125 && -e "$temp" && -e "$anchor" && -e "$extra" && ! -e "$marker" ]] || return 125
         unlink "$temp"; unlink "$anchor"; unlink "$extra"; unlink "$gate_file"; unlink "$case_root/out"; unlink "$case_root/err"; rmdir "$case_root"
@@ -366,8 +477,11 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         assert_new_case_gate_layout "$temp_gate" "$case_root"; assert_new_case_gate_layout "$gate" "$case_root"; assert_new_case_gate_layout "$gate_file" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$temp_gate" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_RETIRE_GATE="$gate" \
             bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$gate_file" >"$case_root/out" 2>"$case_root/err" &
-        child=$!; for _wait in $(seq 1 200); do [[ -s "$temp_gate" ]] && break; sleep .02; done; [[ -s "$temp_gate" ]] || return 125; unlink "$temp_gate"
-        for _wait in $(seq 1 200); do [[ -s "$gate" ]] && break; sleep .02; done; helper_pid="$(<"$gate")"; [[ "$helper_pid" =~ ^[0-9]+$ ]] || return 125
+        child=$!
+        contract_wait_for_gate barrier-retire-after-temp "$child" "$temp_gate" "$case_root" || return 125
+        unlink "$temp_gate"
+        contract_wait_for_gate barrier-retire-before-retire "$child" "$gate" "$case_root" || return 125
+        helper_pid="$CONTRACT_GATE_VALUE"
         kill -TERM "$helper_pid"; wait "$child" 2>/dev/null || wait_rc=$?; wait_rc="${wait_rc:-0}"
         [[ "$wait_rc" == 143 && -e "$marker" && ! -e "$temp" && ! -e "$anchor" ]] || return 125
         unlink "$marker"; unlink "$gate"; unlink "$gate_file"; unlink "$case_root/out"; unlink "$case_root/err"; rmdir "$case_root"

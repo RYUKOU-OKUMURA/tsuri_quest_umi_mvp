@@ -201,11 +201,13 @@ def _wait_acquire_gate(env_name: str) -> None:
     ):
         raise LockBoundaryError("atomic acquire gate is not an owned fixture file")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
     parent_fd = -1
     gate_fd = -1
     try:
-        parent_fd = os.open(fixture_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
-        gate_fd = os.open(gate.name, os.O_RDWR | nofollow, dir_fd=parent_fd)
+        parent_fd = os.open(fixture_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | nonblock | cloexec)
+        gate_fd = os.open(gate.name, os.O_RDWR | nofollow | nonblock | cloexec, dir_fd=parent_fd)
         gate_stat = os.fstat(gate_fd)
         path_stat = os.stat(gate.name, dir_fd=parent_fd, follow_symlinks=False)
         if (
