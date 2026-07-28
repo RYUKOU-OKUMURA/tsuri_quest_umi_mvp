@@ -452,11 +452,17 @@ collect_managed_descendants() {
 }
 
 collect_managed_late_descendants() {
-	local pid group
+	local pid group current_shell_group
 	local -a groups=()
 	[[ -n "$managed_child_pid" ]] || return 0
+	# export_command_runner starts the actual command in a new session, but the
+	# runner supervisor itself inherits this wrapper's PGID. Never scan that
+	# shared group: it contains the wrapper and parallel sibling runs, not owned
+	# late descendants. The command/session PGIDs saved below remain eligible.
+	current_shell_group="$(process_group_id "$$")"
 	for group in "$managed_child_group" "${managed_snapshot_pgids[@]}"; do
 		[[ "$group" =~ ^[0-9]+$ ]] || continue
+		[[ -n "$current_shell_group" && "$group" == "$current_shell_group" ]] && continue
 		case " ${groups[*]-} " in *" $group "*) continue;; esac
 		groups+=("$group")
 		while read -r pid; do
