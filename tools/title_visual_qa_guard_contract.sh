@@ -1898,6 +1898,10 @@ run_pending_wait_focus_case() {
   kill -s "$signal_name" "$guard_pid"; kill -s "$signal_name" "$guard_pid" 2>/dev/null || true; kill -s "$signal_name" "$guard_pid" 2>/dev/null || true
   for _attempt in {1..100}; do [[ -f "$marker" ]] && break; sleep 0.02; done
   if [[ ! -f "$marker" ]] || ! create_hook_entry "$hook_dir" wait.release; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
+  for _attempt in {1..100}; do [[ -f "$ready" && -s "$pid_path" ]] && break; sleep 0.02; done
+  if [[ ! -f "$ready" || ! -s "$pid_path" ]] || ! register_guard_tree "$guard_pid" "$pid_path"; then
+    cat "$log_path" >&2 || true; terminate_test_pids || true; exit 125
+  fi
   if wait "$guard_pid"; then status=0; else status=$?; fi
   if [[ "$status" -ne "$expected_status" ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
   local registry_status=0
@@ -1928,6 +1932,7 @@ run_term_late_focus_case() {
   guard_pid=$!; if ! register_test_pid "$guard_pid"; then exit 125; fi
   for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
   if [[ ! -f "$barrier_ready" ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
+  if ! refresh_test_pid_command 0 || ! test_pid_matches 0; then terminate_test_pids || true; exit 125; fi
   kill -s TERM "$guard_pid"; kill -s TERM "$guard_pid" 2>/dev/null || true; kill -s TERM "$guard_pid" 2>/dev/null || true
   for _attempt in {1..100}; do [[ -f "$marker" ]] && break; sleep 0.02; done
   if [[ ! -f "$marker" ]] || ! create_hook_entry "$hook_dir" spawn.release; then terminate_test_pids || true; exit 1; fi
