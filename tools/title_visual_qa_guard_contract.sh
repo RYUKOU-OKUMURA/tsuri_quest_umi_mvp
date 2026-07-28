@@ -256,7 +256,7 @@ registry_commit_barrier_wait() {
 
 register_test_pid() {
   local process_id="$1"
-  local start_identity command parent_pid process_group pending_code existing_index
+  local start_identity command parent_pid process_group pending_code existing_index identity_attempt
   local settled_start settled_command settled_parent settled_group
   for existing_index in "${!ACTIVE_TEST_PIDS[@]}"; do
     if [[ "${ACTIVE_TEST_PIDS[$existing_index]}" == "$process_id" ]]; then
@@ -267,26 +267,32 @@ register_test_pid() {
     fi
   done
   REGISTRY_COMMIT_IN_PROGRESS=1
-  start_identity="$(process_start_identity "$process_id" 2>/dev/null || true)"
-  command="$(process_command "$process_id" 2>/dev/null || true)"
-  parent_pid="$(process_parent_pid "$process_id" 2>/dev/null || true)"
-  process_group="$(process_group_id "$process_id" 2>/dev/null || true)"
-  sleep 0.02
-  settled_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
-  settled_command="$(process_command "$process_id" 2>/dev/null || true)"
-  settled_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
-  settled_group="$(process_group_id "$process_id" 2>/dev/null || true)"
-  if [[ -n "$settled_start" && -n "$settled_command" && "$settled_parent" == "$parent_pid" && "$settled_group" == "$process_group" && "$settled_start" == "$start_identity" ]]; then
-    start_identity="$settled_start"
-    command="$settled_command"
-    parent_pid="$settled_parent"
-    process_group="$settled_group"
-  else
-    start_identity=""
-    command=""
-    parent_pid=""
-    process_group=""
-  fi
+  start_identity=""
+  command=""
+  parent_pid=""
+  process_group=""
+  for (( identity_attempt = 0; identity_attempt < 100; identity_attempt += 1 )); do
+    local first_start first_command first_parent first_group
+    first_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
+    first_command="$(process_command "$process_id" 2>/dev/null || true)"
+    first_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+    first_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+    if [[ -n "$first_start" && -n "$first_command" && -n "$first_parent" && -n "$first_group" ]]; then
+      sleep 0.02
+      settled_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
+      settled_command="$(process_command "$process_id" 2>/dev/null || true)"
+      settled_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
+      settled_group="$(process_group_id "$process_id" 2>/dev/null || true)"
+      if [[ -n "$settled_start" && -n "$settled_command" && "$settled_parent" == "$first_parent" && "$settled_group" == "$first_group" && "$settled_start" == "$first_start" ]]; then
+        start_identity="$settled_start"
+        command="$settled_command"
+        parent_pid="$settled_parent"
+        process_group="$settled_group"
+        break
+      fi
+    fi
+    sleep 0.02
+  done
   if [[ -z "$start_identity" || -z "$command" || -z "$parent_pid" || -z "$process_group" ]]; then
     UNTRACKED_TEST_PID="$process_id"
     REGISTRY_COMMIT_IN_PROGRESS=0

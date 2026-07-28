@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -18,6 +19,45 @@ TIMEOUT_EXIT_CODE = 124
 PROCESS_GROUP_CLEANUP_EXIT_CODE = 125
 DEFAULT_TERM_GRACE_SECONDS = 1.0
 HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+OWNER_LEASE_PATH_ENV = "TSURI_TITLE_GUARD_OWNER_LEASE_PATH"
+OWNER_LEASE_ID_ENV = "TSURI_TITLE_GUARD_OWNER_LEASE_ID"
+OWNER_LEASE_FD = 9
+
+
+class OwnerLeaseError(ValueError):
+    """The guard's run-owned lease cannot be safely inherited."""
+
+
+def open_owner_lease() -> int | None:
+    lease_path = os.environ.get(OWNER_LEASE_PATH_ENV)
+    expected_identity = os.environ.get(OWNER_LEASE_ID_ENV)
+    if lease_path is None and expected_identity is None:
+        return None
+    if not lease_path or not os.path.isabs(lease_path) or not expected_identity:
+        raise OwnerLeaseError("owned lease path/identity contract is invalid")
+    try:
+        expected = tuple(int(part) for part in expected_identity.split(":", 1))
+        if len(expected) != 2:
+            raise ValueError
+        path_stat = os.stat(lease_path, follow_symlinks=False)
+        if path_stat.st_uid != os.getuid() or not stat.S_ISREG(path_stat.st_mode):
+            raise OwnerLeaseError("owned lease path owner/type is invalid")
+        if (path_stat.st_dev, path_stat.st_ino) != expected:
+            raise OwnerLeaseError("owned lease path identity changed")
+        opened_fd = os.open(lease_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd_stat = os.fstat(opened_fd)
+        if fd_stat.st_uid != os.getuid() or not stat.S_ISREG(fd_stat.st_mode):
+            raise OwnerLeaseError("owned lease fd owner/type is invalid")
+        if (fd_stat.st_dev, fd_stat.st_ino) != expected:
+            raise OwnerLeaseError("owned lease fd identity changed")
+        os.dup2(opened_fd, OWNER_LEASE_FD)
+        if opened_fd != OWNER_LEASE_FD:
+            os.close(opened_fd)
+        return OWNER_LEASE_FD
+    except OwnerLeaseError:
+        raise
+    except (OSError, ValueError) as error:
+        raise OwnerLeaseError(f"owned lease cannot be opened safely: {error}") from error
 
 
 class CommandInterrupted(BaseException):
@@ -116,6 +156,7 @@ def run_command(
     if not command:
         raise ValueError("command must not be empty")
 
+    owner_lease_fd = open_owner_lease()
     process: subprocess.Popen[bytes] | None = None
     previous_handlers: dict[int, signal.Handlers] = {}
 
@@ -128,12 +169,14 @@ def run_command(
                 previous_handlers[signum] = signal.getsignal(signum)
                 signal.signal(signum, handle_signal)
             try:
-                process = subprocess.Popen(
-                    command,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
+                popen_options = {
+                    "stdout": log_file,
+                    "stderr": subprocess.STDOUT,
+                    "start_new_session": True,
+                }
+                if owner_lease_fd is not None:
+                    popen_options["pass_fds"] = (owner_lease_fd,)
+                process = subprocess.Popen(command, **popen_options)
                 try:
                     return_code = process.wait(timeout=timeout_seconds)
                 except subprocess.TimeoutExpired:
@@ -222,6 +265,9 @@ def main(argv: list[str] | None = None) -> int:
         if command and command[0] == "--":
             command = command[1:]
         return run_command(command, timeout_seconds, grace_seconds, arguments.log, arguments.echo)
+    except OwnerLeaseError as error:
+        print(f"export_command_runner: {error}", file=sys.stderr)
+        return PROCESS_GROUP_CLEANUP_EXIT_CODE
     except (OSError, ValueError) as error:
         print(f"export_command_runner: {error}", file=sys.stderr)
         return 2

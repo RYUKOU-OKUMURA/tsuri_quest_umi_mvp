@@ -17,6 +17,7 @@ TEST_LIVENESS_NEGATIVE="${TSURI_TITLE_GUARD_TEST_LIVENESS_NEGATIVE:-}"
 TEST_FORCE_DESCENDANT_NONCONVERGENCE="${TSURI_TITLE_GUARD_TEST_FORCE_DESCENDANT_NONCONVERGENCE:-0}"
 TEST_FORCE_DESCENDANT_NONCONVERGENCE_USED=0
 TEST_BARRIER_WAIT_ATTEMPTS=1500
+TEST_WAIT_BARRIER_DONE=0
 
 if [[ "$RUN_PREFIX" != tsuri_title_* || "$RUN_PREFIX" == *[!A-Za-z0-9_-]* ]]; then
   echo "TSURI_TITLE_GUARD_RUN_PREFIXはtsuri_title_で始まる英数字・_・-だけを受け付けます。" >&2
@@ -49,7 +50,10 @@ fi
 
 RUN_ROOT=""
 RUN_ROOT_ID=""
-RUN_OWNER_TOKEN=""
+OWNER_LEASE_PATH=""
+OWNER_LEASE_ID=""
+OWNER_CONTROL_LEASE_PATH=""
+OWNER_CONTROL_LEASE_ID=""
 SYMLINK_PATH=""
 SYMLINK_PATH_ID=""
 SYMLINK_BOOTSTRAP_ID=""
@@ -64,6 +68,7 @@ ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES=()
 ACTIVE_RUNNER_DESCENDANT_COMMANDS=()
 ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS=()
 ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS=()
+ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED=()
 RUNNER_SPAWN_IN_PROGRESS=0
 RUNNER_WAIT_IN_PROGRESS=0
 RUNNER_WAIT_COMPLETED=0
@@ -388,6 +393,7 @@ clear_active_runner_descendants() {
   ACTIVE_RUNNER_DESCENDANT_COMMANDS=()
   ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS=()
   ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS=()
+  ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED=()
 }
 
 active_runner_descendant_index() {
@@ -505,6 +511,7 @@ active_runner_descendant_parent_live() {
 record_active_runner_descendant() {
   local process_id="$1"
   local expected_parent="$2"
+  local lease_derived="${3:-0}"
   local start_identity command parent_pid process_group process_state_value existing_index identity_attempt
   local settled_start settled_command settled_parent settled_group
   if [[ -z "$process_id" || -z "$expected_parent" ]]; then
@@ -609,6 +616,7 @@ record_active_runner_descendant() {
         ACTIVE_RUNNER_DESCENDANT_COMMANDS+=("$command")
         ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS+=("$expected_parent")
         ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS+=("$process_group")
+        ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED+=("$lease_derived")
         return 0
       fi
     fi
@@ -619,6 +627,7 @@ record_active_runner_descendant() {
   ACTIVE_RUNNER_DESCENDANT_COMMANDS+=("$command")
   ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS+=("$parent_pid")
   ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS+=("$process_group")
+  ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED+=("$lease_derived")
   return 0
 }
 
@@ -653,7 +662,7 @@ discover_all_active_runner_descendants() {
     TEST_FORCE_DESCENDANT_NONCONVERGENCE_USED=1
   fi
   for (( attempt = 0; attempt < 100; attempt += 1 )); do
-    if ! discover_owner_token_processes; then
+    if ! discover_owned_lease_processes; then
       return 125
     fi
     if ! discover_active_runner_descendants "$ACTIVE_RUNNER_PID"; then
@@ -697,7 +706,7 @@ discover_all_active_runner_descendants() {
 
 refresh_active_runner_descendants_once() {
   local index parent_pid initial_count
-  if ! discover_owner_token_processes; then
+  if ! discover_owned_lease_processes; then
     return 125
   fi
   if ! discover_active_runner_descendants "$ACTIVE_RUNNER_PID"; then
@@ -731,6 +740,9 @@ terminate_active_runner_descendants() {
       if [[ "$process_liveness" == "gone" || "$process_liveness" == "zombie" ]]; then
         continue
       fi
+      if [[ "${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]:-0}" == "1" ]] && ! verify_owned_lease_process "$process_id"; then
+        return 125
+      fi
       if ! active_runner_descendant_matches "$index"; then
         echo "runner descendantのstart identity/command/PPID/PGID照合に失敗したためsignalを拒否しました: $process_id" >&2
         return 125
@@ -744,6 +756,9 @@ terminate_active_runner_descendants() {
     fi
   done
   for (( attempt = 0; attempt < REAP_WAIT_ATTEMPTS; attempt += 1 )); do
+    if ! refresh_active_runner_descendants_once; then
+      return 125
+    fi
     remaining=0
     for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
       process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
@@ -773,6 +788,9 @@ terminate_active_runner_descendants() {
   for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
     process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
     if kill -0 "$process_id" 2>/dev/null; then
+      if [[ "${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]:-0}" == "1" ]] && ! verify_owned_lease_process "$process_id"; then
+        return 125
+      fi
       if ! active_runner_descendant_matches "$index"; then
         echo "runner descendantのKILL前identity照合に失敗しました: $process_id" >&2
         return 125
@@ -786,6 +804,9 @@ terminate_active_runner_descendants() {
     fi
   done
   for (( attempt = 0; attempt < REAP_WAIT_ATTEMPTS; attempt += 1 )); do
+    if ! refresh_active_runner_descendants_once; then
+      return 125
+    fi
     remaining=0
     for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
       process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
@@ -869,9 +890,45 @@ process_liveness_state() {
 
 OWNER_SCAN_TICK=0
 
-discover_owner_token_processes() {
-  local owner_pids pid parent_pid
-  if [[ -z "$RUN_OWNER_TOKEN" ]]; then
+verify_owned_lease_process() {
+  local process_id="$1"
+  python3 - "$process_id" "$OWNER_LEASE_PATH" "$OWNER_LEASE_ID" <<'PY'
+import os
+import stat
+import subprocess
+import sys
+
+pid, path, identity = sys.argv[1:]
+try:
+    expected = tuple(int(part) for part in identity.split(":", 1))
+    value = os.stat(path, follow_symlinks=False)
+    if value.st_uid != os.getuid() or not stat.S_ISREG(value.st_mode) or (value.st_dev, value.st_ino) != expected:
+        raise SystemExit(1)
+    if sys.platform.startswith("linux"):
+        fd_path = f"/proc/{pid}/fd/9"
+        if os.readlink(fd_path) != path:
+            raise SystemExit(1)
+        fd_stat = os.stat(fd_path, follow_symlinks=True)
+        if fd_stat.st_uid != os.getuid() or not stat.S_ISREG(fd_stat.st_mode) or (fd_stat.st_dev, fd_stat.st_ino) != expected:
+            raise SystemExit(1)
+    elif sys.platform == "darwin":
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-n", "-l", "-F", "pufDitn", "-p", pid, "-d", "9", "--", path],
+            check=False, capture_output=True, text=True, timeout=1.0,
+        )
+        fields = {line[0]: line[1:] for line in result.stdout.splitlines() if line}
+        if result.returncode != 0 or fields.get("p") != pid or fields.get("u") != str(os.getuid()) or fields.get("t") != "REG" or fields.get("f", "").rstrip("rwu") != "9" or fields.get("i") != str(expected[1]) or fields.get("n") != path:
+            raise SystemExit(1)
+    else:
+        raise SystemExit(1)
+except (OSError, ValueError, subprocess.SubprocessError):
+    raise SystemExit(1)
+PY
+}
+
+discover_owned_lease_processes() {
+  local owner_pids pid parent_pid existing_index
+  if [[ -z "$OWNER_LEASE_PATH" || -L "$OWNER_LEASE_PATH" || ! -f "$OWNER_LEASE_PATH" || -z "$OWNER_LEASE_ID" || -z "$OWNER_CONTROL_LEASE_PATH" || -L "$OWNER_CONTROL_LEASE_PATH" || ! -f "$OWNER_CONTROL_LEASE_PATH" || -z "$OWNER_CONTROL_LEASE_ID" ]]; then
     return 125
   fi
   if (( OWNER_SCAN_TICK % 5 != 0 )); then
@@ -879,61 +936,89 @@ discover_owner_token_processes() {
     return 0
   fi
   OWNER_SCAN_TICK=1
-  if ! owner_pids="$(python3 - "$RUN_OWNER_TOKEN" <<'PY'
-import ctypes
+  if ! owner_pids="$(python3 - "$OWNER_LEASE_PATH" "$OWNER_LEASE_ID" "$OWNER_CONTROL_LEASE_PATH" "$OWNER_CONTROL_LEASE_ID" <<'PY'
+import os
+import stat
 import subprocess
 import sys
 
-token_value = sys.argv[1].encode()
-token = f"TSURI_TITLE_GUARD_OWNER_TOKEN={sys.argv[1]}".encode()
-
-def has_token(pid):
-    if sys.platform.startswith("linux"):
-        try:
-            with open(f"/proc/{pid}/environ", "rb") as environ_file:
-                return token in environ_file.read().split(b"\0")
-        except (FileNotFoundError, PermissionError, OSError):
-            return False
-    if sys.platform == "darwin":
-        libc = ctypes.CDLL(None, use_errno=True)
-        name = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
-        buffer = ctypes.create_string_buffer(262144)
-        size = ctypes.c_size_t(len(buffer))
-        if libc.sysctl(name, 3, ctypes.byref(buffer), ctypes.byref(size), None, 0) != 0:
-            return False
-        raw = buffer.raw[:size.value]
-        return token in raw.split(b"\0") or token_value in raw
-    return False
-
-try:
-    rows = subprocess.check_output(["ps", "-ww", "-Ao", "pid="], text=True)
-except (OSError, subprocess.SubprocessError):
+lease_path, lease_identity, control_path, control_identity = sys.argv[1:]
+def valid(path, identity):
+    expected = tuple(int(part) for part in identity.split(":", 1))
+    value = os.stat(path, follow_symlinks=False)
+    return value.st_uid == os.getuid() and stat.S_ISREG(value.st_mode) and (value.st_dev, value.st_ino) == expected
+if not valid(lease_path, lease_identity) or not valid(control_path, control_identity):
     raise SystemExit(125)
-for line in rows.splitlines():
-    value = line.strip()
-    if value.isdigit() and has_token(int(value)):
-        print(value)
+if sys.platform.startswith("linux"):
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}", follow_symlinks=False).st_uid != os.getuid():
+                continue
+            fd_path = f"/proc/{entry}/fd/9"
+            if os.readlink(fd_path) != lease_path:
+                continue
+            fd_stat = os.stat(fd_path, follow_symlinks=True)
+            if fd_stat.st_uid != os.getuid() or not stat.S_ISREG(fd_stat.st_mode):
+                raise OSError
+            if (fd_stat.st_dev, fd_stat.st_ino) != tuple(int(part) for part in lease_identity.split(":", 1)):
+                raise OSError
+            print(entry)
+        except FileNotFoundError:
+            try: os.kill(int(entry), 0)
+            except ProcessLookupError: continue
+            raise SystemExit(125)
+        except PermissionError:
+            try: os.kill(int(entry), 0)
+            except ProcessLookupError: continue
+            raise SystemExit(125)
+        except OSError:
+            raise SystemExit(125)
+elif sys.platform == "darwin":
+    lsof_path = "/usr/sbin/lsof"
+    control_fd = os.open(control_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        result = subprocess.run([lsof_path, "-n", "-l", "-F", "pufDitn", "--", control_path], check=False, capture_output=True, text=True, timeout=1.0)
+        if result.returncode != 0 or f"p{os.getpid()}" not in result.stdout:
+            raise SystemExit(125)
+        result = subprocess.run([lsof_path, "-n", "-l", "-F", "pufDitn", "--", lease_path], check=False, capture_output=True, text=True, timeout=1.0)
+        if result.returncode not in (0, 1):
+            raise SystemExit(125)
+        fields = {}
+        for line in result.stdout.splitlines():
+            if line: fields[line[0]] = line[1:]
+        if fields.get("u") == str(os.getuid()) and fields.get("t") == "REG" and fields.get("f", "").rstrip("rwu") == "9" and fields.get("i") == lease_identity.split(":", 1)[1] and fields.get("n") == lease_path:
+            print(fields.get("p", ""))
+    finally:
+        os.close(control_fd)
+else:
+    raise SystemExit(125)
 PY
 )"; then
-    echo "owner token継承processのsystem-wide再収集に失敗しました。" >&2
+    echo "owned lease fileの再収集に失敗しました。" >&2
+    return 125
+  fi
+  if ! python3 - "$OWNER_LEASE_PATH" "$OWNER_LEASE_ID" "$OWNER_CONTROL_LEASE_PATH" "$OWNER_CONTROL_LEASE_ID" <<'PY'
+import os, stat, sys
+for path, identity in zip(sys.argv[1::2], sys.argv[2::2]):
+    expected = tuple(int(part) for part in identity.split(":", 1))
+    value = os.stat(path, follow_symlinks=False)
+    if value.st_uid != os.getuid() or not stat.S_ISREG(value.st_mode) or (value.st_dev, value.st_ino) != expected:
+        raise SystemExit(125)
+PY
+  then
+    echo "owned lease scan後のpath identity再確認に失敗しました。" >&2
     return 125
   fi
   while IFS= read -r pid; do
-    if [[ -z "$pid" || "$pid" == "$ACTIVE_RUNNER_PID" || "$pid" == "$$" ]]; then
-      continue
-    fi
+    if [[ -z "$pid" || "$pid" == "$ACTIVE_RUNNER_PID" || "$pid" == "$$" ]]; then continue; fi
     parent_pid="$(process_parent_pid "$pid" 2>/dev/null || true)"
-    if [[ -z "$parent_pid" ]]; then
-      if ! kill -0 "$pid" 2>/dev/null; then
-        continue
-      fi
-      echo "owner token継承processのPPID取得に失敗しました: $pid" >&2
-      return 125
-    fi
-    if ! record_active_runner_descendant "$pid" "$parent_pid"; then
-      echo "owner token継承processのidentity登録に失敗しました: pid=$pid ppid=$parent_pid" >&2
-      return 125
-    fi
+    if [[ -z "$parent_pid" ]]; then return 125; fi
+    if ! record_active_runner_descendant "$pid" "$parent_pid" 1; then return 125; fi
+    if ! verify_owned_lease_process "$pid"; then return 125; fi
+    if ! existing_index="$(active_runner_descendant_index "$pid")" || ! active_runner_descendant_matches "$existing_index"; then return 125; fi
+    ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$existing_index]=1
   done <<<"$owner_pids"
   return 0
 }
@@ -954,7 +1039,7 @@ test_hook_validate() {
     fi
     return 0
   fi
-  if [[ "$TEST_MODE" != "contract" || ( "$TEST_BARRIER_KIND" != "init" && "$TEST_BARRIER_KIND" != "spawn" && "$TEST_BARRIER_KIND" != "identity" && "$TEST_BARRIER_KIND" != "after_wait" && "$TEST_BARRIER_KIND" != "root_created_before_id" && "$TEST_BARRIER_KIND" != "none" ) ]]; then
+  if [[ "$TEST_MODE" != "contract" || ( "$TEST_BARRIER_KIND" != "init" && "$TEST_BARRIER_KIND" != "spawn" && "$TEST_BARRIER_KIND" != "identity" && "$TEST_BARRIER_KIND" != "after_wait" && "$TEST_BARRIER_KIND" != "wait" && "$TEST_BARRIER_KIND" != "root_created_before_id" && "$TEST_BARRIER_KIND" != "none" ) ]]; then
     return 1
   fi
   if [[ -z "$TEST_HOOK_DIR" || ! -d "$TEST_HOOK_DIR" || -L "$TEST_HOOK_DIR" ]]; then
@@ -1424,6 +1509,22 @@ handle_guard_signal() {
   exit "$exit_code"
 }
 
+process_pending_wait_signal() {
+  local pending_signal pending_exit_code
+  if [[ "$RUNNER_WAIT_IN_PROGRESS" != "1" || -z "$PENDING_GUARD_SIGNAL" ]]; then
+    return 0
+  fi
+  pending_signal="$PENDING_GUARD_SIGNAL"
+  pending_exit_code="$PENDING_GUARD_EXIT_CODE"
+  if [[ -z "$pending_exit_code" ]]; then
+    return 125
+  fi
+  PENDING_GUARD_SIGNAL=""
+  PENDING_GUARD_EXIT_CODE=""
+  RUNNER_WAIT_IN_PROGRESS=0
+  handle_guard_signal "$pending_signal" "$pending_exit_code"
+}
+
 trap cleanup_guard EXIT
 trap 'handle_guard_signal HUP 129' HUP
 trap 'handle_guard_signal INT 130' INT
@@ -1443,9 +1544,28 @@ if [[ "$TEST_MODE" == "contract" && "$TEST_BARRIER_KIND" == "root_created_before
   fi
 fi
 RUN_ROOT_ID="$(path_identity "$RUN_ROOT")"
-RUN_OWNER_TOKEN="tsuri_title_guard_owner_${RUN_ROOT##*.}"
-if [[ "$RUN_OWNER_TOKEN" == *[!A-Za-z0-9_-]* || -z "$RUN_OWNER_TOKEN" ]]; then
-  echo "run固有owner tokenの形式が不正です。" >&2
+OWNER_LEASE_PATH="$RUN_ROOT/owner.lease"
+OWNER_CONTROL_LEASE_PATH="$RUN_ROOT/control.lease"
+if ! IFS='|' read -r OWNER_LEASE_ID OWNER_CONTROL_LEASE_ID < <(python3 - "$OWNER_LEASE_PATH" "$OWNER_CONTROL_LEASE_PATH" <<'PY'
+import os, stat, sys
+values = []
+for path in sys.argv[1:]:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        value = os.fstat(fd)
+        if value.st_uid != os.getuid() or not stat.S_ISREG(value.st_mode):
+            raise SystemExit(125)
+        values.append(f"{value.st_dev}:{value.st_ino}")
+    finally:
+        os.close(fd)
+print("|".join(values))
+PY
+); then
+  echo "run固有owned/control leaseの作成に失敗しました。" >&2
+  exit 125
+fi
+if [[ -z "$OWNER_LEASE_ID" || -z "$OWNER_CONTROL_LEASE_ID" ]]; then
+  echo "run固有leaseのidentityを取得できませんでした。" >&2
   exit 125
 fi
 mkdir -p "$RUN_ROOT/logs" "$RUN_ROOT/outputs" "$RUN_ROOT/tmp"
@@ -1529,7 +1649,9 @@ run_bounded() {
   RUNNER_WAIT_COMPLETED_STATUS=0
   clear_active_runner_descendants
   RUNNER_SPAWN_IN_PROGRESS=1
-  TSURI_TITLE_GUARD_OWNER_TOKEN="$RUN_OWNER_TOKEN" python3 "$COMMAND_RUNNER" run \
+  TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$OWNER_LEASE_PATH" \
+  TSURI_TITLE_GUARD_OWNER_LEASE_ID="$OWNER_LEASE_ID" \
+    python3 "$COMMAND_RUNNER" run \
     --timeout-seconds "$COMMAND_TIMEOUT_SECONDS" \
     --term-grace-seconds "$TERM_GRACE_SECONDS" \
     --log "$log_path" -- "$@" &
@@ -1592,7 +1714,15 @@ run_bounded() {
   RUNNER_WAIT_COMPLETED=0
   local wait_refresh_attempt=0
   local runner_liveness
+  if [[ "$TEST_MODE" == "contract" && "$TEST_BARRIER_KIND" == "wait" ]]; then
+    TEST_WAIT_BARRIER_DONE=0
+  fi
   while :; do
+    if ! process_pending_wait_signal; then
+      RUNNER_CLEANUP_FAILED=1
+      RUNNER_WAIT_IN_PROGRESS=0
+      return 125
+    fi
     runner_liveness="$(process_liveness_state "$ACTIVE_RUNNER_PID")"
     case "$runner_liveness" in
       gone|zombie)
@@ -1613,6 +1743,19 @@ run_bounded() {
         fi
         ;;
     esac
+    if [[ "$TEST_MODE" == "contract" && "$TEST_BARRIER_KIND" == "wait" && "$TEST_WAIT_BARRIER_DONE" == "0" ]]; then
+      if ! test_barrier_wait wait; then
+        RUNNER_CLEANUP_FAILED=1
+        RUNNER_WAIT_IN_PROGRESS=0
+        return 125
+      fi
+      TEST_WAIT_BARRIER_DONE=1
+    fi
+    if ! process_pending_wait_signal; then
+      RUNNER_CLEANUP_FAILED=1
+      RUNNER_WAIT_IN_PROGRESS=0
+      return 125
+    fi
     ((wait_refresh_attempt += 1))
     if (( wait_refresh_attempt >= WAIT_REFRESH_ATTEMPTS )); then
       RUNNER_CLEANUP_FAILED=1
