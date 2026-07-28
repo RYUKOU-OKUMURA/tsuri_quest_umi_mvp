@@ -335,7 +335,14 @@ owned_processes_state() {
 }
 
 owned_processes_alive() {
-	owned_processes_state
+  owned_processes_state
+}
+
+pid_is_non_zombie() {
+  local pid="$1" process_state
+  kill -0 "$pid" 2>/dev/null || return 1
+  process_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  [[ -n "$process_state" && "$process_state" != Z* ]]
 }
 
 cleanup_owned_processes() {
@@ -1957,7 +1964,11 @@ unregister_owned_pid "$meta_contract_pid"
   exit 1
 }
 for meta_pid in "$meta_wrapper_pid" "$meta_inner_pid" "$meta_leaf_pid"; do
-  if kill -0 "$meta_pid" 2>/dev/null; then
+  for _attempt in $(seq 1 100); do
+    pid_is_non_zombie "$meta_pid" || break
+    sleep 0.05
+  done
+  if pid_is_non_zombie "$meta_pid"; then
     echo "meta contract left owned PID alive: $meta_pid" >&2
     exit 1
   fi
