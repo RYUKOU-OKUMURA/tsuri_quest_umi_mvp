@@ -248,7 +248,7 @@ def acquire_lock_once(
                         )
                     finally:
                         os.close(token_fd)
-                    if not token_is_ours:
+                    if token_is_ours:
                         os.unlink(token_path.name, dir_fd=parent_fd)
                 except (FileNotFoundError, OSError, UnicodeError):
                     # Keep an entry whose identity can no longer be proven.
