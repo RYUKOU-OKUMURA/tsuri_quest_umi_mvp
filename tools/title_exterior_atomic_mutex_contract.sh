@@ -13,13 +13,41 @@ target_path="$fixture_root/target.txt"
 old_log="$fixture_root/old.log"
 new_log="$fixture_root/new.log"
 new_output="$fixture_root/new-owner.out"
+new_ready="$fixture_root/new-owner-ready"
+new_gate="$fixture_root/new-owner-gate"
 old_pid=""
 new_pid=""
+old_start=""
+old_group=""
+old_parent=""
+old_command=""
+new_start=""
+new_group=""
+new_parent=""
+new_command=""
+terminate_owned() {
+    local pid="$1" start="$2" group="$3" parent="$4" command="$5" current
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    kill -0 "$pid" 2>/dev/null || return 0
+    current="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+    [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" && "$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')" == "$command" ]] || return 125
+    kill -TERM "$pid" 2>/dev/null || true
+    for _wait in $(seq 1 100); do
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 0.02
+    done
+    current="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+    [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" && "$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')" == "$command" ]] || return 125
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    ! kill -0 "$pid" 2>/dev/null
+}
 cleanup() {
     local exit_status="$?"
     trap - EXIT HUP INT TERM
-    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then kill -TERM "$old_pid" 2>/dev/null || true; fi
-    if [[ -n "$new_pid" ]] && kill -0 "$new_pid" 2>/dev/null; then kill -TERM "$new_pid" 2>/dev/null || true; fi
+    set +e
+    [[ -z "$old_pid" ]] || terminate_owned "$old_pid" "$old_start" "$old_group" "$old_parent" "$old_command"
+    [[ -z "$new_pid" ]] || terminate_owned "$new_pid" "$new_start" "$new_group" "$new_parent" "$new_command"
     [[ -d "$fixture_root" && ! -L "$fixture_root" ]] && find "$fixture_root" -depth -delete
     exit "$exit_status"
 }
@@ -52,11 +80,37 @@ python3 "$ROOT/tools/title_exterior_atomic_publish.py" replace \
     --expected-token-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" \
     --critical-gate "$gate" --critical-ready "$ready" >"$old_log" 2>&1 &
 old_pid=$!
+old_start="$(ps -o lstart= -p "$old_pid" | sed 's/^ *//;s/ *$//')"
+old_group="$(ps -o pgid= -p "$old_pid" | tr -d ' ')"
+old_parent="$(ps -o ppid= -p "$old_pid" | tr -d ' ')"
+old_command="$(ps -o command= -p "$old_pid" | sed 's/^ *//;s/ *$//')"
 for _attempt in $(seq 1 100); do [[ -e "$ready" ]] && break; sleep 0.02; done
 [[ -f "$ready" && ! -L "$ready" ]]
 
-( sh -c 'owner=$$; python3 "$1" try-acquire --lock-path "$2" --token-path "$3" --owner-pid "$owner"' sh "$ROOT/tools/title_exterior_atomic_publish.py" "$lock_dir" "$token_path" >"$new_output" 2>"$new_log" ) &
+( sh -c '
+owner=$$
+while :; do
+    output=$(python3 "$1" try-acquire --lock-path "$2" --token-path "$3" --owner-pid "$owner" 2>"$7")
+    status=$?
+    if [ "$status" -eq 0 ]; then
+        printf "%s\n" "$output" >"$4"
+        printf "acquired\n" >"$5"
+        while [ -e "$6" ]; do sleep 0.02; done
+        IFS="$(printf "\t")" read -r pid token inode token_inode <<EOF
+$output
+EOF
+        python3 "$1" release --lock-path "$2" --token-path "$3" --owner-pid "$pid" --expected-pid "$pid" --expected-token "$token" --expected-inode "$inode" --expected-token-inode "$token_inode"
+        exit $?
+    fi
+    [ "$status" -eq 75 ] || exit "$status"
+    sleep 0.02
+done
+' sh "$ROOT/tools/title_exterior_atomic_publish.py" "$lock_dir" "$token_path" "$new_output" "$new_ready" "$new_gate" "$new_log" ) &
 new_pid=$!
+new_start="$(ps -o lstart= -p "$new_pid" | sed 's/^ *//;s/ *$//')"
+new_group="$(ps -o pgid= -p "$new_pid" | tr -d ' ')"
+new_parent="$(ps -o ppid= -p "$new_pid" | tr -d ' ')"
+new_command="$(ps -o command= -p "$new_pid" | sed 's/^ *//;s/ *$//')"
 sleep 0.2
 kill -0 "$new_pid" 2>/dev/null
 [[ ! -s "$new_output" ]]
@@ -65,6 +119,10 @@ unlink "$gate"
 wait "$old_pid"
 old_pid=""
 release_title_exterior_evidence_lock
+for _attempt in $(seq 1 100); do [[ -e "$new_ready" ]] && break; sleep 0.02; done
+[[ -f "$new_ready" && ! -L "$new_ready" ]]
+[[ -s "$new_output" ]]
+unlink "$new_gate"
 wait "$new_pid"
 new_pid=""
 [[ -s "$new_output" ]]

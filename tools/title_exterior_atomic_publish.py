@@ -217,8 +217,6 @@ def _same_identity(
     expected_token_inode: str,
 ) -> None:
     token_fd = -1
-    token_copy = -1
-    lock_copy = -1
     try:
         lock_stat = os.fstat(lock_fd)
         token_fd = os.open(token_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
@@ -231,19 +229,13 @@ def _same_identity(
             raise LockBoundaryError("evidence lock path entry changed before atomic operation")
         if (token_path_stat.st_dev, token_path_stat.st_ino) != (token_stat.st_dev, token_stat.st_ino):
             raise LockBoundaryError("evidence lock token entry changed before atomic operation")
-        lock_copy = os.dup(lock_fd)
-        token_copy = os.dup(token_fd)
-        current_pid = os.fdopen(lock_copy, "r", encoding="utf-8").read().strip()
-        lock_copy = -1
-        current_token = os.fdopen(token_copy, "r", encoding="utf-8").read().strip()
-        token_copy = -1
+        current_pid = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
+        current_token = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
     except (OSError, UnicodeError) as error:
         raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
     finally:
-        if token_copy >= 0:
-            os.close(token_copy)
-        if lock_copy >= 0:
-            os.close(lock_copy)
+        if token_fd >= 0:
+            os.close(token_fd)
     if (
         f"{lock_stat.st_dev}:{lock_stat.st_ino}" != expected_inode
         or f"{token_stat.st_dev}:{token_stat.st_ino}" != expected_token_inode
