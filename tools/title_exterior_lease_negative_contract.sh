@@ -544,9 +544,9 @@ child_script.write_text(
 )
 
 trace = []
-coverage = []
+coverage = {}
 individual = []
-counts = {"wait": 0}
+counts = {"wait": 0, "emergency_requests": 0}
 leader_pid = {"value": None}
 original_reserve = module._reserve_process_identity
 original_killpg = module.os.killpg
@@ -555,6 +555,7 @@ original_reserved_group = module._signal_reserved_group_once
 original_wait_once = module._CleanupCoordinator.wait_once
 original_lease_signal = module._signal_one_lease_holder
 original_secondary_signal = module._signal_one_secondary_holder
+original_emergency = module._emergency_cleanup_reserved_child
 
 def blocked_reservation(process_id, initial_identity):
     leader_pid["value"] = process_id
@@ -566,7 +567,7 @@ def blocked_reservation(process_id, initial_identity):
 
 def traced_killpg(process_group, signum):
     trace.append((process_group, signum))
-    return original_killpg(process_group, signum)
+    raise ProcessLookupError(process_group)
 
 def esrch_getpgid(process_id):
     if process_id == leader_pid["value"]:
@@ -574,16 +575,15 @@ def esrch_getpgid(process_id):
     return original_getpgid(process_id)
 
 def traced_reserved_group(process_group, signum, coordinator=None):
-    if signum == signal.SIGKILL:
-        module.os.getpgid = esrch_getpgid
-        try:
-            result = original_reserved_group(process_group, signum, coordinator)
-        finally:
-            module.os.getpgid = original_getpgid
-    else:
+    module.os.getpgid = esrch_getpgid
+    try:
         result = original_reserved_group(process_group, signum, coordinator)
+    finally:
+        module.os.getpgid = original_getpgid
     if coordinator is not None:
-        coverage.append((signum, set(coordinator.group_covered.get(signum, set()))))
+        coverage.setdefault(signum, []).append(set(coordinator.group_covered.get(signum, set())))
+        duplicate = original_reserved_group(process_group, signum, coordinator)
+        assert duplicate is True, (signum, duplicate)
     return result
 
 def traced_lease_signal(*args, **kwargs):
@@ -606,12 +606,22 @@ def traced_wait_once(self, callback):
     counts["wait"] += 1
     return original_wait_once(self, callback)
 
+def traced_emergency(*args, **kwargs):
+    counts["emergency_requests"] += 1
+    result = original_emergency(*args, **kwargs)
+    if counts["emergency_requests"] == 1:
+        counts["emergency_requests"] += 1
+        duplicate = original_emergency(*args, **kwargs)
+        assert duplicate is True, duplicate
+    return result
+
 module._reserve_process_identity = blocked_reservation
 module.os.killpg = traced_killpg
 module._signal_reserved_group_once = traced_reserved_group
 module._CleanupCoordinator.wait_once = traced_wait_once
 module._signal_one_lease_holder = traced_lease_signal
 module._signal_one_secondary_holder = traced_secondary_signal
+module._emergency_cleanup_reserved_child = traced_emergency
 try:
     result = module.run_command(
         [sys.executable, str(child_script)],
@@ -628,13 +638,15 @@ finally:
     module._CleanupCoordinator.wait_once = original_wait_once
     module._signal_one_lease_holder = original_lease_signal
     module._signal_one_secondary_holder = original_secondary_signal
+    module._emergency_cleanup_reserved_child = original_emergency
 
 assert result == 125, result
 assert [signum for _group, signum in trace] == [signal.SIGTERM, signal.SIGKILL], trace
-assert counts["wait"] == 1, counts
-assert [signum for signum, _pairs in coverage] == [signal.SIGTERM, signal.SIGKILL], coverage
-assert coverage[-1][1], coverage
-assert individual == [], individual
+assert counts == {"wait": 1, "emergency_requests": 2}, counts
+assert set(coverage) == {signal.SIGTERM, signal.SIGKILL}, coverage
+assert all(not pairs for phase_pairs in coverage.values() for pairs in phase_pairs), coverage
+assert len(individual) >= 2, individual
+assert len({(pid, start, signum) for pid, start, signum, _kind in individual}) == len(individual), individual
 assert outer_term.is_file() and not inner_term.exists()
 assert inner_pid.is_file()
 pid = int(inner_pid.read_text(encoding="utf-8"))
@@ -652,7 +664,7 @@ else:
 holders = [holder for holder in module.scan_owner_lease_holders(str(lease_path), lease_identity) if holder.pid != os.getpid()]
 assert holders == holders[:0], holders
 lease_path.unlink()
-print("title_exterior_lease_negative_contract: B3 emergency ESRCH zombie PGID snapshot pass rc=125 TERM/KILL=1 coverage=lease+stdio individual=0 wait=1 residue=0")
+print("title_exterior_lease_negative_contract: B3 emergency ESRCH duplicate-request pass rc=125 TERM/KILL=1 coverage=empty individual_unique=1 emergency_requests=2 wait=1 residue=0")
 PY
     focus_status=$?
     set -e

@@ -1077,7 +1077,9 @@ def _signal_reserved_group_once(
     try:
         os.killpg(process_group_id, signum)
     except ProcessLookupError:
-        ledger.discard(process_group_id)
+        # Keep the phase attempt ledger: an emergency/finally re-entry must
+        # not retry the same numeric PGID after an ESRCH result.  Only the
+        # successful group coverage below is discarded.
         if coordinator is not None:
             coordinator.group_covered.pop(signum, None)
         return False
