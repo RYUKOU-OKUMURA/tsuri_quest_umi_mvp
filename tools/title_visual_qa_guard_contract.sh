@@ -2035,12 +2035,15 @@ run_term_late_focus_case() {
   env -u TSURI_GODOT_HOME GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
     TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" TSURI_TITLE_GUARD_TEST_MODE=contract \
     TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" TSURI_TITLE_GUARD_TEST_BARRIER_KIND=spawn \
-    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 \
-    TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" \
+    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=35 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 \
+    TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_STATIC_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" \
     TSURI_TITLE_GUARD_FAKE_MARKER="$CONTRACT_ROOT/${prefix}.marker" TSURI_TITLE_GUARD_FAKE_TERM_LATE_DAEMON_PID_PATH="$late_pid_path" \
     "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
   guard_pid=$!; if ! register_test_pid "$guard_pid"; then exit 125; fi
-  for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
+  for (( _attempt = 0; _attempt < PENDING_WAIT_BARRIER_ATTEMPTS; _attempt += 1 )); do
+    [[ -f "$barrier_ready" ]] && break
+    sleep 0.02
+  done
   if [[ ! -f "$barrier_ready" ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
   if ! refresh_test_pid_command 0 || ! test_pid_matches 0; then terminate_test_pids || true; exit 125; fi
   kill -s TERM "$guard_pid"; kill -s TERM "$guard_pid" 2>/dev/null || true; kill -s TERM "$guard_pid" 2>/dev/null || true
