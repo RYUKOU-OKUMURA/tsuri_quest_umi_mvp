@@ -959,7 +959,11 @@ def replay_log(log_path: Path) -> None:
     sys.stdout.flush()
 
 
-def publish_handoff_record(record_path: Path, process: subprocess.Popen[bytes]) -> None:
+def publish_handoff_record(
+    record_path: Path,
+    process: subprocess.Popen[bytes],
+    saved_identity: dict[str, str] | None = None,
+) -> None:
     """Publish the child session identity before the first wait boundary."""
 
     if (
@@ -974,23 +978,28 @@ def publish_handoff_record(record_path: Path, process: subprocess.Popen[bytes]) 
         raise ValueError(f"handoff record parent contains a symlink: {record_path.parent}")
     if os.stat(parent, follow_symlinks=False).st_uid != os.getuid():
         raise ValueError(f"handoff record parent is not owned: {parent}")
-    try:
-        process_group_id = os.getpgid(process.pid)
-    except OSError as error:
-        raise ValueError("handoff child process group was unavailable") from error
-    try:
-        start_identity = subprocess.check_output(
-            ["ps", "-o", "lstart=", "-p", str(process.pid)],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        command_identity = subprocess.check_output(
-            ["ps", "-o", "command=", "-p", str(process.pid)],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise ValueError("handoff child process identity was unavailable") from error
+    if saved_identity is not None:
+        process_group_id = int(saved_identity["pgid"])
+        start_identity = saved_identity["start"]
+        command_identity = saved_identity["command"]
+    else:
+        try:
+            process_group_id = os.getpgid(process.pid)
+        except OSError as error:
+            raise ValueError("handoff child process group was unavailable") from error
+        try:
+            start_identity = subprocess.check_output(
+                ["ps", "-o", "lstart=", "-p", str(process.pid)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            command_identity = subprocess.check_output(
+                ["ps", "-o", "command=", "-p", str(process.pid)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError("handoff child process identity was unavailable") from error
     if not start_identity or not command_identity:
         raise ValueError("handoff child process identity was empty")
     payload = {
@@ -1111,7 +1120,7 @@ def run_command(
                 saved_members.append(saved_identity)
                 handoff_record = os.environ.get("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD")
                 if handoff_record:
-                    publish_handoff_record(Path(handoff_record), process)
+                    publish_handoff_record(Path(handoff_record), process, saved_identity)
                 try:
                     _wait_for_process_exit(
                         process,
