@@ -1427,8 +1427,8 @@ for parallel_root in "$parallel_root_a" "$parallel_root_b"; do
   cp -R "$fixture_tools" "$parallel_root/tools"
   cp "$fixture_evidence"/* "$parallel_root/docs/qa/evidence/title/"
 done
-parallel_log_record_a="$parallel_root_a/logs/record"
-parallel_log_record_b="$parallel_root_b/logs/record"
+parallel_log_record_a="$parallel_root_a/parallel_child_log_record"
+parallel_log_record_b="$parallel_root_b/parallel_child_log_record"
 set +e
 # The parent contract may still export the identity of its immediately
 # preceding barrier lock.  Each parallel child owns a different lock and must
