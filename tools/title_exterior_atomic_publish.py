@@ -274,14 +274,30 @@ def acquire_lock_once(
         )
         if result.returncode != 0:
             return 75
-        lock_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
-        lock_identity = (lock_stat.st_dev, lock_stat.st_ino)
+        lock_path_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        lock_identity = (lock_path_stat.st_dev, lock_path_stat.st_ino)
         lock_created = lock_before != lock_identity
-        lock_fd = os.open(lock_path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+        lock_fd = os.open(
+            lock_path.name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent_fd,
+        )
         try:
+            lock_fd_stat = os.fstat(lock_fd)
+            lock_path_stat_after_open = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(lock_fd_stat.st_mode)
+                or lock_fd_stat.st_uid != os.getuid()
+                or (lock_fd_stat.st_dev, lock_fd_stat.st_ino)
+                != (lock_path_stat_after_open.st_dev, lock_path_stat_after_open.st_ino)
+            ):
+                raise LockBoundaryError("evidence lock path identity changed after shlock")
+            lock_stat = lock_path_stat_after_open
             lock_owner = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
         finally:
             os.close(lock_fd)
+        if lock_owner != owner_pid:
+            raise LockBoundaryError("evidence lock owner content does not match requested pid")
         try:
             token_entry = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
             token_exists = True
@@ -308,10 +324,10 @@ def acquire_lock_once(
         print(f"{owner_pid}\t{owner_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_stat.st_dev}:{token_stat.st_ino}")
         return 0
     except (OSError, subprocess.SubprocessError) as error:
-        rollback_owned_lock((lock_stat.st_dev, lock_stat.st_ino) if "lock_stat" in locals() else None)
+        rollback_owned_lock(lock_identity if lock_created else None)
         raise LockBoundaryError(f"evidence lock acquisition failed: {error}") from error
     except LockBoundaryError:
-        rollback_owned_lock((lock_stat.st_dev, lock_stat.st_ino) if "lock_stat" in locals() else None)
+        rollback_owned_lock(lock_identity if lock_created else None)
         raise
     finally:
         if temp_name:
@@ -321,6 +337,107 @@ def acquire_lock_once(
                 pass
         if parent_fd >= 0:
             os.close(parent_fd)
+        _unlock_mutex(mutex_fd)
+
+
+def rollback_acquired_lock(
+    lock_path: Path,
+    token_path: Path,
+    mutex_path: Path,
+    owner_pid: str,
+) -> bool:
+    """Remove only a just-acquired lock owned by the direct caller.
+
+    This path intentionally does not consume the try-acquire stdout.  It is
+    used when that output cannot be parsed, so the helper proves ownership
+    from the direct-child relationship, lock content, token type, and both
+    path/fd inode snapshots while holding the companion mutex.
+    """
+
+    if not owner_pid.isdigit() or int(owner_pid) != os.getppid():
+        raise LockBoundaryError("evidence lock rollback requires its direct caller pid")
+    mutex_fd = _lock_mutex(mutex_path)
+    lock_fd = -1
+    try:
+        parent_fd = _MUTEX_PARENT_FDS.get(mutex_fd)
+        if parent_fd is None:
+            raise LockBoundaryError("evidence lock rollback parent handle is unavailable")
+        try:
+            lock_path_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            try:
+                os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+            return False
+        if not stat.S_ISREG(lock_path_stat.st_mode) or lock_path_stat.st_uid != os.getuid():
+            return False
+        lock_fd = os.open(
+            lock_path.name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent_fd,
+        )
+        lock_fd_stat = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(lock_fd_stat.st_mode)
+            or lock_fd_stat.st_uid != os.getuid()
+            or (lock_fd_stat.st_dev, lock_fd_stat.st_ino) != (lock_path_stat.st_dev, lock_path_stat.st_ino)
+        ):
+            return False
+        lock_owner = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
+        if lock_owner != owner_pid:
+            return False
+
+        token_path_stat: os.stat_result | None
+        token_value: str | None
+        try:
+            token_path_stat, token_value = _token_entry_from_dir(parent_fd, token_path.name)
+        except FileNotFoundError:
+            token_path_stat, token_value = None, None
+        except (LockBoundaryError, OSError, UnicodeError):
+            return False
+        if token_value is not None and (
+            len(token_value) != 32 or any(character not in "0123456789abcdef" for character in token_value)
+        ):
+            return False
+
+        current_lock_path_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (current_lock_path_stat.st_dev, current_lock_path_stat.st_ino) != (
+            lock_fd_stat.st_dev,
+            lock_fd_stat.st_ino,
+        ):
+            return False
+        if token_path_stat is None:
+            try:
+                os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                return False
+        else:
+            current_token_path_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (current_token_path_stat.st_dev, current_token_path_stat.st_ino) != (
+                token_path_stat.st_dev,
+                token_path_stat.st_ino,
+            ):
+                return False
+
+        if token_path_stat is not None:
+            os.unlink(token_path.name, dir_fd=parent_fd)
+        final_lock_path_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        final_lock_owner = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
+        if (final_lock_path_stat.st_dev, final_lock_path_stat.st_ino) != (
+            lock_fd_stat.st_dev,
+            lock_fd_stat.st_ino,
+        ) or final_lock_owner != owner_pid:
+            return False
+        os.unlink(lock_path.name, dir_fd=parent_fd)
+        return True
+    except (FileNotFoundError, OSError, UnicodeError):
+        return False
+    finally:
+        if lock_fd >= 0:
+            os.close(lock_fd)
         _unlock_mutex(mutex_fd)
 
 
@@ -815,7 +932,7 @@ def release_lock(
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("try-acquire", "acquire", "replace", "release"))
+    parser.add_argument("mode", choices=("try-acquire", "rollback-acquire", "acquire", "replace", "release"))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--target", type=Path)
     parser.add_argument("--lock-path", type=Path, required=True)
@@ -849,6 +966,11 @@ def main() -> int:
             print("atomic acquire requires owner pid", file=sys.stderr)
             return 2
         return acquire_lock_once(args.lock_path, args.token_path, mutex_path, args.owner_pid)
+    if args.mode == "rollback-acquire":
+        if not args.owner_pid:
+            print("atomic acquire rollback requires owner pid", file=sys.stderr)
+            return 2
+        return 0 if rollback_acquired_lock(args.lock_path, args.token_path, mutex_path, args.owner_pid) else 125
     if args.mode == "replace":
         if args.source is None or args.target is None or any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
             print("atomic replace requires source and target", file=sys.stderr)

@@ -180,6 +180,20 @@ snapshot_title_exterior_evidence_lock() {
 	[[ -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" && -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" ]] || return 1
 }
 
+rollback_title_exterior_evidence_lock_acquire() {
+	local helper_path
+	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
+	if python3 "$helper_path" rollback-acquire \
+			--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+			--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
+			--mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" \
+			--owner-pid "$$" >/dev/null; then
+		return 0
+	fi
+	echo "外装evidence lock取得結果のhelper rollbackに失敗しました。lock/tokenを残してrc125にします" >&2
+	return 1
+}
+
 lock_matches_snapshot() {
 	local current_inode current_token_inode
 	lock_matches_owner || return 1
@@ -224,7 +238,8 @@ acquire_title_exterior_evidence_lock() {
 	IFS=$'\t' read -r acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra <<<"$acquired_first_line"
 	parsed_output="${acquired_pid}"$'\t'"${acquired_token}"$'\t'"${acquired_inode}"$'\t'"${acquired_token_inode}"
 	if [[ "$acquired_pid" != "$$" || ! "$acquired_token" =~ ^[0-9a-f]{32}$ || ! "$acquired_inode" =~ ^[0-9]+:[0-9]+$ || ! "$acquired_token_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
-		echo "外装evidence lock取得結果のowner/token/inodeが不正です。helper経由でreleaseします" >&2
+		echo "外装evidence lock取得結果のowner/token/inodeが不正です。helper rollbackを実行します" >&2
+		rollback_title_exterior_evidence_lock_acquire || true
 		return 125
 	fi
 	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$acquired_pid"
@@ -237,10 +252,8 @@ acquire_title_exterior_evidence_lock() {
 	if [[ -z "$acquired_extra" && "$parsed_output" == "$acquire_output" ]]; then
 		:
 	else
-		echo "外装evidence lock取得結果は4フィールド固定ではありません。helper経由でreleaseします" >&2
-		if ! release_title_exterior_evidence_lock; then
-			echo "外装evidence lock取得結果のrollbackに失敗しました。lock/tokenを残してrc125にします" >&2
-		fi
+		echo "外装evidence lock取得結果は4フィールド固定ではありません。helper rollbackを実行します" >&2
+		rollback_title_exterior_evidence_lock_acquire || true
 		return 125
 	fi
 	# A standalone helper may arrive with stale inherited lock variables from a
