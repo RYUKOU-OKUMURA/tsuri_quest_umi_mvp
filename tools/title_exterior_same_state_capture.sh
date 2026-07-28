@@ -122,8 +122,6 @@ early_phase_marker_created=0
 early_phase_marker_device_inode=""
 early_phase_marker_owner=""
 early_phase_marker_content=""
-early_phase_marker_tmp=""
-early_phase_marker_tmp_inode=""
 resource_root_marker_created=0
 resource_root_marker_device_inode=""
 resource_root_marker_owner=""
@@ -454,6 +452,27 @@ cleanup_known_stage_pause_markers() {
 	[[ "$cleanup_failed" == "0" ]]
 }
 
+cleanup_early_phase_pending_barrier_marker() {
+	if [[ "$title_exterior_barrier_marker_pending" != "1" ]]; then
+		return 0
+	fi
+	# The helper retires temp and anchor before publishing retired=1 to the
+	# caller.  If a signal is observed at that exact handoff, accept only the
+	# already-published marker after its normal identity/nlink=1 verification;
+	# never recreate or delete an unknown anchor/temp pathname.
+	if [[ "$title_exterior_barrier_marker_retired" != "1" \
+		&& -n "$title_exterior_barrier_marker_anchor" \
+		&& ! -e "$title_exterior_barrier_marker_anchor" \
+		&& ! -L "$title_exterior_barrier_marker_anchor" \
+		&& -e "$title_exterior_barrier_marker_path" \
+		&& ! -L "$title_exterior_barrier_marker_path" ]]; then
+		if title_exterior_remove_barrier_marker "$title_exterior_barrier_marker_path"; then
+			return 0
+		fi
+	fi
+	title_exterior_cleanup_pending_barrier_marker
+}
+
 early_cleanup_capture() {
 	local exit_status="${1:-$?}"
 	local cleanup_failed=0
@@ -464,9 +483,12 @@ early_cleanup_capture() {
 	trap '' HUP INT TERM
 	trap - EXIT ERR
 	set +e
-	if ! title_exterior_cleanup_pending_barrier_marker; then
+	if ! cleanup_early_phase_pending_barrier_marker; then
 		cleanup_failed=1
 	fi
+	# The after-link gate belongs only to the early-phase helper.  Do not let
+	# the diagnostic cleanup marker inherit that one-shot gate and wait forever.
+	unset TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE
 	if [[ -n "$early_cleanup_marker" ]]; then
 		if title_exterior_prepare_barrier_marker "$early_cleanup_marker" "$early_cleanup_gate"; then
 			early_cleanup_marker_created=1
@@ -503,14 +525,6 @@ early_cleanup_capture() {
 		fi
 		early_phase_marker_created=0
 	fi
-	if [[ -n "$early_phase_marker_tmp" ]]; then
-		if ! cleanup_owned_marker_temp \
-			"$early_phase_marker_tmp" "$early_phase_marker_tmp_inode" "$early_phase_marker_owner" "$early_phase_marker_content"; then
-			cleanup_failed=1
-		fi
-	fi
-	early_phase_marker_tmp=""
-	early_phase_marker_tmp_inode=""
 	if [[ "$early_cleanup_marker_created" == "1" ]]; then
 		if ! title_exterior_remove_barrier_marker_with_identity \
 			"$early_cleanup_marker" "$early_cleanup_marker_device_inode" "$early_cleanup_marker_owner" "$early_cleanup_marker_content";
@@ -526,7 +540,7 @@ early_cleanup_capture() {
 		fi
 		resource_root_marker_created=0
 	fi
-	if ! title_exterior_cleanup_pending_barrier_marker; then
+	if ! cleanup_early_phase_pending_barrier_marker; then
 		cleanup_failed=1
 	fi
 	[[ "$cleanup_failed" == "0" ]] || exit_status=125
@@ -748,30 +762,15 @@ install_full_stage_signal_traps() {
 
 prepare_early_phase_hook() {
 	[[ -n "$early_phase_marker" ]] || return 0
-	local fixture_root_path="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}" marker_parent gate_parent marker_base gate_base
-	title_exterior_is_owned_fixture_root "$fixture_root_path" || return 125
-	marker_parent="$(dirname "$early_phase_marker")"
-	gate_parent="$(dirname "$early_phase_gate")"
-	marker_base="$(basename "$early_phase_marker")"
-	gate_base="$(basename "$early_phase_gate")"
-	[[ "$marker_parent" == "$fixture_root_path" && "$gate_parent" == "$fixture_root_path" ]] || return 125
-	[[ "$marker_base" =~ ^[A-Za-z0-9._-]+$ && "$gate_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 125
-	[[ ! -e "$early_phase_marker" && ! -L "$early_phase_marker" && -f "$early_phase_gate" && ! -L "$early_phase_gate" ]] || return 125
-	reserve_owned_marker_temp early_phase_marker_tmp "$fixture_root_path" || return 125
-	early_phase_marker_tmp_inode="$(stat -f '%d:%i' "$early_phase_marker_tmp" 2>/dev/null || true)"
-	early_phase_marker_device_inode="$early_phase_marker_tmp_inode"
-	early_phase_marker_owner="$(stat -f '%Su' "$early_phase_marker_tmp" 2>/dev/null || true)"
-	early_phase_marker_content="$$"
-	[[ -n "$early_phase_marker_tmp_inode" && "$early_phase_marker_owner" == "$(id -un)" ]] || return 125
-	printf '%s\n' "$early_phase_marker_content" >"$early_phase_marker_tmp" || return 125
-	# Publish the marker only after ownership state is committed, so early cleanup
-	# can recover the exact entry even if a signal arrives at the link boundary.
+	# Early phase uses the common pending -> retired -> acknowledged state
+	# machine.  While the helper owns the pending ledger, signal cleanup removes
+	# only the exact temp/marker/anchor pair; after return the marker is nlink=1.
+	title_exterior_prepare_barrier_marker "$early_phase_marker" "$early_phase_gate" || return 125
 	early_phase_marker_created=1
-	ln "$early_phase_marker_tmp" "$early_phase_marker" || return 125
-	[[ "$(stat -f '%d:%i' "$early_phase_marker" 2>/dev/null || true)" == "$early_phase_marker_tmp_inode" ]] || return 125
-	unlink "$early_phase_marker_tmp" || return 125
-	early_phase_marker_tmp=""
-	early_phase_marker_tmp_inode=""
+	early_phase_marker_device_inode="$title_exterior_barrier_marker_inode"
+	early_phase_marker_owner="$title_exterior_barrier_marker_owner"
+	early_phase_marker_content="$title_exterior_barrier_marker_content"
+	title_exterior_acknowledge_barrier_marker
 }
 
 wait_early_phase_hook() {
@@ -785,6 +784,7 @@ wait_early_phase_hook() {
 				return 125
 			fi
 			early_phase_marker_created=0
+			title_exterior_acknowledge_barrier_marker
 			return 0
 		fi
 		sleep 0.05
@@ -797,6 +797,9 @@ cleanup_early_phase_setup_failure() {
 	trap '' HUP INT TERM
 	trap - EXIT ERR
 	set +e
+	if ! title_exterior_cleanup_pending_barrier_marker; then
+		cleanup_failed=1
+	fi
 	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
 		case "$_early_path" in
 			"$capture_root") _early_identity="$capture_root_inode"; _early_reservation="$capture_root_reservation"; _early_anchor="$capture_root_anchor"; _early_anchor_inode="$capture_root_anchor_inode"; _early_nonce="$capture_root_nonce" ;;
@@ -812,12 +815,6 @@ cleanup_early_phase_setup_failure() {
 		if ! title_exterior_remove_barrier_marker_with_identity \
 			"$early_phase_marker" "$early_phase_marker_device_inode" "$early_phase_marker_owner" "$early_phase_marker_content";
 		then
-			cleanup_failed=1
-		fi
-	fi
-	if [[ -n "$early_phase_marker_tmp" ]]; then
-		if ! cleanup_owned_marker_temp \
-			"$early_phase_marker_tmp" "$early_phase_marker_tmp_inode" "$early_phase_marker_owner" "$early_phase_marker_content"; then
 			cleanup_failed=1
 		fi
 	fi

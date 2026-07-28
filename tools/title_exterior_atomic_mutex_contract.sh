@@ -996,7 +996,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
 		local early_cleanup_marker_path="$fixture_root/${case_name}-early-cleanup.marker"
 		local early_cleanup_gate_path="$fixture_root/${case_name}-early-cleanup.gate"
 		local ready_path="$marker_path"
-		local child_pid child_status marker_seen python_pid manifest_ready pid_ready assignment_temp_name assignment_temp_identity assignment_manifest_identity
+		local child_pid child_status marker_seen python_pid manifest_ready pid_ready assignment_temp_name assignment_temp_identity assignment_manifest_identity barrier_temp_path barrier_anchor_path
 		if [[ "$case_mode" == "kill" ]]; then
 			ready_path="$capture_ready_path"
 		fi
@@ -1026,6 +1026,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
 				TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
 				TSURI_TITLE_EXTERIOR_EARLY_PHASE_MARKER="$marker_path" \
 				TSURI_TITLE_EXTERIOR_EARLY_PHASE_GATE="$gate_path" \
+				TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE="$gate_path" \
 				TSURI_TITLE_EXTERIOR_EARLY_CLEANUP_MARKER="$early_cleanup_marker_path" \
 				TSURI_TITLE_EXTERIOR_EARLY_CLEANUP_GATE="$early_cleanup_gate_path" \
 					python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
@@ -1234,6 +1235,65 @@ PY
             fi
 			ps -p "$child_pid" -o pid= >/dev/null || return 1
 			if [[ "$case_mode" == "early-signal" ]]; then
+				barrier_temp_path="$(find "$fixture_root" -maxdepth 1 -type f -name '.u04_lock_barrier_marker.*' ! -name '*.anchor' -print -quit)"
+				barrier_anchor_path="$(find "$fixture_root" -maxdepth 1 -type f -name '.u04_lock_barrier_marker.*.anchor' -print -quit)"
+				[[ -n "$barrier_temp_path" && -n "$barrier_anchor_path" ]] || return 1
+				[[ "$(find "$fixture_root" -maxdepth 1 -type f -name '.u04_lock_barrier_marker.*' ! -name '*.anchor' -print | awk 'NF { count++ } END { print count + 0 }')" == "1" ]] || return 1
+				[[ "$(find "$fixture_root" -maxdepth 1 -type f -name '.u04_lock_barrier_marker.*.anchor' -print | awk 'NF { count++ } END { print count + 0 }')" == "1" ]] || return 1
+				python3 - "$marker_path" "$barrier_temp_path" "$barrier_anchor_path" "$gate_path" "$child_pid" <<'PY'
+import os
+import stat
+import sys
+import time
+
+marker_path, temp_path, anchor_path, gate_path, expected_pid = sys.argv[1:]
+uid = os.getuid()
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+read_flags = os.O_RDONLY | nofollow | nonblock | cloexec
+
+def read_owned(path, expected_nlink):
+    fd = os.open(path, read_flags)
+    try:
+        fd_stat = os.fstat(fd)
+        path_stat = os.stat(path, follow_symlinks=False)
+        assert stat.S_ISREG(fd_stat.st_mode)
+        assert fd_stat.st_uid == uid
+        assert stat.S_IMODE(fd_stat.st_mode) == 0o600
+        assert fd_stat.st_nlink == expected_nlink
+        assert path_stat.st_nlink == expected_nlink
+        assert (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
+        return fd_stat, os.read(fd, 4096)
+    finally:
+        os.close(fd)
+
+for _ in range(200):
+    gate_fd = os.open(gate_path, read_flags)
+    try:
+        gate_stat = os.fstat(gate_fd)
+        gate_path_stat = os.stat(gate_path, follow_symlinks=False)
+        if (stat.S_ISREG(gate_stat.st_mode) and gate_stat.st_uid == uid
+                and gate_stat.st_nlink == 1 and gate_path_stat.st_nlink == 1
+                and (gate_stat.st_dev, gate_stat.st_ino) == (gate_path_stat.st_dev, gate_path_stat.st_ino)
+                and os.read(gate_fd, 128).decode().strip() == expected_pid):
+            break
+    finally:
+        os.close(gate_fd)
+    time.sleep(0.02)
+else:
+    raise AssertionError("after-link gate was not reached")
+
+marker_stat, marker_data = read_owned(marker_path, 2)
+temp_stat, temp_data = read_owned(temp_path, 2)
+anchor_stat, anchor_data = read_owned(anchor_path, 1)
+assert (marker_stat.st_dev, marker_stat.st_ino) == (temp_stat.st_dev, temp_stat.st_ino)
+assert marker_data == (expected_pid + "\n").encode()
+assert temp_data == marker_data
+fields = anchor_data.decode("ascii").rstrip("\n").split("\t")
+assert len(fields) == 7 and fields[0] == "LINKED" and fields[3] == f"{marker_stat.st_dev}:{marker_stat.st_ino}"
+assert fields[5] == str(uid) and fields[6] == "2"
+PY
 				kill -TERM "$child_pid"
 				for _cleanup_wait in $(seq 1 200); do
 					[[ -f "$early_cleanup_marker_path" && ! -L "$early_cleanup_marker_path" ]] && break
@@ -1303,6 +1363,8 @@ PY
 			[[ ! -e "$marker_path" && ! -L "$marker_path" && ! -e "$spawn_marker_path" && ! -L "$spawn_marker_path" && ! -e "$capture_ready_path" && ! -L "$capture_ready_path" ]] || return 1
 			if [[ "$case_mode" == "early-signal" ]]; then
 				[[ ! -e "$early_cleanup_marker_path" && ! -L "$early_cleanup_marker_path" && ! -e "$early_cleanup_gate_path" && ! -L "$early_cleanup_gate_path" ]] || return 1
+				[[ -z "$(find "$fixture_root" -maxdepth 1 -name '.u04_lock_barrier_marker.*' -print -quit)" ]] || return 1
+				! rg -q 'Traceback' "$product_log" || return 1
 			fi
             if [[ -n "$python_pid" ]]; then
                 ! kill -0 "$python_pid" 2>/dev/null || return 1
@@ -1369,6 +1431,11 @@ PY
         fi
     }
 
+	if [[ "${TSURI_ATOMIC_MUTEX_CONTRACT_ONLY:-}" == "same-state-early-signal" ]]; then
+		run_same_state_case same-state-early-signal early-signal TERM 143 || exit 1
+		harness_cleanup_allowed=1
+		exit 0
+	fi
 	if [[ "${TSURI_ATOMIC_MUTEX_CONTRACT_ONLY:-}" == "same-state-hup" ]]; then
 		run_same_state_case same-state-hup pre HUP 129 || exit 1
 		harness_cleanup_allowed=1
