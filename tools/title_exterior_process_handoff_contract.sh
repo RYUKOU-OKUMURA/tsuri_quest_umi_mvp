@@ -111,7 +111,7 @@ cleanup() {
     if [[ "$exit_status" != "0" ]]; then
         cat "$log" >&2 2>/dev/null || true
     fi
-	if [[ "$exit_status" == "0" ]]; then
+	if [[ "$exit_status" == "0" && ! -e "$fixture_root/retain-root" ]]; then
 		[[ -d "$fixture_root" && ! -L "$fixture_root" ]] && find "$fixture_root" -depth -delete
 	else
 		echo "handoff fixture failure root: $fixture_root" >&2
@@ -286,6 +286,7 @@ assert spec is not None and spec.loader is not None
 runner = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = runner
 spec.loader.exec_module(runner)
+fixture_original_kill = os.kill
 
 def retire_verified_pair(pid, saved_identity, child=None):
     if not isinstance(pid, int) or not saved_identity:
@@ -317,6 +318,21 @@ def retire_verified_pair(pid, saved_identity, child=None):
         except (subprocess.TimeoutExpired, ChildProcessError):
             return False
     return True
+
+def reap_direct_child_exact(pid, saved_start):
+    for _attempt in range(200):
+        try:
+            waited_pid, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if waited_pid == pid:
+            return True
+        current = runner._process_identity(pid)
+        if current is not None and current["start"] == saved_start:
+            if not runner._process_field(pid, "stat").startswith("Z"):
+                fixture_original_kill(pid, runner.signal.SIGKILL)
+        time.sleep(0.01)
+    return False
 
 holder_ready = root / "short-lived-baseline.ready"
 holder_term = root / "short-lived-baseline.term"
@@ -398,8 +414,89 @@ def reserve_after_exit(process_id, _initial):
 def reserve_while_live(_process_id, _initial):
     raise runner.ProcessIdentityReservationError("fixture live child", None)
 
+phase_ready_log_path = None
+phase_ready_ack = root / "phase-ready.ack"
+phase_trace_target_checker = None
+
+def reserve_phase_when_ready(process_id, _initial):
+    """Publish the phase fixture's ownership boundary before injecting failure."""
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            direct_value = int(phase_direct_pid.read_text(encoding="utf-8").strip())
+            holder_value = int(phase_holder_pid.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            time.sleep(0.01)
+            continue
+        if direct_value != process_id:
+            raise AssertionError(
+                f"phase direct marker identity mismatch: {direct_value} != {process_id}"
+            )
+        if holder_value <= 0 or holder_value == direct_value:
+            raise AssertionError(f"phase holder marker is invalid: {holder_value}")
+        direct_state = runner._process_field(direct_value, "stat")
+        holder_state = runner._process_field(holder_value, "stat")
+        if (
+            not direct_state
+            or direct_state.startswith("Z")
+            or not holder_state
+            or holder_state.startswith("Z")
+        ):
+            time.sleep(0.01)
+            continue
+        if runner._process_field(direct_value, "pgid") != str(process_id):
+            raise AssertionError("phase direct child did not reserve its own PGID")
+        direct_start = runner._process_field(direct_value, "lstart")
+        holder_start = runner._process_field(holder_value, "lstart")
+        if not direct_start or not holder_start:
+            time.sleep(0.01)
+            continue
+        if phase_trace_target_checker is None:
+            raise AssertionError("phase signal tracer was not installed before readiness")
+        if phase_trace_target_checker() != {direct_value, holder_value}:
+            raise AssertionError("phase signal tracer did not recognize both holders")
+        if phase_ready_log_path is None:
+            raise AssertionError("phase log path was not registered before readiness")
+        try:
+            log_stat = os.stat(phase_ready_log_path, follow_symlinks=False)
+        except OSError as error:
+            raise AssertionError("phase log was not available before readiness") from error
+        if log_stat.st_uid != os.getuid() or not stat.S_ISREG(log_stat.st_mode):
+            raise AssertionError("phase log ownership/type is invalid")
+        log_identity = f"{log_stat.st_dev}:{log_stat.st_ino}"
+        lease_holders = runner.scan_owner_lease_holders(str(lease_path), lease_id)
+        if not any(
+            holder.pid == holder_value and holder.start == holder_start
+            for holder in lease_holders
+        ):
+            time.sleep(0.01)
+            continue
+        secondary_holders = runner.scan_secondary_lease_holders(
+            str(phase_ready_log_path), log_identity
+        )
+        if not any(
+            holder.pid == holder_value and holder.start == holder_start
+            for holder in secondary_holders
+        ):
+            time.sleep(0.01)
+            continue
+        phase_ready_ack.write_text(
+            f"{process_id}:{direct_value}:{holder_value}\n", encoding="utf-8"
+        )
+        raise runner.ProcessIdentityReservationError("fixture phase ready", None)
+    raise AssertionError("phase readiness timeout or identity mismatch")
+
 def run_case(label, code, expected_status, reserve, scan_error=False, transient_term_scan=False):
+    global phase_ready_log_path
     wait_counts.clear()
+    case_log_path = root / f"{label}.log"
+    if reserve is reserve_phase_when_ready:
+        for ready_path in (phase_direct_pid, phase_holder_pid, phase_ready_ack):
+            try:
+                ready_path.unlink()
+            except FileNotFoundError:
+                pass
+        phase_ready_log_path = case_log_path
     runner._reserve_process_identity = reserve
     original_owned_pgid_scan = runner._owned_pgid_has_live_members
     term_scan_calls = [0]
@@ -419,7 +516,7 @@ def run_case(label, code, expected_status, reserve, scan_error=False, transient_
     try:
         status = runner.main([
             "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
-            "--log", str(root / f"{label}.log"), "--", sys.executable, "-c", code,
+            "--log", str(case_log_path), "--", sys.executable, "-c", code,
         ])
     finally:
         runner._reserve_process_identity = original_reserve
@@ -438,6 +535,12 @@ def run_case(label, code, expected_status, reserve, scan_error=False, transient_
             "kill_group_ledger": sorted(coordinators[-1].kill_group_ledger),
             "term_process_ledger": sorted(coordinators[-1].term_process_ledger),
             "kill_process_ledger": sorted(coordinators[-1].kill_process_ledger),
+            "term_direct_ledger": sorted(coordinators[-1].term_direct_ledger),
+            "kill_direct_ledger": sorted(coordinators[-1].kill_direct_ledger),
+            "group_unverified": {
+                str(signum): sorted(groups)
+                for signum, groups in coordinators[-1].group_unverified.items()
+            },
         },
         "log": str(root / f"{label}.log"),
     }
@@ -508,6 +611,201 @@ assert not holder_term.exists(), "baseline holder received signal during pending
 
 live_pid = root / "live.pid"
 live_code = f"import pathlib, os, time; pathlib.Path({str(live_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
+phase_direct_pid = root / "phase-direct.pid"
+phase_holder_pid = root / "phase-holder.pid"
+phase_holder_code = (
+    "import pathlib, signal, sys, time; "
+    "path=pathlib.Path(sys.argv[1]); signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "path.write_text(str(__import__('os').getpid())); time.sleep(30)"
+)
+phase_direct_code = (
+    f"import os, pathlib, signal, subprocess, sys, time; "
+    f"direct=pathlib.Path({str(phase_direct_pid)!r}); "
+    f"holder=pathlib.Path({str(phase_holder_pid)!r}); "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); direct.write_text(str(os.getpid())); "
+    f"subprocess.Popen([sys.executable, '-c', {phase_holder_code!r}, str(holder)], pass_fds=(9,), start_new_session=True); "
+    "time.sleep(0.2); "
+    "time.sleep(30)"
+)
+
+def install_phase_signal_trace():
+    global phase_trace_target_checker
+    events = []
+    original_kill = runner.os.kill
+    original_killpg = runner.os.killpg
+    def target_pids():
+        values = set()
+        for path in (phase_direct_pid, phase_holder_pid):
+            try:
+                values.add(int(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+        return values
+    def traced_kill(pid, signum):
+        if pid in target_pids():
+            events.append(("pid", pid, signum, runner._process_field(pid, "lstart")))
+        return original_kill(pid, signum)
+    def traced_killpg(pgid, signum):
+        events.append(("pgid", pgid, signum, ""))
+        return original_killpg(pgid, signum)
+    phase_trace_target_checker = target_pids
+    runner.os.kill = traced_kill
+    runner.os.killpg = traced_killpg
+    return events, original_kill, original_killpg
+
+phase_events, phase_original_kill, phase_original_killpg = install_phase_signal_trace()
+run_case(
+    "phase-group-scan-failure",
+    phase_direct_code,
+    125,
+    reserve_phase_when_ready,
+    scan_error=True,
+)
+runner.os.kill = phase_original_kill
+runner.os.killpg = phase_original_killpg
+assert not [event for event in phase_events if event[0] == "pgid"]
+for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+    phase_pids = [event[1] for event in phase_events if event[2] == phase_signum]
+    assert len(phase_pids) == 2, (phase_signum, phase_events)
+    assert len(set(phase_pids)) == 2, (phase_signum, phase_events)
+assert coordinators[-1].term_direct_ledger and coordinators[-1].kill_direct_ledger
+
+phase_events, phase_original_kill, phase_original_killpg = install_phase_signal_trace()
+run_case("phase-group-scan-success", phase_direct_code, 125, reserve_phase_when_ready)
+runner.os.kill = phase_original_kill
+runner.os.killpg = phase_original_killpg
+for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+    assert len([event for event in phase_events if event[0] == "pgid" and event[2] == phase_signum]) == 1
+    assert not [
+        event for event in phase_events
+        if event[0] == "pid" and event[1] == int(phase_direct_pid.read_text()) and event[2] == phase_signum
+    ]
+
+failure_events, failure_original_kill, failure_original_killpg = install_phase_signal_trace()
+original_owned_pgid_scan = runner._owned_pgid_has_live_members
+def persistent_final_scan_failure(_group):
+    raise runner.OwnerLeaseError("fixture persistent final scan failure")
+for ready_path in (phase_direct_pid, phase_holder_pid, phase_ready_ack):
+    try:
+        ready_path.unlink()
+    except FileNotFoundError:
+        pass
+phase_ready_log_path = root / "persistent-final-scan-failure.log"
+runner._reserve_process_identity = reserve_phase_when_ready
+runner._process_group_members = original_group_members
+runner._owned_pgid_has_live_members = persistent_final_scan_failure
+try:
+    failure_status = runner.main([
+        "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+        "--log", str(root / "persistent-final-scan-failure.log"), "--",
+        sys.executable, "-c", phase_direct_code,
+    ])
+finally:
+    runner._reserve_process_identity = original_reserve
+    runner._process_group_members = original_group_members
+    runner._owned_pgid_has_live_members = original_owned_pgid_scan
+    runner.os.kill = failure_original_kill
+    runner.os.killpg = failure_original_killpg
+failure_coordinator = coordinators[-1]
+failure_observation = {
+    "label": "persistent-final-scan-failure",
+    "status": failure_status,
+    "coordinator": {
+        "completed": failure_coordinator.completed,
+        "result": failure_coordinator.result,
+        "failure": failure_coordinator.failure,
+        "wait_count": failure_coordinator.wait_count,
+        "wait_completed": failure_coordinator.wait_completed,
+        "term_group_ledger": sorted(failure_coordinator.term_group_ledger),
+        "kill_group_ledger": sorted(failure_coordinator.kill_group_ledger),
+        "term_direct_ledger": sorted(failure_coordinator.term_direct_ledger),
+        "kill_direct_ledger": sorted(failure_coordinator.kill_direct_ledger),
+    },
+    "log": str(root / "persistent-final-scan-failure.log"),
+}
+(root / "persistent-final-scan-failure.observation.json").write_text(
+    json.dumps(failure_observation, sort_keys=True) + "\n", encoding="utf-8"
+)
+(root / "retain-root").write_text("persistent final scan evidence\n", encoding="utf-8")
+assert failure_status == 125
+assert failure_coordinator.completed and not failure_coordinator.result
+assert failure_coordinator.failure and failure_coordinator.wait_count == 0
+for event in failure_events:
+    assert failure_events.count(event) == 1, (event, failure_events)
+failure_direct_value = int(phase_direct_pid.read_text(encoding="utf-8"))
+failure_direct_start = runner._process_field(failure_direct_value, "lstart")
+assert failure_direct_start
+assert reap_direct_child_exact(failure_direct_value, failure_direct_start)
+failure_holder_value = int(phase_holder_pid.read_text(encoding="utf-8"))
+failure_holder_start = runner._process_field(failure_holder_value, "lstart")
+if failure_holder_start:
+    assert retire_verified_pair(failure_holder_value, {"start": failure_holder_start})
+
+original_popen = runner.subprocess.Popen
+def is_managed_spawn(args, kwargs):
+    return (
+        kwargs.get("start_new_session") is True
+        and kwargs.get("preexec_fn") is runner._unblock_handled_signals_in_child
+    )
+
+def assert_regular_log(path):
+    log_stat = os.stat(path, follow_symlinks=False)
+    assert stat.S_ISREG(log_stat.st_mode), path
+
+previous_handlers = {
+    signum: runner.signal.getsignal(signum) for signum in runner.HANDLED_SIGNALS
+}
+previous_mask = runner.signal.pthread_sigmask(runner.signal.SIG_BLOCK, [])
+pending_popen_calls = [0]
+def pending_popen_failure(*args, **kwargs):
+    if not is_managed_spawn(args, kwargs):
+        return original_popen(*args, **kwargs)
+    pending_popen_calls[0] += 1
+    fixture_original_kill(os.getpid(), runner.signal.SIGTERM)
+    raise OSError("fixture Popen failure with pending signal")
+runner.subprocess.Popen = pending_popen_failure
+pending_log_path = root / "popen-pending.log"
+try:
+    pending_popen_status = runner.main([
+        "run", "--timeout-seconds", "1", "--term-grace-seconds", "0.1",
+        "--log", str(pending_log_path), "--", sys.executable,
+        "-c", immediate_exit_0_code,
+    ])
+finally:
+    runner.subprocess.Popen = original_popen
+assert pending_popen_status == 143
+assert pending_popen_calls[0] == 1
+assert_regular_log(pending_log_path)
+pending_popen_coordinator = coordinators[-1]
+assert pending_popen_coordinator.interrupt_dispatched
+assert pending_popen_coordinator.wait_count == 0
+assert pending_popen_coordinator.completed and pending_popen_coordinator.result
+assert runner.signal.pthread_sigmask(runner.signal.SIG_BLOCK, []) == previous_mask
+assert all(runner.signal.getsignal(signum) == handler for signum, handler in previous_handlers.items())
+
+ordinary_popen_calls = [0]
+def ordinary_popen_failure(*args, **kwargs):
+    if not is_managed_spawn(args, kwargs):
+        return original_popen(*args, **kwargs)
+    ordinary_popen_calls[0] += 1
+    raise OSError("fixture ordinary Popen failure")
+runner.subprocess.Popen = ordinary_popen_failure
+ordinary_log_path = root / "popen-ordinary.log"
+try:
+    ordinary_popen_status = runner.main([
+        "run", "--timeout-seconds", "1", "--term-grace-seconds", "0.1",
+        "--log", str(ordinary_log_path), "--", sys.executable,
+        "-c", immediate_exit_0_code,
+    ])
+finally:
+    runner.subprocess.Popen = original_popen
+assert ordinary_popen_status == 2
+assert ordinary_popen_calls[0] == 1
+assert_regular_log(ordinary_log_path)
+assert coordinators[-1].wait_count == 0
+assert runner.signal.pthread_sigmask(runner.signal.SIG_BLOCK, []) == previous_mask
+assert all(runner.signal.getsignal(signum) == handler for signum, handler in previous_handlers.items())
+
 run_case(
     "emergency-transient-term-scan",
     live_code,
