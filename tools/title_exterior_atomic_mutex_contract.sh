@@ -56,6 +56,193 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=source_capture_minimal$'; then
+    # Focused Concern B contract: only cooperating helpers share the mutex.
+    python3 - "$ROOT/tools/title_exterior_atomic_publish.py" "$fixture_root" <<'PY'
+import contextlib
+import importlib.util
+import io
+import os
+import shutil
+import sys
+from pathlib import Path
+
+helper_path = Path(sys.argv[1]).resolve()
+fixture_root = Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", helper_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+
+
+def acquire(case_root: Path) -> tuple[Path, Path, Path, tuple[str, str, str, str]]:
+    lock_path = case_root / "publish.lock"
+    token_path = Path(f"{lock_path}.owner_token")
+    mutex_path = Path(f"{lock_path}.mutex")
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        assert module.acquire_lock_once(lock_path, token_path, mutex_path, str(os.getppid())) == 0
+    fields = output.getvalue().strip().split("\t")
+    assert len(fields) == 4
+    return lock_path, token_path, mutex_path, tuple(fields)
+
+
+def replace(
+    module_args: tuple[Path, Path, Path, tuple[str, str, str, str]],
+    source: Path,
+    target: Path,
+    source_dir_fd: int,
+    target_dir_fd: int,
+    target_dir: Path,
+    target_chain: tuple[tuple[str, str], ...],
+) -> None:
+    lock_path, token_path, _mutex_path, expected = module_args
+    module.atomic_replace(
+        source,
+        target,
+        lock_path,
+        token_path,
+        *expected,
+        source_dir_fd=source_dir_fd,
+        target_dir_fd=target_dir_fd,
+        source_name=source.name,
+        target_name=target.name,
+        target_dir_path=target_dir,
+        expected_target_dir_inode=target_chain[-1][1],
+        expected_target_dir_chain=target_chain,
+    )
+
+
+def release(module_args: tuple[Path, Path, Path, tuple[str, str, str, str]]) -> None:
+    lock_path, token_path, mutex_path, expected = module_args
+    assert module.release_lock(lock_path, token_path, *expected, mutex_path)
+    assert not lock_path.exists() and not token_path.exists()
+
+
+def run_same_directory_case(case_name: str, target_present: bool) -> None:
+    case_root = fixture_root / case_name
+    case_root.mkdir()
+    source = case_root / "source.txt"
+    target = case_root / "target.txt"
+    source.write_bytes(b"source\n")
+    if target_present:
+        target.write_bytes(b"old-target\n")
+    module_args = acquire(case_root)
+    directory_fd, target_chain = module._open_stable_directory_chain(case_root)
+    try:
+        replace(module_args, source, target, directory_fd, directory_fd, case_root, target_chain)
+        assert target.read_bytes() == b"source\n"
+        assert not source.exists()
+        assert not list(case_root.glob(f".{source.name}.atomic.*"))
+        release(module_args)
+        assert sorted(entry.name for entry in case_root.iterdir()) == ["publish.lock.mutex", "target.txt"]
+        print(f"{case_name}: rc=0 source=gone target=source residue=0")
+    finally:
+        os.close(directory_fd)
+        shutil.rmtree(case_root)
+
+
+def run_separate_directory_case() -> None:
+    case_root = fixture_root / "separate-directory"
+    source_dir = case_root / "source-dir"
+    target_dir = case_root / "target-dir"
+    case_root.mkdir()
+    source_dir.mkdir()
+    target_dir.mkdir()
+    source = source_dir / "source.txt"
+    target = target_dir / "target.txt"
+    source.write_bytes(b"source\n")
+    target.write_bytes(b"old-target\n")
+    module_args = acquire(case_root)
+    source_dir_fd, _ = module._open_stable_directory_chain(source_dir)
+    target_dir_fd, target_chain = module._open_stable_directory_chain(target_dir)
+    try:
+        try:
+            replace(module_args, source, target, source_dir_fd, target_dir_fd, target_dir, target_chain)
+        except module.LockBoundaryError:
+            rc = 125
+        else:
+            raise AssertionError("separate-directory unexpectedly succeeded")
+        assert rc == 125
+        assert source.read_bytes() == b"source\n"
+        assert target.read_bytes() == b"old-target\n"
+        assert not list(source_dir.glob(f".{source.name}.atomic.*"))
+        release(module_args)
+        print("separate-directory: rc=125 source=unchanged target=unchanged")
+    finally:
+        os.close(target_dir_fd)
+        os.close(source_dir_fd)
+        shutil.rmtree(case_root)
+
+
+def run_source_swap_case(kind: str) -> None:
+    case_root = fixture_root / f"source-chain-swap-{kind}"
+    case_root.mkdir()
+    source = case_root / "source.txt"
+    target = case_root / "target.txt"
+    unrelated = case_root / "unrelated.txt"
+    attacker = case_root / f"attacker-{kind}.txt"
+    source.write_bytes(b"source\n")
+    target.write_bytes(b"old-target\n")
+    unrelated.write_bytes(b"unrelated\n")
+    module_args = acquire(case_root)
+    directory_fd, target_chain = module._open_stable_directory_chain(case_root)
+    original_assert = module._assert_stable_publish_directory
+    fired = False
+
+    def swap_source_during_chain_check(fd: int, path: Path, chain: tuple[tuple[str, str], ...]) -> None:
+        nonlocal fired
+        if not fired:
+            fired = True
+            os.rename(source.name, attacker.name, src_dir_fd=fd, dst_dir_fd=fd)
+            if kind == "regular":
+                source.write_bytes(b"replacement\n")
+            elif kind == "symlink":
+                os.symlink(unrelated.name, source)
+            elif kind == "hardlink":
+                payload = case_root / "hardlink-payload"
+                payload.write_bytes(b"replacement\n")
+                os.link(payload, source)
+            else:
+                raise AssertionError(kind)
+        original_assert(fd, path, chain)
+
+    try:
+        module._assert_stable_publish_directory = swap_source_during_chain_check
+        try:
+            replace(module_args, source, target, directory_fd, directory_fd, case_root, target_chain)
+        except module.LockBoundaryError:
+            rc = 125
+        else:
+            raise AssertionError(f"{kind} source swap unexpectedly succeeded")
+        assert fired and rc == 125
+        assert target.read_bytes() == b"old-target\n"
+        assert attacker.read_bytes() == b"source\n"
+        if kind == "regular":
+            assert source.read_bytes() == b"replacement\n"
+        elif kind == "symlink":
+            assert source.is_symlink() and os.readlink(source) == unrelated.name
+        else:
+            payload = case_root / "hardlink-payload"
+            assert source.stat().st_ino == payload.stat().st_ino
+        assert not list(case_root.glob(f".{source.name}.atomic.*"))
+        release(module_args)
+        print(f"source-chain-swap-{kind}: rc=125 source=attack-retained target=unchanged")
+    finally:
+        module._assert_stable_publish_directory = original_assert
+        os.close(directory_fd)
+        shutil.rmtree(case_root)
+
+
+run_same_directory_case("target-present", True)
+run_same_directory_case("target-absent", False)
+run_separate_directory_case()
+for replacement_kind in ("regular", "symlink", "hardlink"):
+    run_source_swap_case(replacement_kind)
+PY
+    exit 0
+fi
+
 printf '%s\n' old >"$source_path"
 printf '%s\n' before >"$target_path"
 printf '%s\n' gate >"$gate"

@@ -713,6 +713,12 @@ def atomic_replace(
     expected_target_dir_inode: str | None = None,
     expected_target_dir_chain: tuple[tuple[str, str], ...] | None = None,
 ) -> None:
+    """Publish under the companion mutex for cooperating local QA helpers.
+
+    Direct namespace mutators outside the helper contract are out of scope;
+    stale entries, symlinks, and competing cooperating writers fail closed.
+    """
+
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if (
         source_dir_fd is None
@@ -727,6 +733,8 @@ def atomic_replace(
     if expected_target_dir_chain[-1][1] != expected_target_dir_inode:
         raise LockBoundaryError("atomic publish target directory identity snapshot is inconsistent")
     source_fd = -1
+    capture_fd = -1
+    capture_name = ""
     try:
         try:
             source_fd = os.open(
@@ -815,9 +823,26 @@ def atomic_replace(
                     expected_inode,
                     expected_token_inode,
                 )
-            _assert_stable_publish_source(source_fd, source_dir_fd, source_name, source_stat)
             _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_chain)
-            os.rename(source_name, target_name, src_dir_fd=source_dir_fd, dst_dir_fd=target_dir_fd)
+            source_dir_stat = os.fstat(source_dir_fd)
+            target_dir_stat = os.fstat(target_dir_fd)
+            if (
+                (source_dir_stat.st_dev, source_dir_stat.st_ino)
+                != (target_dir_stat.st_dev, target_dir_stat.st_ino)
+                or f"{target_dir_stat.st_dev}:{target_dir_stat.st_ino}" != expected_target_dir_inode
+            ):
+                raise LockBoundaryError("atomic publish requires one stable source/target directory")
+            _assert_stable_publish_source(source_fd, source_dir_fd, source_name, source_stat)
+            capture_name = f".{source_name}.atomic.{os.getpid()}.{secrets.token_hex(8)}"
+            _rename_noreplace(source_name, source_dir_fd, capture_name, source_dir_fd)
+            capture_fd = os.open(
+                capture_name,
+                os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=source_dir_fd,
+            )
+            _assert_stable_publish_source(capture_fd, source_dir_fd, capture_name, source_stat)
+            os.rename(capture_name, target_name, src_dir_fd=source_dir_fd, dst_dir_fd=target_dir_fd)
+            capture_name = ""
             os.fsync(target_dir_fd)
             _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_chain)
         except (OSError, LockBoundaryError) as error:
@@ -829,6 +854,8 @@ def atomic_replace(
                 os.close(lock_fd)
             _unlock_mutex(mutex_fd)
     finally:
+        if capture_fd >= 0:
+            os.close(capture_fd)
         if source_fd >= 0:
             os.close(source_fd)
 
