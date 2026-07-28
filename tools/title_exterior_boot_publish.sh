@@ -137,7 +137,6 @@ if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER:-}" ]]; t
 	barrier_marker="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER}"
 	barrier_gate="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_GATE:-}"
 	title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || { publish_lock_failed=1; echo "boot publish final-check barrier could not be created" >&2; exit 125; }
-	title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || { publish_lock_failed=1; echo "boot publish final-check barrier could not be created" >&2; exit 125; }
 	publish_barrier_marker="$barrier_marker"
 	publish_barrier_gate="$barrier_gate"
 fi

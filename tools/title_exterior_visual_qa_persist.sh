@@ -29,6 +29,8 @@ managed_clear_in_progress=0
 managed_signal_pending=0
 managed_wait_in_progress=0
 managed_cleanup_required=0
+managed_late_unverified=0
+managed_late_unverified_pids=()
 restore_barrier_marker_created=0
 restore_barrier_marker_inode=""
 restore_barrier_marker_owner=""
@@ -452,15 +454,17 @@ collect_managed_descendants() {
 }
 
 collect_managed_late_descendants() {
-	local pid group current_shell_group
+	local pid group current_shell_group existing_index
 	local -a groups=()
+	managed_late_unverified=0
+	managed_late_unverified_pids=()
 	[[ -n "$managed_child_pid" ]] || return 0
 	# export_command_runner starts the actual command in a new session, but the
 	# runner supervisor itself inherits this wrapper's PGID. Never scan that
 	# shared group: it contains the wrapper and parallel sibling runs, not owned
 	# late descendants. The command/session PGIDs saved below remain eligible.
 	current_shell_group="$(process_group_id "$$")"
-	for group in "$managed_child_group" "${managed_snapshot_pgids[@]}"; do
+	for group in "$managed_child_group" "${managed_snapshot_pgids[@]-}"; do
 		[[ "$group" =~ ^[0-9]+$ ]] || continue
 		[[ -n "$current_shell_group" && "$group" == "$current_shell_group" ]] && continue
 		case " ${groups[*]-} " in *" $group "*) continue;; esac
@@ -473,12 +477,52 @@ collect_managed_late_descendants() {
 			if lock_owner_is_process_ancestor "$pid"; then
 				continue
 			fi
+			existing_index="$(snapshot_index_for_pid "$pid" || true)"
+			if [[ "$existing_index" =~ ^[0-9]+$ ]]; then
+				if snapshot_process_identity_is_owned "$existing_index"; then
+					continue
+				fi
+				if managed_runner_live "$pid"; then
+					managed_late_unverified=1
+					managed_late_unverified_pids+=("$pid")
+				fi
+				continue
+			fi
+			# A process group is not an ownership boundary: unrelated processes
+			# can join a permitted command session PGID. Only adopt the managed
+			# runner itself or a process whose live PPID chain reaches it. A live
+			# non-zombie process without that proof is never signaled, but it must
+			# fail closed and retain recovery state rather than being skipped.
+			if [[ "$pid" != "$managed_child_pid" ]] && ! process_descends_from_managed_child "$pid"; then
+				if managed_runner_live "$pid"; then
+					managed_late_unverified=1
+					managed_late_unverified_pids+=("$pid")
+				fi
+				continue
+			fi
 			snapshot_managed_process "$pid"
 		done < <(ps -axo pid=,pgid= | awk -v group="$group" '$2 == group {print $1}')
 		# The runner normally shares the wrapper's process group. Do not adopt
 		# the wrapper or any of its ancestors merely because they have the same
 		# PGID; they are never managed descendants and must not affect cleanup.
 	done
+	if [[ "$managed_late_unverified" == "1" ]]; then
+		echo "persist cleanup found live same-PGID process without managed-child ancestry; refusing signal: ${managed_late_unverified_pids[*]}" >&2
+		return 2
+	fi
+}
+
+process_descends_from_managed_child() {
+	local pid="$1" current="$1" parent depth=0
+	[[ "$current" =~ ^[0-9]+$ && "$managed_child_pid" =~ ^[0-9]+$ ]] || return 1
+	while [[ "$current" =~ ^[0-9]+$ && "$depth" -lt 64 ]]; do
+		[[ "$current" == "$managed_child_pid" ]] && return 0
+		parent="$(process_parent_id "$current")"
+		[[ "$parent" =~ ^[0-9]+$ && "$parent" != "$current" && "$parent" != "1" ]] || return 1
+		current="$parent"
+		depth=$((depth + 1))
+	done
+	return 1
 }
 
 snapshot_index_for_pid() {
@@ -648,6 +692,8 @@ clear_managed_child_state() {
 	managed_snapshot_starts=()
 	managed_snapshot_commands=()
 	managed_child_log=""
+	managed_late_unverified=0
+	managed_late_unverified_pids=()
 }
 
 managed_runner_identity_matches() {
@@ -683,6 +729,10 @@ managed_runner_live() {
 
 terminate_managed_child() {
 	local attempt state
+	if [[ "$managed_late_unverified" == "1" ]]; then
+		echo "persist cleanup retains recovery state for live same-PGID process with unverifiable ownership: ${managed_late_unverified_pids[*]}" >&2
+		return 1
+	fi
 	if [[ -z "$managed_child_pid" ]]; then
 		if [[ "$managed_cleanup_required" == "1" ]]; then
 			echo "persist cleanup has an unresolved managed child setup failure; preserving recovery state" >&2
@@ -837,7 +887,10 @@ run_managed() {
 	# The runner may have exited and reparented a delayed/double-fork child.
 	# Re-discover by the saved process groups even when the runner PID is gone;
 	# a one-shot parent walk alone cannot provide this late-writer protection.
-	collect_managed_late_descendants
+	if ! collect_managed_late_descendants; then
+		child_status=125
+		managed_keep_state=1
+	fi
 	# Bash may interrupt wait(2) to run the signal trap while the runner is
 	# still alive. Keep the runner PID and identity until its own process-group
 	# cleanup has finished; otherwise TERM-ignore descendants can be orphaned.
@@ -910,6 +963,150 @@ run_managed() {
 	fi
 	return "$child_status"
 }
+
+if [[ "${1:-}" == "--late-descendant-focus" && "$#" -eq 1 ]]; then
+	# Narrow test-only selector. It never enters evidence publish and uses only
+	# its own /private/tmp sandbox to exercise owned ancestry, live same-PGID
+	# unverified failure, and an already-gone process.
+	focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_late_focus.XXXXXX)"
+	focus_pids=()
+	focus_cleanup() {
+		local saved="${1:-$?}" pid
+		trap - EXIT HUP INT TERM
+		for pid in "${focus_pids[@]-}"; do
+			if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+				kill -KILL "$pid" 2>/dev/null || true
+				wait "$pid" 2>/dev/null || true
+			fi
+		done
+		find "$focus_root" -depth -delete
+		exit "$saved"
+	}
+	trap 'focus_cleanup 129' HUP
+	trap 'focus_cleanup 130' INT
+	trap 'focus_cleanup 143' TERM
+	trap focus_cleanup EXIT
+	focus_kill_owned() {
+		local pid="$1" start="$2" group="$3" parent="$4" command="$5"
+		[[ "$(process_start_identity "$pid")" == "$start" ]] || return 1
+		[[ "$(process_group_id "$pid")" == "$group" ]] || return 1
+		[[ "$(process_parent_id "$pid")" == "$parent" ]] || return 1
+		[[ "$(process_command_identity "$pid")" == "$command" ]] || return 1
+		kill -KILL "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+		! kill -0 "$pid" 2>/dev/null
+	}
+	cat >"$focus_root/owned_tree.py" <<'PY'
+import os, sys, time
+os.setpgid(0, os.getpid())
+child = os.fork()
+if child == 0:
+    open(sys.argv[1], "w", encoding="utf-8").write(str(os.getpid()))
+    time.sleep(30)
+else:
+    open(sys.argv[1] + ".parent", "w", encoding="utf-8").write(str(os.getpid()))
+    time.sleep(30)
+PY
+	cat >"$focus_root/group_leader.py" <<'PY'
+import os, sys, time
+os.setpgid(0, os.getpid())
+open(sys.argv[1], "w", encoding="utf-8").write(str(os.getpid()))
+time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 30)
+PY
+	cat >"$focus_root/group_sibling.py" <<'PY'
+import os, sys, time
+os.setpgid(0, int(sys.argv[1]))
+time.sleep(30)
+PY
+
+	# (a) Saved parent/child ancestry is collected and safely reaped.
+	python3 "$focus_root/owned_tree.py" "$focus_root/owned_child.pid" &
+	owned_parent=$!
+	focus_pids+=("$owned_parent")
+	for _ in $(seq 1 100); do [[ -s "$focus_root/owned_child.pid" ]] && break; sleep 0.01; done
+	owned_child="$(<"$focus_root/owned_child.pid")"
+	focus_pids+=("$owned_child")
+	managed_child_pid="$owned_parent"
+	managed_child_start="$(process_start_identity "$owned_parent")"
+	managed_child_parent="$(process_parent_id "$owned_parent")"
+	managed_child_group="$(process_group_id "$owned_parent")"
+	managed_child_command="$(process_command_identity "$owned_parent")"
+	collect_managed_descendants
+	[[ "${#managed_snapshot_pids[@]}" -ge 2 ]] || { echo "focused owned ancestry was not collected" >&2; exit 1; }
+	owned_child_index="$(snapshot_index_for_pid "$owned_child" || true)"
+	[[ "$owned_child_index" =~ ^[0-9]+$ ]] || { echo "focused owned child was not snapshotted" >&2; exit 1; }
+	owned_parent_start="$managed_child_start"
+	owned_parent_group="$managed_child_group"
+	owned_parent_parent="$managed_child_parent"
+	owned_parent_command="$managed_child_command"
+	focus_kill_owned "$owned_parent" "$owned_parent_start" "$owned_parent_group" "$owned_parent_parent" "$owned_parent_command" || { echo "focused owned parent identity changed" >&2; exit 1; }
+	for _ in $(seq 1 100); do [[ "$(process_parent_id "$owned_child")" == "1" ]] && break; sleep 0.01; done
+	[[ "$(process_parent_id "$owned_child")" == "1" ]] || { echo "focused owned child did not reparent" >&2; exit 1; }
+	set +e
+	collect_managed_late_descendants
+	late_reparent_status=$?
+	set -e
+	[[ "$late_reparent_status" == "0" ]] || { echo "focused registered reparented child became unverified" >&2; exit 1; }
+	snapshot_process_identity_is_owned "$owned_child_index" || { echo "focused registered reparented child lost saved identity proof" >&2; exit 1; }
+	kill -KILL "$owned_child" 2>/dev/null || true
+	for _ in $(seq 1 100); do kill -0 "$owned_child" 2>/dev/null || break; sleep 0.01; done
+	! kill -0 "$owned_child" 2>/dev/null || { echo "focused owned descendant survived" >&2; exit 1; }
+	clear_managed_child_state
+	focus_pids=()
+
+	# (b) A live sibling in the permitted command PGID is not owned. It must
+	# remain alive and un-signaled while cleanup becomes rc125/fail-closed.
+	python3 "$focus_root/group_leader.py" "$focus_root/group_ready" &
+	managed_child_pid=$!
+	focus_pids+=("$managed_child_pid")
+	for _ in $(seq 1 100); do [[ -s "$focus_root/group_ready" ]] && break; sleep 0.01; done
+	managed_child_start="$(process_start_identity "$managed_child_pid")"
+	managed_child_parent="$(process_parent_id "$managed_child_pid")"
+	managed_child_group="$(process_group_id "$managed_child_pid")"
+	managed_child_command="$(process_command_identity "$managed_child_pid")"
+	python3 "$focus_root/group_sibling.py" "$managed_child_group" &
+	sibling_pid=$!
+	focus_pids+=("$sibling_pid")
+	for _ in $(seq 1 100); do [[ "$(process_group_id "$sibling_pid")" == "$managed_child_group" ]] && break; sleep 0.01; done
+	sibling_start="$(process_start_identity "$sibling_pid")"
+	sibling_parent="$(process_parent_id "$sibling_pid")"
+	sibling_group="$(process_group_id "$sibling_pid")"
+	sibling_command="$(process_command_identity "$sibling_pid")"
+	set +e
+	collect_managed_late_descendants
+	late_status=$?
+	set -e
+	[[ "$late_status" == "2" && "$managed_late_unverified" == "1" ]] || { echo "focused same-PGID unverified process was not fail-closed" >&2; exit 1; }
+	[[ "${#managed_snapshot_pids[@]}" == "1" && "${managed_snapshot_pids[0]}" == "$managed_child_pid" ]] || { echo "focused unverified process entered registry" >&2; exit 1; }
+	kill -0 "$sibling_pid" 2>/dev/null || { echo "focused sibling vanished before no-signal check" >&2; exit 1; }
+	set +e
+	terminate_managed_child
+	terminate_status=$?
+	set -e
+	[[ "$terminate_status" != "0" ]] || { echo "focused unverified cleanup unexpectedly succeeded" >&2; exit 1; }
+	kill -0 "$sibling_pid" 2>/dev/null || { echo "focused unverified sibling was signaled" >&2; exit 1; }
+	focus_kill_owned "$managed_child_pid" "$managed_child_start" "$managed_child_group" "$managed_child_parent" "$managed_child_command" || { echo "focused managed leader identity changed" >&2; exit 1; }
+	focus_kill_owned "$sibling_pid" "$sibling_start" "$sibling_group" "$sibling_parent" "$sibling_command" || { echo "focused sibling identity changed" >&2; exit 1; }
+	clear_managed_child_state
+	focus_pids=()
+
+	# (c) A saved process group with no live members is success, not unverified.
+	python3 "$focus_root/group_leader.py" "$focus_root/gone_ready" 0.05 &
+	gone_pid=$!
+	focus_pids+=("$gone_pid")
+	for _ in $(seq 1 100); do [[ -s "$focus_root/gone_ready" ]] && break; sleep 0.01; done
+	managed_child_pid="$gone_pid"
+	managed_child_group="$(process_group_id "$gone_pid")"
+	wait "$gone_pid" 2>/dev/null || true
+	set +e
+	collect_managed_late_descendants
+	gone_status=$?
+	set -e
+	[[ "$gone_status" == "0" && "$managed_late_unverified" == "0" ]] || { echo "focused gone process was misclassified" >&2; exit 1; }
+	focus_pids=()
+	echo "title_exterior_visual_qa_persist: focused late-descendant tri-state pass"
+	exit 0
+fi
 
 if [[ "${1:-}" == "--pid-reuse-negative" ]]; then
 	reuse_test_dir="${TSURI_TITLE_EXTERIOR_PID_REUSE_TEST_DIR:-$(mktemp -d /private/tmp/tsuri_title_persist_pid_reuse_run.XXXXXX)}"

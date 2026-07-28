@@ -94,6 +94,15 @@ def atomic_replace(
     if lock_path.is_symlink() or token_path.is_symlink():
         raise LockBoundaryError("evidence lock path or token is a symlink")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if gate is not None:
+        # Do not hold the lock inode while a test barrier is waiting. Holding
+        # flock here would block the new owner that the barrier is intended to
+        # admit, deadlocking the old writer before the final revalidation.
+        deadline = time.monotonic() + timeout_seconds
+        while gate.exists() or gate.is_symlink():
+            if time.monotonic() >= deadline:
+                raise LockBoundaryError("atomic publish barrier gate timed out")
+            time.sleep(0.05)
     try:
         lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
     except OSError as error:
@@ -110,12 +119,10 @@ def atomic_replace(
             expected_token_inode,
         )
         if gate is not None:
-            deadline = time.monotonic() + timeout_seconds
-            while gate.exists() or gate.is_symlink():
-                if time.monotonic() >= deadline:
-                    raise LockBoundaryError("atomic publish barrier gate timed out")
-                time.sleep(0.05)
-            # The old lock may have been replaced while the gate was held.
+            # The lock may have been replaced while the gate was held. Also
+            # reject a gate that was recreated during the final boundary.
+            if gate.exists() or gate.is_symlink():
+                raise LockBoundaryError("atomic publish barrier gate was recreated before atomic replace")
             _same_identity(
                 lock_path,
                 token_path,

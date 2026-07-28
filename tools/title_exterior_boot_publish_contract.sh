@@ -281,7 +281,10 @@ after_barrier_status=0
 wait "$after_barrier_old_pid" || after_barrier_status=$?
 set -e
 [[ "$after_barrier_status" == "125" ]] || { echo "boot final-check barrier expected rc125, got $after_barrier_status" >&2; cat "$fixture_root/after_barrier_old.log" >&2; exit 1; }
-rg -q 'final-check barrier|evidence lock owner/token/inode is no longer valid' "$fixture_root/after_barrier_old.log"
+rg -q 'final-check barrier|evidence lock owner/token/inode is no longer valid|evidence lock owner/token became unavailable before atomic replace' "$fixture_root/after_barrier_old.log" || {
+	cat "$fixture_root/after_barrier_old.log" >&2
+	exit 1
+}
 rg -q '^new-boot-after-check$' "$after_barrier_target"
 [[ -n "$(find "$boot_worktree/docs/qa/evidence/title" -maxdepth 1 -name '.title_exterior_boot_publish.*' -print -quit)" ]] || { echo "boot final-check barrier lost stale temp recovery" >&2; exit 1; }
 [[ ! -e "$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token" ]] || { echo "boot final-check barrier left lock residue" >&2; exit 1; }
