@@ -13,6 +13,7 @@ module_path = sys.argv[1]
 spec = importlib.util.spec_from_file_location("export_command_runner_under_test", module_path)
 module = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
+sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 
 class FakePath:
@@ -43,4 +44,33 @@ finally:
     module._candidate_churn = original_churn
 
 print("title_exterior_lease_negative_contract: linux fd-missing non-holder pass")
+PY
+
+python3 - "$ROOT/tools/export_command_runner.py" <<'PY'
+import importlib.util
+import sys
+
+module_path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("export_command_runner_signal_under_test", module_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+holder = module.OwnerLeaseHolder(pid=424242, start="old-start")
+configuration = ("/private/tmp/lease", "1:2")
+original_platform = module.sys.platform
+original_current = module._lease_holder_is_current
+original_kill = module.os.kill
+try:
+    module.sys.platform = "darwin"
+    module._lease_holder_is_current = lambda config, candidate: False
+    module.os.kill = lambda *args: (_ for _ in ()).throw(AssertionError("stale holder was signaled"))
+    assert module._signal_one_lease_holder(configuration, holder, module.signal.SIGKILL) is False
+finally:
+    module.sys.platform = original_platform
+    module._lease_holder_is_current = original_current
+    module.os.kill = original_kill
+
+print("title_exterior_lease_negative_contract: stale holder start mismatch refused signal")
 PY

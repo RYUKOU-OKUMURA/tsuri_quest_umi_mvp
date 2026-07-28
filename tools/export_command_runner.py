@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -28,6 +29,12 @@ OWNER_LEASE_FD = 9
 
 class OwnerLeaseError(ValueError):
     """The run-owned lease cannot be safely inherited or inspected."""
+
+
+@dataclass(frozen=True)
+class OwnerLeaseHolder:
+    pid: int
+    start: str
 
 
 def _parse_identity(raw_identity: str) -> tuple[int, int]:
@@ -107,6 +114,15 @@ def _candidate_churn(pid: int) -> bool:
     return False
 
 
+def _owner_lease_holder(pid: int) -> OwnerLeaseHolder | None:
+    start_identity = _process_field(pid, "lstart")
+    if start_identity:
+        return OwnerLeaseHolder(pid=pid, start=start_identity)
+    if _candidate_churn(pid):
+        return None
+    raise OwnerLeaseError("owned lease holder start identity is unavailable")
+
+
 def _parse_lsof_records(stdout: str) -> list[dict[str, str]]:
     records: list[dict[str, str]] = []
     current: dict[str, str] | None = None
@@ -132,8 +148,8 @@ def _lsof_device_matches(raw_device: str, expected_device: int) -> bool:
     return raw_device in {str(expected_device), hex(expected_device)}
 
 
-def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> list[int]:
-    holders: list[int] = []
+def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> list[OwnerLeaseHolder]:
+    holders: list[OwnerLeaseHolder] = []
     for entry in sorted(os.listdir("/proc")):
         if not entry.isdigit():
             continue
@@ -171,7 +187,9 @@ def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
             state = stat_text.split(") ", 1)[1].split()[0]
             if state == "Z":
                 continue
-            holders.append(pid)
+            holder = _owner_lease_holder(pid)
+            if holder is not None:
+                holders.append(holder)
         except FileNotFoundError:
             if not _candidate_churn(pid):
                 raise OwnerLeaseError("Linux lease candidate disappeared during inspection")
@@ -183,7 +201,7 @@ def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
     return holders
 
 
-def _scan_macos_lease_holders(lease_path: str, expected: tuple[int, int]) -> list[int]:
+def _scan_macos_lease_holders(lease_path: str, expected: tuple[int, int]) -> list[OwnerLeaseHolder]:
     lsof_path = "/usr/sbin/lsof"
     try:
         result = subprocess.run(
@@ -197,7 +215,7 @@ def _scan_macos_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
         raise OwnerLeaseError(f"lsof lease scan failed: {error}") from error
     if result.stderr.strip() or result.returncode not in (0, 1):
         raise OwnerLeaseError("lsof lease scan returned an error")
-    holders: list[int] = []
+    holders: list[OwnerLeaseHolder] = []
     for record in _parse_lsof_records(result.stdout):
         try:
             pid = int(record["p"])
@@ -211,7 +229,9 @@ def _scan_macos_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
             and record.get("n") == lease_path
             and _lsof_device_matches(record.get("D", ""), expected[0])
         ):
-            holders.append(pid)
+            holder = _owner_lease_holder(pid)
+            if holder is not None:
+                holders.append(holder)
     return holders
 
 
@@ -226,7 +246,7 @@ def scan_owner_lease_holders(lease_path: str, lease_identity: str) -> list[int]:
     last_error: OwnerLeaseError | None = None
     for _attempt in range(3):
         try:
-            holders = sorted(set(scanner(lease_path, expected)))
+            holders = sorted(set(scanner(lease_path, expected)), key=lambda holder: (holder.pid, holder.start))
             _validate_lease_path(lease_path, lease_identity)
             return holders
         except OwnerLeaseError as error:
@@ -296,19 +316,58 @@ def _signal_group(process_group_id: int, signum: int) -> None:
         pass
 
 
-def _lease_holders_except_runner(lease_configuration: tuple[str, str]) -> list[int]:
-    return [pid for pid in scan_owner_lease_holders(*lease_configuration) if pid != os.getpid()]
+def _lease_holders_except_runner(lease_configuration: tuple[str, str]) -> list[OwnerLeaseHolder]:
+    return [holder for holder in scan_owner_lease_holders(*lease_configuration) if holder.pid != os.getpid()]
 
 
-def _signal_lease_holders(lease_configuration: tuple[str, str], signum: int) -> list[int]:
-    holders = _lease_holders_except_runner(lease_configuration)
-    for process_id in holders:
+def _lease_holder_is_current(
+    lease_configuration: tuple[str, str],
+    expected_holder: OwnerLeaseHolder,
+) -> bool:
+    _validate_lease_path(*lease_configuration)
+    return any(
+        holder.pid == expected_holder.pid and holder.start == expected_holder.start
+        for holder in scan_owner_lease_holders(*lease_configuration)
+    )
+
+
+def _signal_one_lease_holder(
+    lease_configuration: tuple[str, str],
+    holder: OwnerLeaseHolder,
+    signum: int,
+) -> bool:
+    pidfd: int | None = None
+    if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
         try:
-            os.kill(process_id, signum)
+            pidfd = os.pidfd_open(holder.pid, 0)
         except ProcessLookupError:
-            continue
+            return False
+        except OSError as error:
+            if _candidate_churn(holder.pid):
+                return False
+            raise OwnerLeaseError("owned lease pidfd could not be opened") from error
+    try:
+        if not _lease_holder_is_current(lease_configuration, holder):
+            return False
+        try:
+            if pidfd is not None and hasattr(os, "pidfd_send_signal"):
+                os.pidfd_send_signal(pidfd, signum)
+            else:
+                os.kill(holder.pid, signum)
+        except ProcessLookupError:
+            return False
         except PermissionError as error:
             raise OwnerLeaseError("owned lease holder could not be signaled") from error
+        return True
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def _signal_lease_holders(lease_configuration: tuple[str, str], signum: int) -> list[OwnerLeaseHolder]:
+    holders = _lease_holders_except_runner(lease_configuration)
+    for holder in holders:
+        _signal_one_lease_holder(lease_configuration, holder, signum)
     return holders
 
 
@@ -619,8 +678,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if arguments.action == "lease-holders":
-            for process_id in scan_owner_lease_holders(arguments.path, arguments.identity):
-                print(process_id)
+            for holder in scan_owner_lease_holders(arguments.path, arguments.identity):
+                print(holder.pid)
             return 0
 
         timeout_seconds = positive_finite(arguments.timeout_seconds, "timeout_seconds")
