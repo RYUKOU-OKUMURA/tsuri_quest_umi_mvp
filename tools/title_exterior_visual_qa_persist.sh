@@ -1639,14 +1639,15 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return 1
 	}
 	focus_stop_case_wrapper() {
-		local pid="$1" saved_start="$2" saved_parent="$3" reaped="${4:-0}"
-		local current_start current_parent state
+		local pid="$1" saved_start="$2" saved_parent="$3" saved_group="$4" reaped="${5:-0}"
+		local current_start current_parent current_group state
 		[[ "$reaped" == "1" ]] && return 0
 		[[ "$pid" =~ ^[0-9]+$ ]] || return 1
 		kill -0 "$pid" 2>/dev/null || return 0
 		current_start="$(process_start_identity "$pid")"
 		current_parent="$(process_parent_id "$pid")"
-		[[ -n "$current_start" && "$current_start" == "$saved_start" && "$current_parent" == "$saved_parent" ]] || return 1
+		current_group="$(process_group_id "$pid")"
+		[[ -n "$current_start" && "$current_start" == "$saved_start" && "$current_parent" == "$saved_parent" && "$current_group" == "$saved_group" ]] || return 1
 		kill -TERM "$pid" 2>/dev/null || true
 		for _focus_wrapper_term_attempt in $(seq 1 40); do
 			kill -0 "$pid" 2>/dev/null || return 0
@@ -1659,7 +1660,8 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 			[[ "$state" == Z* ]] && return 0
 			current_start="$(process_start_identity "$pid")"
 			current_parent="$(process_parent_id "$pid")"
-			[[ -n "$current_start" && "$current_start" == "$saved_start" && "$current_parent" == "$saved_parent" ]] || return 1
+			current_group="$(process_group_id "$pid")"
+			[[ -n "$current_start" && "$current_start" == "$saved_start" && "$current_parent" == "$saved_parent" && "$current_group" == "$saved_group" ]] || return 1
 			kill -KILL "$pid" 2>/dev/null || true
 		fi
 		for _focus_wrapper_kill_attempt in $(seq 1 120); do
@@ -1671,15 +1673,25 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return 1
 	}
 	focus_cleanup_case_recorded_processes() {
-		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid cleanup_status=0
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid saved_pid cleanup_status=0
 		for role in holder target runner; do
 			pid_file="$case_dir/$role.pid"
 			identity_file="$case_dir/$role.identity"
 			if [[ -s "$pid_file" ]]; then
+				[[ -f "$pid_file" && ! -L "$pid_file" ]] || { cleanup_status=1; continue; }
 				pid="$(<"$pid_file")"
 				[[ "$pid" =~ ^[0-9]+$ ]] || { cleanup_status=1; continue; }
-				if [[ -s "$identity_file" && "$(<"$identity_file")" != "pending" ]]; then
+				if [[ -f "$identity_file" && ! -L "$identity_file" && -s "$identity_file" && "$(<"$identity_file")" != "pending" ]]; then
+					IFS='|' read -r saved_pid _saved_start _saved_parent _saved_group <"$identity_file"
+					[[ "$saved_pid" == "$pid" ]] || { cleanup_status=1; continue; }
 					focus_signal_recorded_identity "$identity_file" || cleanup_status=1
+				elif [[ "$(<"$identity_file" 2>/dev/null || true)" == "pending" ]]; then
+					if kill -0 "$pid" 2>/dev/null; then
+						cleanup_status=1
+					else
+						unlink "$pid_file" || cleanup_status=1
+						unlink "$identity_file" || cleanup_status=1
+					fi
 				elif kill -0 "$pid" 2>/dev/null; then
 					# A live PID without a saved identity is never signalable. Preserve
 					# the exact owned root for diagnosis instead of guessing ownership.
@@ -1726,8 +1738,8 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		done
 	}
 	focus_cleanup_case_resources() {
-		local case_key="$1" case_pid="$2" case_start="$3" case_parent="$4" wrapper_reaped="${5:-0}" cleanup_status=0 wrapper_state
-		focus_stop_case_wrapper "$case_pid" "$case_start" "$case_parent" "$wrapper_reaped" || cleanup_status=1
+		local case_key="$1" case_pid="$2" case_start="$3" case_parent="$4" case_group="$5" wrapper_reaped="${6:-0}" cleanup_status=0 wrapper_state
+		focus_stop_case_wrapper "$case_pid" "$case_start" "$case_parent" "$case_group" "$wrapper_reaped" || cleanup_status=1
 		if [[ "$wrapper_reaped" != "1" ]]; then
 			wrapper_state="$(ps -o stat= -p "$case_pid" 2>/dev/null | tr -d ' ' || true)"
 			if ! kill -0 "$case_pid" 2>/dev/null || [[ "$wrapper_state" == Z* ]]; then
@@ -1740,22 +1752,68 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return "$cleanup_status"
 	}
 	focus_assert_case_processes_gone() {
-		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid saved_start saved_group current_start current_group
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid saved_pid saved_start saved_group current_start current_group
 		for role in runner target holder; do
 			pid_file="$case_dir/$role.pid"
 			identity_file="$case_dir/$role.identity"
 			[[ -s "$pid_file" ]] || continue
+			[[ -f "$pid_file" && ! -L "$pid_file" ]] || return 1
 			pid="$(<"$pid_file")"
 			[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+			[[ -f "$identity_file" && ! -L "$identity_file" && -s "$identity_file" ]] || return 1
+			if [[ "$(<"$identity_file")" == "pending" ]]; then
+				kill -0 "$pid" 2>/dev/null && return 1
+				continue
+			fi
+			IFS='|' read -r saved_pid saved_start _saved_parent saved_group <"$identity_file"
+			[[ "$saved_pid" == "$pid" ]] || return 1
 			if kill -0 "$pid" 2>/dev/null; then
-				[[ -s "$identity_file" && "$(<"$identity_file")" != "pending" ]] || return 1
-				IFS='|' read -r _saved_pid saved_start _saved_parent saved_group <"$identity_file"
 				current_start="$(process_start_identity "$pid")"
 				current_group="$(process_group_id "$pid")"
 				[[ -n "$current_start" && -n "$current_group" ]] || return 1
-				[[ "$current_start" == "$saved_start" && "$current_group" == "$saved_group" ]] && return 1
+				[[ "$current_start" == "$saved_start" && "$current_group" == "$saved_group" ]] || return 1
+				return 1
 			fi
 		done
+	}
+	focus_assert_case_wrapper_gone() {
+		local case_key="$1" pid_file="$outer_identity_focus_root/$1.wrapper.pid" identity_file="$outer_identity_focus_root/$1.wrapper.identity"
+		local pid saved_pid saved_start saved_parent saved_group current_start current_parent current_group
+		[[ -f "$pid_file" && ! -L "$pid_file" && -s "$pid_file" ]] || return 1
+		[[ -f "$identity_file" && ! -L "$identity_file" && -s "$identity_file" ]] || return 1
+		pid="$(<"$pid_file")"
+		IFS='|' read -r saved_pid saved_start saved_parent saved_group <"$identity_file"
+		[[ "$pid" =~ ^[0-9]+$ && "$saved_pid" == "$pid" && -n "$saved_start" && "$saved_parent" =~ ^[0-9]+$ && "$saved_group" =~ ^[0-9]+$ ]] || return 1
+		if kill -0 "$pid" 2>/dev/null; then
+			current_start="$(process_start_identity "$pid")"
+			current_parent="$(process_parent_id "$pid")"
+			current_group="$(process_group_id "$pid")"
+			[[ -n "$current_start" && -n "$current_parent" && -n "$current_group" ]] || return 1
+			return 1
+		fi
+	}
+	focus_reap_known_direct_wrapper() {
+		local pid="$1" parent
+		[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+		if kill -0 "$pid" 2>/dev/null; then
+			parent="$(process_parent_id "$pid")"
+			# Stable identity could not be reserved. The shell job table plus the
+			# still-direct parent boundary is the only emergency authority here.
+			[[ "$parent" == "$$" ]] || return 1
+			kill -KILL "$pid" 2>/dev/null || true
+		fi
+		wait "$pid" 2>/dev/null || true
+		! kill -0 "$pid" 2>/dev/null
+	}
+	focus_wait_case_processes_gone() {
+		local case_key="$1"
+		for _focus_gone_attempt in $(seq 1 120); do
+			if focus_assert_case_processes_gone "$case_key" && focus_assert_case_wrapper_gone "$case_key"; then
+				return 0
+			fi
+			sleep 0.05
+		done
+		return 1
 	}
 	focus_write_case_trace() {
 		local case_key="$1" phase trace_path trace_value=""
@@ -1765,19 +1823,22 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		write_owned_fixture_file "$trace_path" "${trace_value}$(date +%s)|$phase"
 	}
 	focus_finish_case() {
-		local case_key="$1" case_status="$2" expected_status="$3" case_pid="$4" case_start="$5" case_parent="$6"
+		local case_key="$1" case_status="$2" expected_status="$3" case_pid="$4" case_start="$5" case_parent="$6" case_group="$7"
 		if [[ "$case_status" == "$expected_status" ]] && focus_assert_case_processes_gone "$case_key"; then
-			focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 1 || return 125
+			focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" "$case_group" 1 || return 125
+			focus_assert_case_wrapper_gone "$case_key" || return 125
 			return "$case_status"
 		fi
-		focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 1 || return 125
+		focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" "$case_group" 1 || return 125
 		focus_assert_case_processes_gone "$case_key" || return 125
+		focus_assert_case_wrapper_gone "$case_key" || return 125
 		[[ "$case_status" == "$expected_status" ]] && return "$case_status"
 		return 125
 	}
 	run_outer_identity_case_bounded() {
-		local case_name="$1" case_key case_record case_log expected_status case_attempts=240
-		local case_pid case_start case_parent case_state current_start current_parent case_status=125 finish_status bookkeeping_status=0
+		local case_name="$1" case_key case_record case_identity case_log expected_status case_attempts=240
+		local case_pid case_start case_parent case_group case_state current_start current_parent current_group current_sample previous_sample="" case_status=125 finish_status bookkeeping_status=0
+		local stable_samples=0 wrapper_identity_status=1 cleanup_status=0 mismatch_status=0 negative_status=0 saved_group
 		case "$case_name" in
 			--outer-runner-identity-exec-case) case_key=exec; expected_status=143;;
 			--outer-runner-empty-snapshot-case) case_key=empty; expected_status=143;;
@@ -1792,19 +1853,112 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		create_owned_fixture_file "$outer_identity_focus_root/$case_key.parent.trace" "start" || return 125
 		TSURI_TITLE_EXTERIOR_FOCUS_ROOT="$outer_identity_focus_root" bash "$0" "$case_name" >"$case_log" 2>&1 &
 		case_pid=$!
-		case_start="$(process_start_identity "$case_pid")"
-		case_parent="$(process_parent_id "$case_pid")"
 		focus_write_case_trace "$case_key" "spawned:$case_pid" || bookkeeping_status=1
 		create_owned_fixture_file "$case_record" "$case_pid" || bookkeeping_status=1
-		if [[ -z "$case_start" || "$case_parent" != "$$" ]]; then
-			focus_write_case_trace "$case_key" "wrapper-identity-failed" || true
-			bookkeeping_status=1
+		# Reserve the wrapper with two identical PID/start/parent/PGID samples.
+		# command is deliberately not part of ownership: the child may exec while
+		# this parent is recording it.
+		for _wrapper_reserve_attempt in $(seq 1 120); do
+			current_start="$(process_start_identity "$case_pid")"
+			current_parent="$(process_parent_id "$case_pid")"
+			current_group="$(process_group_id "$case_pid")"
+			if [[ -n "$current_start" && "$current_parent" == "$$" && "$current_group" =~ ^[0-9]+$ ]]; then
+				current_sample="$current_start|$current_parent|$current_group"
+				if [[ "$current_sample" == "$previous_sample" ]]; then
+					stable_samples=$((stable_samples + 1))
+				else
+					previous_sample="$current_sample"
+					stable_samples=1
+				fi
+				if [[ "$stable_samples" -ge 2 ]]; then
+					case_start="$current_start"
+					case_parent="$current_parent"
+					case_group="$current_group"
+					wrapper_identity_status=0
+					break
+				fi
+			else
+				previous_sample=""
+				stable_samples=0
+			fi
+			sleep 0.01
+		done
+		if [[ "$wrapper_identity_status" == "0" ]]; then
+			case_identity="$outer_identity_focus_root/$case_key.wrapper.identity"
+			create_owned_fixture_file "$case_identity" "$case_pid|$case_start|$case_parent|$case_group" || bookkeeping_status=1
+			focus_write_case_trace "$case_key" "wrapper-identity:$case_start:$case_parent:$case_group" || bookkeeping_status=1
 		else
-			focus_write_case_trace "$case_key" "wrapper-identity:$case_start:$case_parent" || bookkeeping_status=1
+			focus_write_case_trace "$case_key" "wrapper-identity-failed" || bookkeeping_status=1
 		fi
 		[[ "$case_key" == "bookkeeping" ]] && bookkeeping_status=1
+		if [[ "$wrapper_identity_status" != "0" ]]; then
+			if focus_reap_known_direct_wrapper "$case_pid"; then
+				focus_write_case_trace "$case_key" "direct-wrapper-reaped" || bookkeeping_status=1
+			else
+				bookkeeping_status=1
+			fi
+		fi
+		if [[ "$case_key" == "bookkeeping" && "$wrapper_identity_status" == "0" ]]; then
+			# Negative PID/identity join: the recorded PID is the parent itself but
+			# the identity names the wrapper. It must refuse to signal either PID.
+			local mismatch_dir="$outer_identity_focus_root/bookkeeping"
+			local mismatch_pid_file="$mismatch_dir/runner.pid" mismatch_identity_file="$mismatch_dir/runner.identity"
+			mkdir -m 700 "$mismatch_dir" || bookkeeping_status=1
+			create_owned_fixture_file "$mismatch_pid_file" "$$" || bookkeeping_status=1
+			create_owned_fixture_file "$mismatch_identity_file" "$case_pid|mismatch|$$|$case_group" || bookkeeping_status=1
+			if [[ "$bookkeeping_status" == "1" && -d "$mismatch_dir" && -f "$mismatch_pid_file" && -f "$mismatch_identity_file" ]]; then
+				focus_cleanup_case_recorded_processes bookkeeping
+				mismatch_status=$?
+				[[ "$mismatch_status" != "0" ]] || negative_status=1
+				if [[ "$mismatch_status" != "0" && "$(kill -0 "$$" 2>/dev/null; echo $?)" == "0" ]]; then
+					create_owned_fixture_file "$outer_identity_focus_root/bookkeeping.pid-identity-mismatch.refused" "refused" || bookkeeping_status=1
+				else
+					negative_status=1
+				fi
+			else
+				negative_status=1
+			fi
+			if [[ -e "$mismatch_pid_file" || -L "$mismatch_pid_file" ]]; then unlink "$mismatch_pid_file" || bookkeeping_status=1; fi
+			if [[ -e "$mismatch_identity_file" || -L "$mismatch_identity_file" ]]; then unlink "$mismatch_identity_file" || bookkeeping_status=1; fi
+			rmdir "$mismatch_dir" || bookkeeping_status=1
+
+			# Negative PGID identity: the wrapper stays live while the saved PGID is
+			# wrong, so cleanup must refuse to signal it. The owner then restores the
+			# verified PGID and performs the exact cleanup.
+			saved_group="$case_group"
+			case_group="__pgid-mismatch__"
+			focus_cleanup_case_resources bookkeeping "$case_pid" "$case_start" "$case_parent" "$case_group" 0
+			mismatch_status=$?
+			if [[ "$mismatch_status" == "0" ]] || ! kill -0 "$case_pid" 2>/dev/null; then
+				bookkeeping_status=1
+			else
+				create_owned_fixture_file "$outer_identity_focus_root/bookkeeping.pgid-mismatch.refused" "refused" || bookkeeping_status=1
+			fi
+			case_group="$saved_group"
+			focus_cleanup_case_resources bookkeeping "$case_pid" "$case_start" "$case_parent" "$case_group" 0
+			cleanup_status=$?
+			if [[ "$cleanup_status" == "0" ]] && ! kill -0 "$case_pid" 2>/dev/null; then
+					create_owned_fixture_file "$outer_identity_focus_root/bookkeeping.cleanup.success" "cleanup-complete" || cleanup_status=1
+			else
+				cleanup_status=1
+			fi
+			[[ "$negative_status" == "0" ]] || bookkeeping_status=1
+			[[ "$cleanup_status" == "0" ]] || bookkeeping_status=1
+			return 125
+		fi
 		if [[ "$bookkeeping_status" != "0" ]]; then
-			focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 0 || true
+			if [[ "$wrapper_identity_status" == "0" ]]; then
+				focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" "$case_group" 0
+				cleanup_status=$?
+			else
+				cleanup_status=1
+			fi
+			if [[ "$cleanup_status" == "0" ]] && focus_assert_case_wrapper_gone "$case_key"; then
+				create_owned_fixture_file "$outer_identity_focus_root/$case_key.cleanup.success" "cleanup-complete" || cleanup_status=1
+			else
+				cleanup_status=1
+			fi
+			[[ "$cleanup_status" == "0" ]] || return 125
 			return 125
 		fi
 		if [[ "$case_key" == "timeout" ]]; then
@@ -1812,17 +1966,21 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 				[[ -s "$outer_identity_focus_root/timeout.ready" ]] && break
 				sleep 0.05
 			done
-			[[ -s "$outer_identity_focus_root/timeout.ready" ]] || {
-				focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 0 || true
+			if [[ ! -s "$outer_identity_focus_root/timeout.ready" ]]; then
+				focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" "$case_group" 0
+				cleanup_status=$?
+				if [[ "$cleanup_status" == "0" ]] && focus_assert_case_wrapper_gone "$case_key"; then
+					create_owned_fixture_file "$outer_identity_focus_root/timeout.cleanup.success" "cleanup-complete" || cleanup_status=1
+				fi
 				return 125
-			}
+			fi
 		fi
 		for _case_attempt in $(seq 1 "$case_attempts"); do
 			if ! kill -0 "$case_pid" 2>/dev/null; then
 				wait "$case_pid" 2>/dev/null
 				case_status=$?
 				focus_write_case_trace "$case_key" "wrapper-gone:$case_status" || true
-				focus_finish_case "$case_key" "$case_status" "$expected_status" "$case_pid" "$case_start" "$case_parent"
+				focus_finish_case "$case_key" "$case_status" "$expected_status" "$case_pid" "$case_start" "$case_parent" "$case_group"
 				finish_status=$?
 				focus_write_case_trace "$case_key" "finish:$finish_status" || true
 				return "$finish_status"
@@ -1832,7 +1990,7 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 				wait "$case_pid" 2>/dev/null
 				case_status=$?
 				focus_write_case_trace "$case_key" "wrapper-zombie:$case_status" || true
-				focus_finish_case "$case_key" "$case_status" "$expected_status" "$case_pid" "$case_start" "$case_parent"
+				focus_finish_case "$case_key" "$case_status" "$expected_status" "$case_pid" "$case_start" "$case_parent" "$case_group"
 				finish_status=$?
 				focus_write_case_trace "$case_key" "finish:$finish_status" || true
 				return "$finish_status"
@@ -1844,16 +2002,31 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		# separately below; a case wrapper alone is not an ownership boundary for
 		# those descendants.
 		focus_write_case_trace "$case_key" "case-timeout" || true
-		focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" 0 || true
+		focus_cleanup_case_resources "$case_key" "$case_pid" "$case_start" "$case_parent" "$case_group" 0
+		cleanup_status=$?
 		focus_write_case_trace "$case_key" "timeout-wrapper-reaped" || true
 		focus_write_case_trace "$case_key" "timeout-recorded-cleanup" || true
-		focus_assert_case_processes_gone "$case_key" || return 125
+		if [[ "$cleanup_status" == "0" ]] && focus_wait_case_processes_gone "$case_key"; then
+			create_owned_fixture_file "$outer_identity_focus_root/$case_key.cleanup.success" "cleanup-complete" || cleanup_status=1
+		else
+			cleanup_status=1
+		fi
+		[[ "$cleanup_status" == "0" ]] || return 125
 		return 125
 	}
 	focus_assert_outer_identity_residue_zero() {
-		local case_name handoff_record residue_path
-		for case_name in exec empty reservation timeout delete-failure; do
+		local case_name handoff_record residue_path cleanup_marker
+		for case_name in exec empty reservation bookkeeping timeout delete-failure; do
 			focus_assert_case_processes_gone "$case_name" || return 1
+			focus_assert_case_wrapper_gone "$case_name" || return 1
+			if [[ "$case_name" == "bookkeeping" || "$case_name" == "timeout" ]]; then
+				cleanup_marker="$outer_identity_focus_root/$case_name.cleanup.success"
+				[[ -f "$cleanup_marker" && ! -L "$cleanup_marker" && "$(<"$cleanup_marker")" == "cleanup-complete" ]] || return 1
+			fi
+			if [[ "$case_name" == "bookkeeping" ]]; then
+				[[ -f "$outer_identity_focus_root/bookkeeping.pid-identity-mismatch.refused" && ! -L "$outer_identity_focus_root/bookkeeping.pid-identity-mismatch.refused" && "$(<"$outer_identity_focus_root/bookkeeping.pid-identity-mismatch.refused")" == "refused" ]] || return 1
+				[[ -f "$outer_identity_focus_root/bookkeeping.pgid-mismatch.refused" && ! -L "$outer_identity_focus_root/bookkeeping.pgid-mismatch.refused" && "$(<"$outer_identity_focus_root/bookkeeping.pgid-mismatch.refused")" == "refused" ]] || return 1
+			fi
 			handoff_record="$outer_identity_focus_root/$case_name/handoff.root"
 			if [[ -e "$handoff_record" ]]; then
 				[[ ! -L "$handoff_record" && -s "$handoff_record" ]] || return 1
