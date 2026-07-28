@@ -19,7 +19,6 @@ import secrets
 import subprocess
 import stat
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -42,6 +41,15 @@ def _default_mutex_path(lock_path: Path) -> Path:
 
 def _default_token_path(lock_path: Path) -> Path:
     return Path(f"{lock_path}.owner_token")
+
+
+def _token_belongs_to_owner(token: str, owner_pid: str) -> bool:
+    return (
+        owner_pid.isdigit()
+        and len(token) == 32
+        and all(character in "0123456789abcdef" for character in token)
+        and token[-8:] == f"{int(owner_pid):08x}"
+    )
 
 
 def _token_entry_from_dir(parent_fd: int, token_name: str) -> tuple[os.stat_result, str]:
@@ -172,6 +180,53 @@ def _create_fixture_marker(path: Path, content: bytes = b"ready\n") -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _wait_acquire_gate(env_name: str) -> None:
+    gate_name = os.environ.get(env_name, "")
+    if not gate_name:
+        return
+    gate = Path(os.path.abspath(gate_name))
+    fixture_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
+    fixture_root = Path(os.path.abspath(fixture_name))
+    fixture_stat = os.stat(fixture_root, follow_symlinks=False)
+    if (
+        os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE") != "1"
+        or not stat.S_ISDIR(fixture_stat.st_mode)
+        or fixture_stat.st_uid != os.getuid()
+        or stat.S_IMODE(fixture_stat.st_mode) != 0o700
+        or fixture_root.parent != Path("/private/tmp")
+        or not fixture_root.name.startswith("tsuri_title_")
+        or gate.parent != fixture_root
+        or gate.is_symlink()
+        or not gate.is_file()
+    ):
+        raise LockBoundaryError("atomic acquire gate is not an owned fixture file")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    parent_fd = -1
+    gate_fd = -1
+    try:
+        parent_fd = os.open(fixture_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+        gate_fd = os.open(gate.name, os.O_RDWR | nofollow, dir_fd=parent_fd)
+        gate_stat = os.fstat(gate_fd)
+        path_stat = os.stat(gate.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(gate_stat.st_mode)
+            or gate_stat.st_uid != os.getuid()
+            or stat.S_IMODE(gate_stat.st_mode) & 0o022
+            or (gate_stat.st_dev, gate_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+        ):
+            raise LockBoundaryError("atomic acquire gate identity changed")
+        os.ftruncate(gate_fd, 0)
+        os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(gate_fd)
+    finally:
+        if gate_fd >= 0:
+            os.close(gate_fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
+    while gate.exists() or gate.is_symlink():
+        time.sleep(0.05)
 
 
 def _validate_fixture_gate(path: Path) -> None:
@@ -342,6 +397,40 @@ def _lock_mutex(mutex_path: Path) -> int:
     return fd
 
 
+def _remove_owned_token_staging_temp(parent_fd: int, token_path: Path, owner_pid: str) -> bool:
+    """Remove the deterministic pre-link token temp left by a killed helper."""
+
+    staging_name = f".{token_path.name}.{owner_pid}.pending"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        try:
+            fd = os.open(staging_name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return True
+        fd_stat = os.fstat(fd)
+        path_stat = os.stat(staging_name, dir_fd=parent_fd, follow_symlinks=False)
+        value = os.pread(fd, 4096, 0).decode("utf-8").strip()
+        if (
+            not stat.S_ISREG(fd_stat.st_mode)
+            or fd_stat.st_uid != os.getuid()
+            or stat.S_IMODE(fd_stat.st_mode) != 0o600
+            or fd_stat.st_nlink < 1
+            or path_stat.st_nlink < 1
+            or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+            or not _token_belongs_to_owner(value, owner_pid)
+        ):
+            return False
+        os.unlink(staging_name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        return True
+    except (OSError, UnicodeError):
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _unlock_mutex(fd: int) -> None:
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -368,7 +457,9 @@ def acquire_lock_once(
     if not owner_pid.isdigit() or not _ancestor_contains(int(owner_pid)):
         raise LockBoundaryError("evidence lock owner pid is not this helper's ancestor")
     mutex_fd = _lock_mutex(mutex_path)
-    owner_token = secrets.token_hex(16)
+    # The final eight hex digits bind a token-only rollback to this owner PID;
+    # the leading 96 bits remain unpredictable for cooperating descendants.
+    owner_token = secrets.token_hex(12) + f"{int(owner_pid):08x}"
     parent_fd = -1
     temp_name = ""
     token_created = False
@@ -452,6 +543,7 @@ def acquire_lock_once(
             lock_stat = lock_path_stat
         finally:
             os.close(lock_fd)
+        _wait_acquire_gate("TSURI_TITLE_EXTERIOR_LOCK_AFTER_CREATE_GATE")
         try:
             token_entry = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
             token_exists = True
@@ -463,7 +555,13 @@ def acquire_lock_once(
                 raise LockBoundaryError("existing evidence lock token cannot be adopted by a new lock")
             _token_entry_from_dir(parent_fd, token_path.name)
             raise LockBoundaryError("existing evidence lock token cannot be adopted")
-        fd, temp_name = tempfile.mkstemp(prefix=f".{token_path.name}.", dir=token_path.parent)
+        temp_name = f".{token_path.name}.{owner_pid}.pending"
+        fd = os.open(
+            temp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=parent_fd,
+        )
         try:
             os.fchmod(fd, 0o600)
             os.write(fd, (owner_token + "\n").encode("utf-8"))
@@ -475,6 +573,7 @@ def acquire_lock_once(
         token_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
         token_identity = (token_stat.st_dev, token_stat.st_ino)
         _token_entry_from_dir(parent_fd, token_path.name)
+        _wait_acquire_gate("TSURI_TITLE_EXTERIOR_LOCK_AFTER_TOKEN_GATE")
         print(f"{owner_pid}\t{owner_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_stat.st_dev}:{token_stat.st_ino}")
         return 0
     except (OSError, subprocess.SubprocessError) as error:
@@ -486,7 +585,8 @@ def acquire_lock_once(
     finally:
         if temp_name:
             try:
-                os.unlink(temp_name)
+                if parent_fd >= 0:
+                    os.unlink(temp_name, dir_fd=parent_fd)
             except FileNotFoundError:
                 pass
         if parent_fd >= 0:
@@ -516,14 +616,25 @@ def rollback_acquired_lock(
         parent_fd = _MUTEX_PARENT_FDS.get(mutex_fd)
         if parent_fd is None:
             raise LockBoundaryError("evidence lock rollback parent handle is unavailable")
+        if not _remove_owned_token_staging_temp(parent_fd, token_path, owner_pid):
+            return False
         try:
             lock_path_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             try:
-                os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                token_path_stat, token_value = _token_entry_from_dir(parent_fd, token_path.name)
             except FileNotFoundError:
                 return True
-            return False
+            except (LockBoundaryError, OSError, UnicodeError):
+                return False
+            if (
+                not _token_belongs_to_owner(token_value, owner_pid)
+                or token_path_stat.st_nlink != 1
+            ):
+                return False
+            os.unlink(token_path.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            return True
         if not stat.S_ISREG(lock_path_stat.st_mode) or lock_path_stat.st_uid != os.getuid():
             return False
         lock_fd = os.open(
@@ -551,7 +662,7 @@ def rollback_acquired_lock(
         except (LockBoundaryError, OSError, UnicodeError):
             return False
         if token_value is not None and (
-            len(token_value) != 32 or any(character not in "0123456789abcdef" for character in token_value)
+            not _token_belongs_to_owner(token_value, owner_pid)
         ):
             return False
 

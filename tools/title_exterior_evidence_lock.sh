@@ -8,6 +8,10 @@
 TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR:-/private/tmp/tsuri_title_exterior_evidence_publish.lock}"
 TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH="${TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.mutex"
 TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
+TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_PATH=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_TOKEN_PATH=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_MUTEX_PATH=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE="${TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token"
@@ -48,9 +52,109 @@ title_exterior_is_owned_fixture_worktree() {
 title_exterior_barrier_marker_inode=""
 title_exterior_barrier_marker_owner=""
 title_exterior_barrier_marker_content=""
+title_exterior_barrier_marker_pending=0
+title_exterior_barrier_marker_path=""
+title_exterior_barrier_marker_tmp=""
+
+title_exterior_remove_pending_barrier_path() {
+	local marker="$1" expected_uid="$2" helper_path
+	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
+	[[ -n "$marker" && -e "$marker" && ! -L "$marker" ]] || return 0
+	python3 - "$helper_path" "$marker" "$expected_uid" <<'PY'
+import importlib.util
+import os
+import pathlib
+import stat
+import sys
+
+helper_path, marker_name, expected_uid = sys.argv[1:]
+expected_uid = int(expected_uid)
+marker = pathlib.Path(marker_name)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+parent_fd = -1
+marker_fd = -1
+try:
+    parent_fd = os.open(marker.parent, os.O_RDONLY | directory_flag | nofollow)
+    marker_fd = os.open(marker.name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+    fd_stat = os.fstat(marker_fd)
+    path_stat = os.stat(marker.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(fd_stat.st_mode)
+        or fd_stat.st_uid != expected_uid
+        or stat.S_IMODE(fd_stat.st_mode) != 0o600
+        or fd_stat.st_nlink < 1
+        or path_stat.st_nlink < 1
+        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+    ):
+        raise RuntimeError("pending barrier entry identity is not owned")
+    content = bytearray()
+    while True:
+        chunk = os.read(marker_fd, 65536)
+        if not chunk:
+            break
+        content.extend(chunk)
+    identity = f"{fd_stat.st_dev}:{fd_stat.st_ino}"
+finally:
+    if marker_fd >= 0:
+        os.close(marker_fd)
+    if parent_fd >= 0:
+        os.close(parent_fd)
+if not marker.exists() and not marker.is_symlink():
+    raise SystemExit(0)
+spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", helper_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+module.safe_remove_marker(marker, identity, expected_uid, bytes(content))
+PY
+}
+
+title_exterior_cleanup_pending_barrier_marker() {
+	local cleanup_failed=0 expected_uid
+	[[ "$title_exterior_barrier_marker_pending" == "1" ]] || return 0
+	expected_uid="$(id -u)"
+	if [[ -n "$title_exterior_barrier_marker_path" ]]; then
+		if [[ -L "$title_exterior_barrier_marker_path" || ! -e "$title_exterior_barrier_marker_path" ]]; then
+			cleanup_failed=1
+		else
+			title_exterior_remove_pending_barrier_path "$title_exterior_barrier_marker_path" "$expected_uid" || cleanup_failed=1
+		fi
+	fi
+	if [[ -n "$title_exterior_barrier_marker_tmp" ]]; then
+		if [[ -L "$title_exterior_barrier_marker_tmp" || ! -e "$title_exterior_barrier_marker_tmp" ]]; then
+			cleanup_failed=1
+		else
+			title_exterior_remove_pending_barrier_path "$title_exterior_barrier_marker_tmp" "$expected_uid" || cleanup_failed=1
+		fi
+	fi
+	if [[ "$cleanup_failed" == "0" ]]; then
+		title_exterior_barrier_marker_pending=0
+		title_exterior_barrier_marker_path=""
+		title_exterior_barrier_marker_tmp=""
+	fi
+	[[ "$cleanup_failed" == "0" ]]
+}
+
+title_exterior_acknowledge_barrier_marker() {
+	title_exterior_barrier_marker_pending=0
+}
+
+title_exterior_wait_barrier_creation_gate() {
+	local gate_env="$1" gate fixture_root
+	gate="${!gate_env:-}"
+	[[ -n "$gate" ]] || return 0
+	fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
+	title_exterior_is_owned_fixture_root "$fixture_root" || return 125
+	[[ "$(dirname "$gate")" == "$fixture_root" && -f "$gate" && ! -L "$gate" ]] || return 125
+	printf '%s\n' "$$" >"$gate" || return 125
+	while [[ -e "$gate" || -L "$gate" ]]; do
+		sleep 0.05
+	done
+}
 
 title_exterior_prepare_barrier_marker() {
-	local marker="$1" gate="$2" fixture_root parent gate_parent marker_base gate_base marker_tmp
+	local marker="$1" gate="$2" fixture_root parent gate_parent marker_base gate_base
 	fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
 	title_exterior_is_owned_fixture_root "$fixture_root" || return 1
 	parent="$(dirname "$marker")"
@@ -61,25 +165,39 @@ title_exterior_prepare_barrier_marker() {
 	[[ "$(cd "$parent" 2>/dev/null && pwd -P)" == "$fixture_root" ]] || return 1
 	[[ "$marker_base" =~ ^[A-Za-z0-9._-]+$ && "$gate_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
 	[[ ! -e "$marker" && ! -L "$marker" && -f "$gate" && ! -L "$gate" ]] || return 1
-	marker_tmp="$(mktemp "$fixture_root/.u04_lock_barrier_marker.XXXXXX")" || return 1
-	printf '%s\n' "$$" >"$marker_tmp"
-	if ! ln "$marker_tmp" "$marker"; then
-		unlink "$marker_tmp"
-		return 1
-	fi
-	unlink "$marker_tmp"
-	title_exterior_barrier_marker_inode="$(stat -f '%d:%i' "$marker" 2>/dev/null || true)"
-	title_exterior_barrier_marker_owner="$(stat -f '%Su' "$marker" 2>/dev/null || true)"
+	title_exterior_barrier_marker_path="$marker"
+	title_exterior_barrier_marker_tmp="${TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH:-$fixture_root/.u04_lock_barrier_marker.$$.$RANDOM}"
+	[[ "$(dirname "$title_exterior_barrier_marker_tmp")" == "$fixture_root" && "$(basename "$title_exterior_barrier_marker_tmp")" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+	while [[ -e "$title_exterior_barrier_marker_tmp" || -L "$title_exterior_barrier_marker_tmp" ]]; do
+		[[ -n "${TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH:-}" ]] && return 1
+		title_exterior_barrier_marker_tmp="$fixture_root/.u04_lock_barrier_marker.$$.$RANDOM"
+	done
+	title_exterior_barrier_marker_pending=1
+	( set -C; : >"$title_exterior_barrier_marker_tmp" ) || return 1
+	chmod 600 "$title_exterior_barrier_marker_tmp" || return 1
+	printf '%s\n' "$$" >"$title_exterior_barrier_marker_tmp" || return 1
+	title_exterior_barrier_marker_inode="$(stat -f '%d:%i' "$title_exterior_barrier_marker_tmp" 2>/dev/null || true)"
+	title_exterior_barrier_marker_owner="$(stat -f '%Su' "$title_exterior_barrier_marker_tmp" 2>/dev/null || true)"
 	title_exterior_barrier_marker_content="$$"
-	[[ -n "$title_exterior_barrier_marker_inode" && "$title_exterior_barrier_marker_owner" == "$(id -un)" ]]
+	[[ -n "$title_exterior_barrier_marker_inode" && "$title_exterior_barrier_marker_owner" == "$(id -un)" ]] || return 1
+	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE || return 1
+	ln "$title_exterior_barrier_marker_tmp" "$marker" || return 1
+	[[ "$(stat -f '%d:%i' "$marker" 2>/dev/null || true)" == "$title_exterior_barrier_marker_inode" ]] || return 1
+	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE || return 1
+	unlink "$title_exterior_barrier_marker_tmp" || return 1
+	title_exterior_barrier_marker_tmp=""
 }
 
 title_exterior_remove_barrier_marker() {
-	title_exterior_remove_barrier_marker_with_identity \
+	if title_exterior_remove_barrier_marker_with_identity \
 		"$1" \
 		"$title_exterior_barrier_marker_inode" \
 		"$title_exterior_barrier_marker_owner" \
-		"$title_exterior_barrier_marker_content"
+		"$title_exterior_barrier_marker_content"; then
+		title_exterior_acknowledge_barrier_marker
+	else
+		return 1
+	fi
 }
 
 title_exterior_remove_barrier_marker_with_identity() {
@@ -214,6 +332,10 @@ acquire_title_exterior_evidence_lock() {
 		return 0
 	fi
 	while true; do
+		TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=1
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_PATH="$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_TOKEN_PATH="$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_MUTEX_PATH="$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH"
 		set +e
 		acquire_output="$(python3 "$helper_path" try-acquire \
 			--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
@@ -222,11 +344,17 @@ acquire_title_exterior_evidence_lock() {
 			--owner-pid "$$")"
 		acquire_status=$?
 		set -e
-		[[ "$acquire_status" == "0" ]] && break
+		if [[ "$acquire_status" == "0" ]]; then
+			break
+		fi
 		if [[ "$acquire_status" != "75" ]]; then
 			echo "外装evidence publish lockのatomic取得に失敗しました: $TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" >&2
+			if rollback_title_exterior_evidence_lock_acquire; then
+				TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
+			fi
 			return 125
 		fi
+		TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
 		attempts=$((attempts + 1))
 		if [[ "$attempts" -ge 600 ]]; then
 			echo "外装evidence publish lockを取得できませんでした: $TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" >&2
@@ -237,9 +365,11 @@ acquire_title_exterior_evidence_lock() {
 	acquired_first_line="${acquire_output%%$'\n'*}"
 	IFS=$'\t' read -r acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra <<<"$acquired_first_line"
 	parsed_output="${acquired_pid}"$'\t'"${acquired_token}"$'\t'"${acquired_inode}"$'\t'"${acquired_token_inode}"
-	if [[ "$acquired_pid" != "$$" || ! "$acquired_token" =~ ^[0-9a-f]{32}$ || ! "$acquired_inode" =~ ^[0-9]+:[0-9]+$ || ! "$acquired_token_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+	if [[ "$acquired_pid" != "$$" || ! "$acquired_token" =~ ^[0-9a-f]{32}$ || ! "$acquired_inode" =~ ^[0-9]+:[0-9]+$ || ! "$acquired_token_inode" =~ ^[0-9]+:[0-9]+$ || -n "$acquired_extra" || "$parsed_output" != "$acquire_output" ]]; then
 		echo "外装evidence lock取得結果のowner/token/inodeが不正です。helper rollbackを実行します" >&2
-		rollback_title_exterior_evidence_lock_acquire || true
+		if rollback_title_exterior_evidence_lock_acquire; then
+			TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
+		fi
 		return 125
 	fi
 	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$acquired_pid"
@@ -248,14 +378,17 @@ acquire_title_exterior_evidence_lock() {
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN="$acquired_token"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE="$acquired_inode"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE="$acquired_token_inode"
-	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=1
-	if [[ -z "$acquired_extra" && "$parsed_output" == "$acquire_output" ]]; then
-		:
-	else
-		echo "外装evidence lock取得結果は4フィールド固定ではありません。helper rollbackを実行します" >&2
-		rollback_title_exterior_evidence_lock_acquire || true
+	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
+	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
+	if ! lock_matches_snapshot; then
+		echo "外装evidence lock取得後のsnapshotが不正です。helper rollbackを実行します" >&2
+		if rollback_title_exterior_evidence_lock_acquire; then
+			TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
+		fi
 		return 125
 	fi
+	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=1
+	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
 	# A standalone helper may arrive with stale inherited lock variables from a
 	# caller that previously owned this path.  Once shlock has granted this
 	# process the lock, publish-time checks must use the new local owner/token.
@@ -275,6 +408,12 @@ release_title_exterior_evidence_lock() {
 	local helper_path
 	trace_title_exterior_evidence_lock release_attempt
 	if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED" != "1" ]]; then
+		if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING" == "1" ]]; then
+			if ! rollback_title_exterior_evidence_lock_acquire; then
+				return 1
+			fi
+			TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
+		fi
 		return 0
 	fi
 	if [[ -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" || -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" ]]; then
@@ -302,4 +441,5 @@ release_title_exterior_evidence_lock() {
 		fi
 	trace_title_exterior_evidence_lock released
 	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
+	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
 }

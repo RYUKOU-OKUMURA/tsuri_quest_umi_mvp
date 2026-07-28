@@ -122,6 +122,7 @@ import os
 import signal
 import sys
 
+os.setsid()
 for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
@@ -141,6 +142,7 @@ import os
 import signal
 import sys
 
+os.setsid()
 for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
@@ -160,6 +162,7 @@ import os
 import signal
 import sys
 
+os.setsid()
 for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
@@ -181,6 +184,7 @@ import os
 import signal
 import sys
 
+os.setsid()
 for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
@@ -201,6 +205,7 @@ import os
 import signal
 import sys
 
+os.setsid()
 for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
@@ -221,6 +226,7 @@ import os
 import signal
 import sys
 
+os.setsid()
 for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
@@ -240,6 +246,7 @@ import os
 import signal
 import sys
 
+os.setsid()
 for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
@@ -462,6 +469,298 @@ PY
 	run_same_state_case same-state-early-signal early-signal TERM 143 || exit 1
 	run_same_state_case same-state-post-term post TERM 0 || exit 1
 	printf 'same-state-stage-minimal: happy=0 wrapper-hup=129 wrapper-int=130 wrapper-term=143 spawn-hup=129 term-ignore-kill=143 precreate-term-ignore-kill=143 precreate-assignment-term=143 early-term-second-signal=143 child-post-term=0 interrupt-wins=1 commit-wins=1 temp-lock-process-residue=0\n'
+    exit 0
+fi
+
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_resource_acquisition$'; then
+    # E6a: 協調helperが作成するresourceのcandidateを副作用前に公開し、
+    # temp-only/manifest-only/lock-onlyをknown identityだけで回収する。
+    source "$ROOT/tools/title_exterior_evidence_lock.sh"
+    export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
+    export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root"
+
+    assert_case_clean() {
+        local case_root="$1"
+        [[ ! -e "$case_root" && ! -L "$case_root" ]] || return 1
+        [[ -z "$(find "$fixture_root" -maxdepth 1 \( -name 'tsuri_title_exterior_same_state_capture.*' -o -name 'tsuri_title_exterior_baseline_home.*' -o -name 'tsuri_title_exterior_after_home.*' -o -name 'tsuri_title_exterior_same_state_transaction.*' \) -print -quit)" ]] || return 1
+        [[ -z "$(find "$fixture_root" -maxdepth 1 -type f -name '.tsuri_title_exterior_evidence_publish.lock.owner_token.*.pending' -print -quit)" ]] || return 1
+    }
+
+    run_e6a_root_case() {
+        local case_root="$fixture_root/e6a-root"
+        local product_worktree="$case_root/worktree"
+        local evidence_dir="$product_worktree/docs/qa/evidence/title"
+        local lock_path="$case_root/tsuri_title_exterior_evidence_publish.lock"
+        local target_path="$evidence_dir/published-target.png"
+        local marker_path="$fixture_root/e6a-root.marker"
+        local gate_path="$fixture_root/e6a-root.gate"
+        local product_log="$case_root/product.log"
+        local child_pid child_status=0
+        mkdir -p "$product_worktree/tools" "$evidence_dir"
+        cp "$ROOT/tools/title_exterior_same_state_capture.sh" "$product_worktree/tools/title_exterior_same_state_capture.sh"
+        cp "$ROOT/tools/title_exterior_evidence_lock.sh" "$product_worktree/tools/title_exterior_evidence_lock.sh"
+        cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
+        printf 'old evidence\n' >"$target_path"
+        : >"$gate_path"
+        TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+        TSURI_TITLE_EXTERIOR_RESOURCE_ROOT_MARKER="$marker_path" \
+        TSURI_TITLE_EXTERIOR_RESOURCE_ROOT_GATE="$gate_path" \
+        TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+        TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
+        TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
+        TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+            python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
+import os
+import signal
+import sys
+
+os.setsid()
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, signal.SIG_DFL)
+os.execv(sys.argv[1], [sys.argv[1]])
+PY
+        child_pid=$!
+        old_pid="$child_pid"
+        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
+        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
+        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        for _wait in $(seq 1 200); do [[ -f "$marker_path" ]] && break; sleep 0.02; done
+        [[ -f "$marker_path" && ! -L "$marker_path" ]] || return 1
+        kill -TERM "$child_pid"
+        wait "$child_pid" 2>/dev/null || child_status=$?
+        old_pid=""
+        [[ "$child_status" == 143 ]] || return 1
+        [[ ! -e "$marker_path" && ! -L "$marker_path" ]] || return 1
+        unlink "$gate_path"
+        [[ "$(<"$target_path")" == 'old evidence' ]] || return 1
+        find "$case_root" -depth -delete
+        assert_case_clean "$case_root"
+        printf 'e6a-root-after-create-signal: rc=143 roots=0 marker=0 target=unchanged process=0\n'
+    }
+
+    run_e6a_barrier_case() {
+        local kind="$1"
+        local case_root="$fixture_root/e6a-barrier-$kind"
+        local marker_path="$fixture_root/e6a-barrier-$kind.marker"
+        local temp_path="$fixture_root/e6a-barrier-$kind.temp"
+        local temp_gate_path="$fixture_root/e6a-barrier-$kind.temp.gate"
+        local link_gate_path="$fixture_root/e6a-barrier-$kind.link.gate"
+        local helper_path="$ROOT/tools/title_exterior_evidence_lock.sh"
+        local child_pid child_status=0 gate_pid active_gate
+        mkdir -p "$case_root"
+        if [[ "$kind" == temp ]]; then
+            active_gate="$temp_gate_path"
+        else
+            active_gate="$link_gate_path"
+        fi
+        : >"$active_gate"
+        : >"$fixture_root/e6a-barrier-$kind.gate-file"
+        TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+        TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+        TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp_path" \
+        TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$([[ "$kind" == temp ]] && printf '%s' "$temp_gate_path" || true)" \
+        TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE="$([[ "$kind" == link ]] && printf '%s' "$link_gate_path" || true)" \
+            bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$helper_path" "$marker_path" "$fixture_root/e6a-barrier-$kind.gate-file" >"$case_root/helper.log" 2>&1 &
+        child_pid=$!
+        old_pid="$child_pid"
+        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
+        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
+        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        for _wait in $(seq 1 200); do [[ -s "$active_gate" ]] && break; sleep 0.02; done
+        gate_pid="$(<"$active_gate")"
+        [[ "$gate_pid" =~ ^[0-9]+$ ]] || return 1
+        kill -KILL "$gate_pid"
+        wait "$child_pid" 2>/dev/null || child_status=$?
+        old_pid=""
+        [[ "$child_status" == 137 ]] || return 1
+        title_exterior_remove_pending_barrier_path "$marker_path" "$(id -u)" || return 1
+        title_exterior_remove_pending_barrier_path "$temp_path" "$(id -u)" || return 1
+        [[ ! -e "$marker_path" && ! -L "$marker_path" && ! -e "$temp_path" && ! -L "$temp_path" ]] || return 1
+        for _barrier_path in "$temp_gate_path" "$link_gate_path" "$fixture_root/e6a-barrier-$kind.gate-file"; do
+            unlink "$_barrier_path" 2>/dev/null || true
+        done
+        find "$case_root" -depth -delete
+        [[ ! -e "$case_root" && ! -L "$case_root" ]] || return 1
+        printf 'e6a-barrier-%s: rc=137 exact-partial-cleanup=0 process=0\n' "$kind"
+    }
+
+    run_e6a_lock_case() {
+        local kind="$1"
+        local case_root="$fixture_root/e6a-lock-$kind"
+        local lock_path="$case_root/tsuri_title_exterior_evidence_publish.lock"
+        local token_path="$lock_path.owner_token"
+        local mutex_path="$lock_path.mutex"
+        local gate_path="$fixture_root/e6a-lock-$kind.gate"
+        local staging_path="$case_root/.$(basename "$token_path").$$.pending"
+        local output_path="$case_root/output"
+        local helper_path="$ROOT/tools/title_exterior_atomic_publish.py"
+        local child_pid child_status=0 gate_pid
+        mkdir -p "$case_root"
+        : >"$gate_path"
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+            TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+            TSURI_TITLE_EXTERIOR_LOCK_AFTER_CREATE_GATE="$([[ "$kind" == after-create ]] && printf '%s' "$gate_path" || true)" \
+            TSURI_TITLE_EXTERIOR_LOCK_AFTER_TOKEN_GATE="$([[ "$kind" == after-token ]] && printf '%s' "$gate_path" || true)" \
+            python3 "$helper_path" try-acquire --lock-path "$lock_path" --token-path "$token_path" \
+                --mutex-path "$mutex_path" --owner-pid "$$" >"$output_path" 2>"$case_root/helper.log" &
+        child_pid=$!
+        old_pid="$child_pid"
+        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
+        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
+        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        for _wait in $(seq 1 200); do [[ -s "$gate_path" ]] && break; sleep 0.02; done
+        gate_pid="$(<"$gate_path")"
+        [[ "$gate_pid" =~ ^[0-9]+$ ]] || return 1
+        kill -KILL "$gate_pid"
+        wait "$child_pid" 2>/dev/null || child_status=$?
+        old_pid=""
+        [[ "$child_status" == 137 ]] || return 1
+        python3 "$helper_path" rollback-acquire --lock-path "$lock_path" --token-path "$token_path" \
+            --mutex-path "$mutex_path" --owner-pid "$$" || return 1
+        [[ ! -e "$lock_path" && ! -e "$token_path" && ! -e "$staging_path" ]] || return 1
+        unlink "$gate_path" 2>/dev/null || true
+        find "$case_root" -depth -delete
+        printf 'e6a-lock-%s: rc=137 rollback=0 lock=0 token=0 staging=0 process=0\n' "$kind"
+    }
+
+    run_e6a_token_only_case() {
+        local case_root="$fixture_root/e6a-lock-token-only"
+        local lock_path="$case_root/tsuri_title_exterior_evidence_publish.lock"
+        local token_path="$lock_path.owner_token"
+        local mutex_path="$lock_path.mutex"
+        local owner_suffix token_value
+        mkdir -p "$case_root"
+        owner_suffix="$(printf '%08x' "$$")"
+        token_value="0123456789abcdef01234567${owner_suffix}"
+        printf '%s\n' "$token_value" >"$token_path"
+        chmod 600 "$token_path"
+        python3 "$ROOT/tools/title_exterior_atomic_publish.py" rollback-acquire --lock-path "$lock_path" \
+            --token-path "$token_path" --mutex-path "$mutex_path" --owner-pid "$$"
+        [[ ! -e "$token_path" && ! -L "$token_path" ]] || return 1
+        find "$case_root" -depth -delete
+        printf 'e6a-lock-token-only: rc=0 token=0 process=0\n'
+    }
+
+    run_e6a_shell_acquire_case() {
+        local case_root="$fixture_root/e6a-lock-shell"
+        local lock_path="$case_root/tsuri_title_exterior_evidence_publish.lock"
+        local gate_path="$fixture_root/e6a-lock-shell.gate"
+        local child_pid child_status=0 gate_pid
+        mkdir -p "$case_root"
+        : >"$gate_path"
+        TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+        TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+        TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+        TSURI_TITLE_EXTERIOR_LOCK_AFTER_TOKEN_GATE="$gate_path" \
+            bash -c 'source "$1"; acquire_title_exterior_evidence_lock' bash "$ROOT/tools/title_exterior_evidence_lock.sh" >"$case_root/output" 2>"$case_root/helper.log" &
+        child_pid=$!
+        old_pid="$child_pid"
+        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
+        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
+        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        for _wait in $(seq 1 200); do [[ -s "$gate_path" ]] && break; sleep 0.02; done
+        gate_pid="$(<"$gate_path")"
+        [[ "$gate_pid" =~ ^[0-9]+$ ]] || return 1
+        kill -KILL "$gate_pid"
+        wait "$child_pid" 2>/dev/null || child_status=$?
+        old_pid=""
+        [[ "$child_status" == 125 ]] || return 1
+        [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]] || return 1
+        unlink "$gate_path" 2>/dev/null || true
+        find "$case_root" -depth -delete
+        printf 'e6a-lock-shell: rc=125 pending-rollback=0 lock=0 token=0 process=0\n'
+    }
+
+    run_e6a_precreate_case() {
+        local mode="$1"
+        local case_root="$fixture_root/e6a-precreate-$mode"
+        local product_worktree="$case_root/worktree"
+        local evidence_dir="$product_worktree/docs/qa/evidence/title"
+        local lock_path="$case_root/tsuri_title_exterior_evidence_publish.lock"
+        local target_path="$evidence_dir/published-target.png"
+        local gate_path="$fixture_root/e6a-precreate-$mode.gate"
+        local manifest_path="$fixture_root/e6a-precreate-$mode.manifest"
+        local product_log="$case_root/product.log"
+        local child_pid child_status=0 helper_pid partial_mode
+        mkdir -p "$product_worktree/tools" "$evidence_dir"
+        cp "$ROOT/tools/title_exterior_same_state_capture.sh" "$product_worktree/tools/title_exterior_same_state_capture.sh"
+        cp "$ROOT/tools/title_exterior_evidence_lock.sh" "$product_worktree/tools/title_exterior_evidence_lock.sh"
+        cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
+        printf 'old evidence\n' >"$target_path"
+        : >"$gate_path"
+        if [[ "$mode" == temp-only ]]; then
+            TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE="$gate_path"
+            TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE=""
+        else
+            TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE=""
+            TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE="$gate_path"
+        fi
+        case "$mode" in
+            temp-only) partial_mode="" ;;
+            empty) partial_mode="empty-manifest" ;;
+            partial) partial_mode="partial-manifest" ;;
+            manifest-only) partial_mode="manifest-only" ;;
+            *) return 1 ;;
+        esac
+        TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+        TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+        TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
+        TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
+        TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+        TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST="$manifest_path" \
+        TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE:-}" \
+        TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE:-}" \
+        TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_PARTIAL_MODE="$partial_mode" \
+            python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
+import os
+import signal
+import sys
+
+os.setsid()
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, signal.SIG_DFL)
+os.execv(sys.argv[1], [sys.argv[1]])
+PY
+        child_pid=$!
+        old_pid="$child_pid"
+        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
+        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
+        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        for _wait in $(seq 1 300); do [[ -s "$gate_path" ]] && break; sleep 0.02; done
+        [[ -s "$gate_path" ]] || return 1
+        helper_pid="$(<"$gate_path")"
+        [[ "$helper_pid" =~ ^[0-9]+$ ]] || return 1
+        kill -KILL "$helper_pid"
+        wait "$child_pid" 2>/dev/null || child_status=$?
+        old_pid=""
+        [[ "$child_status" == 125 ]] || return 1
+        [[ "$(<"$target_path")" == 'old evidence' ]] || return 1
+        [[ ! -e "$manifest_path" && ! -L "$manifest_path" ]] || return 1
+        [[ -z "$(find "$evidence_dir" -maxdepth 1 \( -name '.u04_same_state_stage.*' -o -name '..u04_same_state_stage.*.atomic.*' \) -print -quit)" ]] || return 1
+        [[ -z "$(find "$fixture_root" -maxdepth 1 -name 'tsuri_title_exterior_same_state_capture.*' -print -quit)" ]] || return 1
+        [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]] || return 1
+        unlink "$gate_path" 2>/dev/null || true
+        find "$case_root" -depth -delete
+        printf 'e6a-precreate-%s: rc=125 target=unchanged temp=0 manifest=0 roots=0 lock=0 process=0\n' "$mode"
+    }
+
+    run_e6a_root_case
+    run_e6a_barrier_case temp
+    run_e6a_barrier_case link
+    run_e6a_lock_case after-create
+    run_e6a_lock_case after-token
+    run_e6a_token_only_case
+    run_e6a_shell_acquire_case
+    run_e6a_precreate_case temp-only
+    run_e6a_precreate_case empty
+    run_e6a_precreate_case partial
+    run_e6a_precreate_case manifest-only
+    printf 'e6a-resource-acquisition: roots=0 barrier-partial=0 lock-pair-partial=0 token-only=0 precreate-partial=0 process=0\n'
     exit 0
 fi
 

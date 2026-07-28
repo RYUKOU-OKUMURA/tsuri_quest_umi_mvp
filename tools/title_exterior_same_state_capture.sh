@@ -58,20 +58,34 @@ stage_precreate_marker="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_PRECREATE_MARKER:-}"
 stage_precreate_gate="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_PRECREATE_GATE:-}"
 stage_precreate_assignment_marker="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ASSIGNMENT_MARKER:-}"
 stage_precreate_assignment_gate="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ASSIGNMENT_GATE:-}"
+stage_precreate_temp_gate="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE:-}"
+stage_precreate_manifest_gate="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE:-}"
 stage_after_capture_marker="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_MARKER:-}"
 stage_after_capture_gate="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_GATE:-}"
+stage_manifest_marker="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_MARKER:-}"
+stage_manifest_gate="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_GATE:-}"
+stage_before_atomic_marker="${TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_MARKER:-}"
+stage_before_atomic_gate="${TSURI_TITLE_EXTERIOR_STAGE_BEFORE_ATOMIC_GATE:-}"
+stage_after_atomic_marker="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_ATOMIC_MARKER:-}"
+stage_after_atomic_gate="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_ATOMIC_GATE:-}"
 early_phase_marker="${TSURI_TITLE_EXTERIOR_EARLY_PHASE_MARKER:-}"
 early_phase_gate="${TSURI_TITLE_EXTERIOR_EARLY_PHASE_GATE:-}"
 early_cleanup_marker="${TSURI_TITLE_EXTERIOR_EARLY_CLEANUP_MARKER:-}"
 early_cleanup_gate="${TSURI_TITLE_EXTERIOR_EARLY_CLEANUP_GATE:-}"
+resource_root_marker="${TSURI_TITLE_EXTERIOR_RESOURCE_ROOT_MARKER:-}"
+resource_root_gate="${TSURI_TITLE_EXTERIOR_RESOURCE_ROOT_GATE:-}"
 pause_marker_created=0
 pause_marker_device_inode=""
 pause_marker_owner=""
 pause_marker_content=""
 capture_root=""
+capture_root_inode=""
 baseline_home=""
+baseline_home_inode=""
 after_home=""
+after_home_inode=""
 transaction_root=""
+transaction_root_inode=""
 transaction_committed=0
 stage_spawn_marker_created=0
 stage_spawn_marker_device_inode=""
@@ -93,6 +107,10 @@ early_phase_marker_owner=""
 early_phase_marker_content=""
 early_phase_marker_tmp=""
 early_phase_marker_tmp_inode=""
+resource_root_marker_created=0
+resource_root_marker_device_inode=""
+resource_root_marker_owner=""
+resource_root_marker_content=""
 stage_precreate_assignment_marker_created=0
 stage_precreate_assignment_marker_device_inode=""
 stage_precreate_assignment_marker_owner=""
@@ -120,6 +138,113 @@ active_stage_parent=""
 active_stage_pgid=""
 active_stage_command=""
 
+cleanup_reserved_directory() {
+	local path="$1" expected_identity="${2:-}"
+	[[ -n "$path" ]] || return 0
+	[[ ! -e "$path" && ! -L "$path" ]] && return 0
+	[[ "$expected_identity" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	[[ -d "$path" && ! -L "$path" ]] || return 125
+	python3 - "$path" "$(id -u)" "$expected_identity" <<'PY'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+expected_uid = int(sys.argv[2])
+expected_identity = sys.argv[3]
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+fd = os.open(path, os.O_RDONLY | directory_flag | nofollow)
+try:
+    fd_stat = os.fstat(fd)
+    path_stat = os.stat(path, follow_symlinks=False)
+    if (
+        not stat.S_ISDIR(fd_stat.st_mode)
+        or fd_stat.st_uid != expected_uid
+        or stat.S_IMODE(fd_stat.st_mode) != 0o700
+        or fd_stat.st_nlink < 2
+        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+        or path_stat.st_nlink < 2
+        or f"{fd_stat.st_dev}:{fd_stat.st_ino}" != expected_identity
+        or f"{path_stat.st_dev}:{path_stat.st_ino}" != expected_identity
+    ):
+        raise SystemExit(125)
+finally:
+    os.close(fd)
+PY
+	find "$path" -depth -delete || return 125
+	[[ ! -e "$path" && ! -L "$path" ]]
+}
+
+reserve_owned_marker_temp() {
+	local destination="$1" fixture_root="$2" candidate
+	candidate="$fixture_root/.u04_lock_barrier_marker.$$.$RANDOM"
+	while [[ -e "$candidate" || -L "$candidate" ]]; do
+		candidate="$fixture_root/.u04_lock_barrier_marker.$$.$RANDOM"
+	done
+	# Publish the exact candidate before the O_EXCL creation side effect.
+	printf -v "$destination" '%s' "$candidate"
+	( set -C; : >"$candidate" ) || return 125
+	local candidate_inode
+	candidate_inode="$(stat -f '%d:%i' "$candidate" 2>/dev/null || true)"
+	printf -v "${destination}_inode" '%s' "$candidate_inode"
+	[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	chmod 600 "$candidate" || return 125
+	python3 - "$candidate" "$(id -u)" "$candidate_inode" <<'PY'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+expected_uid = int(sys.argv[2])
+expected_identity = sys.argv[3]
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, os.O_RDONLY | nofollow)
+try:
+    fd_stat = os.fstat(fd)
+    path_stat = os.stat(path, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(fd_stat.st_mode)
+        or fd_stat.st_uid != expected_uid
+        or stat.S_IMODE(fd_stat.st_mode) != 0o600
+        or fd_stat.st_nlink != 1
+        or path_stat.st_nlink != 1
+        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+        or f"{fd_stat.st_dev}:{fd_stat.st_ino}" != expected_identity
+        or f"{path_stat.st_dev}:{path_stat.st_ino}" != expected_identity
+    ):
+        raise SystemExit(125)
+finally:
+    os.close(fd)
+PY
+}
+
+cleanup_owned_marker_temp() {
+	local path="$1" inode="$2" owner="$3" content="$4"
+	if [[ -z "$inode" ]]; then
+		title_exterior_remove_pending_barrier_path "$path" "$(id -u)"
+	else
+		title_exterior_remove_barrier_marker_with_identity "$path" "$inode" "$owner" "$content"
+	fi
+}
+
+cleanup_known_stage_pause_markers() {
+	local cleanup_failed=0 marker
+	for marker in \
+		"$stage_precreate_marker" \
+		"$stage_manifest_marker" \
+		"$stage_before_atomic_marker" \
+		"$stage_after_capture_marker" \
+		"$stage_after_atomic_marker"; do
+		if [[ -n "$marker" && -e "$marker" && ! -L "$marker" ]]; then
+			if ! title_exterior_remove_pending_barrier_path "$marker" "$(id -u)"; then
+				cleanup_failed=1
+			fi
+		fi
+	done
+	[[ "$cleanup_failed" == "0" ]]
+}
+
 early_cleanup_capture() {
 	local exit_status="${1:-$?}"
 	local cleanup_failed=0
@@ -130,12 +255,16 @@ early_cleanup_capture() {
 	trap '' HUP INT TERM
 	trap - EXIT ERR
 	set +e
+	if ! title_exterior_cleanup_pending_barrier_marker; then
+		cleanup_failed=1
+	fi
 	if [[ -n "$early_cleanup_marker" ]]; then
 		if title_exterior_prepare_barrier_marker "$early_cleanup_marker" "$early_cleanup_gate"; then
 			early_cleanup_marker_created=1
 			early_cleanup_marker_device_inode="$title_exterior_barrier_marker_inode"
 			early_cleanup_marker_owner="$title_exterior_barrier_marker_owner"
 			early_cleanup_marker_content="$title_exterior_barrier_marker_content"
+			title_exterior_acknowledge_barrier_marker
 			while [[ -e "$early_cleanup_gate" || -L "$early_cleanup_gate" ]]; do
 				sleep 0.05
 			done
@@ -145,8 +274,14 @@ early_cleanup_capture() {
 		fi
 	fi
 	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
-		if [[ -n "${_early_path:-}" && -d "$_early_path" && ! -L "$_early_path" ]]; then
-			find "$_early_path" -depth -delete || cleanup_failed=1
+		case "$_early_path" in
+			"$capture_root") _early_identity="$capture_root_inode" ;;
+			"$baseline_home") _early_identity="$baseline_home_inode" ;;
+			"$after_home") _early_identity="$after_home_inode" ;;
+			*) _early_identity="" ;;
+		esac
+		if ! cleanup_reserved_directory "$_early_path" "$_early_identity"; then
+			cleanup_failed=1
 		fi
 	done
 	if [[ "$early_phase_marker_created" == "1" ]]; then
@@ -160,9 +295,8 @@ early_cleanup_capture() {
 		early_phase_marker_created=0
 	fi
 	if [[ -n "$early_phase_marker_tmp" && -e "$early_phase_marker_tmp" && ! -L "$early_phase_marker_tmp" ]]; then
-		if ! title_exterior_remove_barrier_marker_with_identity \
-			"$early_phase_marker_tmp" "$early_phase_marker_tmp_inode" "$early_phase_marker_owner" "$early_phase_marker_content";
-		then
+		if ! cleanup_owned_marker_temp \
+			"$early_phase_marker_tmp" "$early_phase_marker_tmp_inode" "$early_phase_marker_owner" "$early_phase_marker_content"; then
 			cleanup_failed=1
 		fi
 	fi
@@ -175,6 +309,16 @@ early_cleanup_capture() {
 			cleanup_failed=1
 		fi
 		early_cleanup_marker_created=0
+	fi
+	if [[ "$resource_root_marker_created" == "1" && -e "$resource_root_marker" && ! -L "$resource_root_marker" ]]; then
+		if ! title_exterior_remove_barrier_marker_with_identity \
+			"$resource_root_marker" "$resource_root_marker_device_inode" "$resource_root_marker_owner" "$resource_root_marker_content"; then
+			cleanup_failed=1
+		fi
+		resource_root_marker_created=0
+	fi
+	if ! title_exterior_cleanup_pending_barrier_marker; then
+		cleanup_failed=1
 	fi
 	[[ "$cleanup_failed" == "0" ]] || exit_status=125
 	if [[ "$cleanup_failed" == "0" && -n "$deferred_stage_signal" ]]; then
@@ -251,17 +395,110 @@ validate_pause_path marker "$stage_precreate_marker"
 validate_pause_path gate "$stage_precreate_gate"
 validate_pause_path marker "$stage_precreate_assignment_marker"
 validate_pause_path gate "$stage_precreate_assignment_gate"
+validate_pause_path gate "$stage_precreate_temp_gate"
+validate_pause_path gate "$stage_precreate_manifest_gate"
 validate_pause_path marker "$stage_after_capture_marker"
 validate_pause_path gate "$stage_after_capture_gate"
+validate_pause_path marker "$stage_manifest_marker"
+validate_pause_path gate "$stage_manifest_gate"
+validate_pause_path marker "$stage_before_atomic_marker"
+validate_pause_path gate "$stage_before_atomic_gate"
+validate_pause_path marker "$stage_after_atomic_marker"
+validate_pause_path gate "$stage_after_atomic_gate"
 validate_pause_path marker "$early_phase_marker"
 validate_pause_path gate "$early_phase_gate"
 validate_pause_path marker "$early_cleanup_marker"
 validate_pause_path gate "$early_cleanup_gate"
-capture_root="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_same_state_capture.XXXXXX")"
+validate_pause_path marker "$resource_root_marker"
+validate_pause_path gate "$resource_root_gate"
+reserve_owned_directory() {
+	local destination="$1" prefix="$2" candidate
+	while :; do
+		candidate="$prefix.$$.$RANDOM"
+		[[ ! -e "$candidate" && ! -L "$candidate" ]] && break
+	done
+	# Publish the cleanup-visible candidate before the mkdir side effect.
+	printf -v "$destination" '%s' "$candidate"
+	mkdir -m 700 "$candidate" || return 125
+	local candidate_inode
+	candidate_inode="$(stat -f '%d:%i' "$candidate" 2>/dev/null || true)"
+	printf -v "${destination}_inode" '%s' "$candidate_inode"
+	[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	python3 - "$candidate" "$(id -u)" "$candidate_inode" <<'PY'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+expected_uid = int(sys.argv[2])
+expected_identity = sys.argv[3]
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+fd = os.open(path, os.O_RDONLY | directory_flag | nofollow)
+try:
+    fd_stat = os.fstat(fd)
+    path_stat = os.stat(path, follow_symlinks=False)
+    if (
+        not stat.S_ISDIR(fd_stat.st_mode)
+        or fd_stat.st_uid != expected_uid
+        or stat.S_IMODE(fd_stat.st_mode) != 0o700
+        or fd_stat.st_nlink < 2
+        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+        or path_stat.st_nlink < 2
+        or f"{fd_stat.st_dev}:{fd_stat.st_ino}" != expected_identity
+        or f"{path_stat.st_dev}:{path_stat.st_ino}" != expected_identity
+    ):
+        raise SystemExit(125)
+finally:
+    os.close(fd)
+PY
+}
+
+prepare_resource_root_hook() {
+	[[ -n "$resource_root_marker" ]] || return 0
+	title_exterior_prepare_barrier_marker "$resource_root_marker" "$resource_root_gate" || return 125
+	resource_root_marker_created=1
+	resource_root_marker_device_inode="$title_exterior_barrier_marker_inode"
+	resource_root_marker_owner="$title_exterior_barrier_marker_owner"
+	resource_root_marker_content="$title_exterior_barrier_marker_content"
+	title_exterior_acknowledge_barrier_marker
+}
+
+wait_resource_root_hook() {
+	local attempt
+	[[ "$resource_root_marker_created" == "1" ]] || return 0
+	for attempt in $(seq 1 600); do
+		if [[ ! -e "$resource_root_gate" && ! -L "$resource_root_gate" ]]; then
+			if ! title_exterior_remove_barrier_marker_with_identity \
+				"$resource_root_marker" "$resource_root_marker_device_inode" "$resource_root_marker_owner" "$resource_root_marker_content"; then
+				return 125
+			fi
+			resource_root_marker_created=0
+			title_exterior_acknowledge_barrier_marker
+			return 0
+		fi
+		sleep 0.05
+	done
+	return 125
+}
+
+if ! reserve_owned_directory capture_root "$capture_temp_parent/tsuri_title_exterior_same_state_capture"; then
+	early_cleanup_capture 125
+fi
 baseline_root="$capture_root/baseline"
 after_root="$capture_root/after"
-baseline_home="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_baseline_home.XXXXXX")"
-after_home="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_after_home.XXXXXX")"
+if ! reserve_owned_directory baseline_home "$capture_temp_parent/tsuri_title_exterior_baseline_home"; then
+	early_cleanup_capture 125
+fi
+if ! reserve_owned_directory after_home "$capture_temp_parent/tsuri_title_exterior_after_home"; then
+	early_cleanup_capture 125
+fi
+if ! prepare_resource_root_hook; then
+	early_cleanup_capture 125
+fi
+if ! wait_resource_root_hook; then
+	early_cleanup_capture 125
+fi
 transaction_parent="${TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT:-/private/tmp}"
 transaction_targets=()
 for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
@@ -308,7 +545,7 @@ prepare_early_phase_hook() {
 	[[ "$marker_parent" == "$fixture_root_path" && "$gate_parent" == "$fixture_root_path" ]] || return 125
 	[[ "$marker_base" =~ ^[A-Za-z0-9._-]+$ && "$gate_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 125
 	[[ ! -e "$early_phase_marker" && ! -L "$early_phase_marker" && -f "$early_phase_gate" && ! -L "$early_phase_gate" ]] || return 125
-	early_phase_marker_tmp="$(mktemp "$fixture_root_path/.u04_lock_barrier_marker.XXXXXX")" || return 125
+	reserve_owned_marker_temp early_phase_marker_tmp "$fixture_root_path" || return 125
 	early_phase_marker_tmp_inode="$(stat -f '%d:%i' "$early_phase_marker_tmp" 2>/dev/null || true)"
 	early_phase_marker_device_inode="$early_phase_marker_tmp_inode"
 	early_phase_marker_owner="$(stat -f '%Su' "$early_phase_marker_tmp" 2>/dev/null || true)"
@@ -349,8 +586,14 @@ cleanup_early_phase_setup_failure() {
 	trap - EXIT ERR
 	set +e
 	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
-		if [[ -n "${_early_path:-}" && -d "$_early_path" && ! -L "$_early_path" ]]; then
-			find "$_early_path" -depth -delete || cleanup_failed=1
+		case "$_early_path" in
+			"$capture_root") _early_identity="$capture_root_inode" ;;
+			"$baseline_home") _early_identity="$baseline_home_inode" ;;
+			"$after_home") _early_identity="$after_home_inode" ;;
+			*) _early_identity="" ;;
+		esac
+		if ! cleanup_reserved_directory "$_early_path" "$_early_identity"; then
+			cleanup_failed=1
 		fi
 	done
 	if [[ "$early_phase_marker_created" == "1" && -e "$early_phase_marker" && ! -L "$early_phase_marker" ]]; then
@@ -361,9 +604,8 @@ cleanup_early_phase_setup_failure() {
 		fi
 	fi
 	if [[ -n "$early_phase_marker_tmp" && -e "$early_phase_marker_tmp" && ! -L "$early_phase_marker_tmp" ]]; then
-		if ! title_exterior_remove_barrier_marker_with_identity \
-			"$early_phase_marker_tmp" "$early_phase_marker_tmp_inode" "$early_phase_marker_owner" "$early_phase_marker_content";
-		then
+		if ! cleanup_owned_marker_temp \
+			"$early_phase_marker_tmp" "$early_phase_marker_tmp_inode" "$early_phase_marker_owner" "$early_phase_marker_content"; then
 			cleanup_failed=1
 		fi
 	fi
@@ -377,6 +619,7 @@ prepare_stage_spawn_hook() {
 	stage_spawn_marker_device_inode="$title_exterior_barrier_marker_inode"
 	stage_spawn_marker_owner="$title_exterior_barrier_marker_owner"
 	stage_spawn_marker_content="$title_exterior_barrier_marker_content"
+	title_exterior_acknowledge_barrier_marker
 }
 
 cleanup_stage_spawn_hook() {
@@ -415,7 +658,7 @@ prepare_stage_precreate_assignment_hook() {
 	[[ "$marker_parent" == "$fixture_root_path" && "$gate_parent" == "$fixture_root_path" ]] || return 125
 	[[ "$marker_base" =~ ^[A-Za-z0-9._-]+$ && "$gate_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 125
 	[[ ! -e "$stage_precreate_assignment_marker" && ! -L "$stage_precreate_assignment_marker" && -f "$stage_precreate_assignment_gate" && ! -L "$stage_precreate_assignment_gate" ]] || return 125
-	stage_precreate_assignment_tmp="$(mktemp "$fixture_root_path/.u04_lock_barrier_marker.XXXXXX")" || return 125
+	reserve_owned_marker_temp stage_precreate_assignment_tmp "$fixture_root_path" || return 125
 	stage_precreate_assignment_tmp_inode="$(stat -f '%d:%i' "$stage_precreate_assignment_tmp" 2>/dev/null || true)"
 	stage_precreate_assignment_marker_device_inode="$stage_precreate_assignment_tmp_inode"
 	stage_precreate_assignment_marker_owner="$(stat -f '%Su' "$stage_precreate_assignment_tmp" 2>/dev/null || true)"
@@ -441,10 +684,9 @@ cleanup_stage_precreate_assignment_hook() {
 		fi
 	fi
 	if [[ -n "$stage_precreate_assignment_tmp" && -e "$stage_precreate_assignment_tmp" && ! -L "$stage_precreate_assignment_tmp" ]]; then
-		if ! title_exterior_remove_barrier_marker_with_identity \
+		if ! cleanup_owned_marker_temp \
 			"$stage_precreate_assignment_tmp" "$stage_precreate_assignment_tmp_inode" \
-			"$stage_precreate_assignment_marker_owner" "$stage_precreate_assignment_marker_content";
-		then
+			"$stage_precreate_assignment_marker_owner" "$stage_precreate_assignment_marker_content"; then
 			cleanup_failed=1
 		fi
 	fi
@@ -466,6 +708,59 @@ wait_stage_precreate_assignment_hook() {
 	return 125
 }
 
+recover_stage_pending_identity() {
+	local manifest_path="$1" temp_parent="$2" temp_name="$3" output status
+	set +e
+	output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+
+manifest_path, temp_parent, temp_name, expected_uid = sys.argv[1:]
+expected_uid = int(expected_uid)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+
+
+def inspect(path: str, parent_fd: int | None = None, name: str | None = None) -> str:
+    try:
+        fd = os.open(name if parent_fd is not None else path, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return "-"
+    try:
+        fd_stat = os.fstat(fd)
+        path_stat = os.stat(name if parent_fd is not None else path, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(fd_stat.st_mode)
+            or fd_stat.st_uid != expected_uid
+            or stat.S_IMODE(fd_stat.st_mode) != 0o600
+            or fd_stat.st_nlink != 1
+            or path_stat.st_nlink != 1
+            or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+        ):
+            raise SystemExit(125)
+        return f"{fd_stat.st_dev}:{fd_stat.st_ino}"
+    finally:
+        os.close(fd)
+
+
+manifest_identity = inspect(manifest_path)
+parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
+try:
+    temp_identity = inspect(temp_parent, parent_fd, temp_name)
+finally:
+    os.close(parent_fd)
+print(f"{temp_identity}\t{manifest_identity}")
+PY
+ )"
+	status=$?
+	set -e
+	[[ "$status" == "0" && "$output" =~ ^(-|[0-9]+:[0-9]+)$'\t'(-|[0-9]+:[0-9]+)$ ]] || return 125
+	local recovered_temp="${output%%$'\t'*}" recovered_manifest="${output#*$'\t'}"
+	[[ "$recovered_temp" == "-" ]] || pending_stage_temp_inode="$recovered_temp"
+	[[ "$recovered_manifest" == "-" ]] || pending_stage_temp_manifest_inode="$recovered_manifest"
+}
+
 cleanup_stage_temp_manifest() {
 	local manifest_path="$active_stage_temp_manifest" manifest_inode="$active_stage_temp_manifest_inode"
 	local temp_name="$active_stage_temp_name" temp_parent="$active_stage_temp_parent"
@@ -479,7 +774,33 @@ cleanup_stage_temp_manifest() {
 		target_name="$pending_stage_temp_target_name"
 	fi
 	[[ -n "$manifest_path" ]] || return 0
-	[[ -n "$manifest_inode" && -n "$temp_name" && -n "$temp_parent" ]] || return 125
+	[[ -n "$temp_name" && -n "$temp_parent" ]] || return 125
+	if [[ -z "$manifest_inode" || -z "$temp_identity" ]]; then
+		pending_stage_temp_name="$temp_name"
+		pending_stage_temp_parent="$temp_parent"
+		pending_stage_temp_inode="$temp_identity"
+		pending_stage_temp_manifest="$manifest_path"
+		pending_stage_temp_manifest_inode="$manifest_inode"
+		recover_stage_pending_identity "$manifest_path" "$temp_parent" "$temp_name" || return 125
+		manifest_inode="$pending_stage_temp_manifest_inode"
+		temp_identity="$pending_stage_temp_inode"
+	fi
+	[[ -n "$manifest_inode" || -n "$temp_identity" ]] || {
+		active_stage_temp_name=""
+		active_stage_temp_parent=""
+		active_stage_temp_inode=""
+		active_stage_temp_target_name=""
+		active_stage_temp_manifest=""
+		active_stage_temp_manifest_inode=""
+		active_stage_temp_child_pid=""
+		pending_stage_temp_name=""
+		pending_stage_temp_parent=""
+		pending_stage_temp_inode=""
+		pending_stage_temp_target_name=""
+		pending_stage_temp_manifest=""
+		pending_stage_temp_manifest_inode=""
+		return 0
+	}
 	if [[ ! -e "$manifest_path" && ! -L "$manifest_path" ]]; then
 		if [[ -e "$temp_parent/$temp_name" || -L "$temp_parent/$temp_name" ]]; then
 			python3 - "$temp_parent" "$temp_name" "$temp_identity" "$(id -u)" <<'PY' || return 125
@@ -542,6 +863,7 @@ import os
 import re
 import stat
 import sys
+import time
 from pathlib import Path
 
 
@@ -695,14 +1017,43 @@ try:
     try:
         fields = data.decode("ascii").splitlines()
     except UnicodeDecodeError:
-        fail("manifest encoding changed")
-    if len(fields) != 1:
-        fail("manifest record count changed")
-    record = fields[0].split("\t")
-    if record[0] == "PENDING":
-        if len(record) != 6 or record[1] != expected_temp_name or record[2] != expected_temp_identity:
+        fields = []
+    candidate_record = fields[0].split("\t") if len(fields) == 1 else []
+    record = candidate_record
+    if (
+        len(fields) != 1
+        or (record and record[0] == "PENDING" and len(record) != 6)
+        or (record and record[0] == "READY" and len(record) != 7)
+        or not record
+        or record[0] not in {"PENDING", "READY"}
+    ):
+        record = ["PARTIAL"]
+    if record[0] == "PARTIAL":
+        temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
+        try:
+            try:
+                os.stat(expected_temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not expected_temp_identity:
+                    fail("partial manifest temp identity is unavailable")
+                unlink_exact_temp(
+                    temp_parent_fd,
+                    expected_temp_name,
+                    {0o600},
+                    expected_temp_identity,
+                    1,
+                )
+        finally:
+            os.close(temp_parent_fd)
+            temp_parent_fd = -1
+    elif record[0] == "PENDING":
+        if len(record) != 6 or record[1] != expected_temp_name or (expected_temp_identity and record[2] != expected_temp_identity):
             fail("pending manifest record changed")
         expected_pending_identity = record[2]
+        if not expected_temp_identity:
+            expected_temp_identity = expected_pending_identity
         try:
             expected_pending_uid = int(record[3])
             expected_pending_mode = int(record[4], 8)
@@ -720,17 +1071,18 @@ try:
             try:
                 pending_stat = os.stat(expected_temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
             except FileNotFoundError:
-                fail("pending temp is missing")
-            pending_mode = stat.S_IMODE(pending_stat.st_mode)
-            if pending_mode & 0o022:
-                fail("pending temp became writable")
-            unlink_exact_temp(
-                temp_parent_fd,
-                expected_temp_name,
-                {expected_pending_mode, pending_mode},
-                expected_pending_identity,
-                expected_pending_nlink,
-            )
+                pass
+            else:
+                pending_mode = stat.S_IMODE(pending_stat.st_mode)
+                if pending_mode & 0o022:
+                    fail("pending temp became writable")
+                unlink_exact_temp(
+                    temp_parent_fd,
+                    expected_temp_name,
+                    {expected_pending_mode, pending_mode},
+                    expected_pending_identity,
+                    expected_pending_nlink,
+                )
         finally:
             os.close(temp_parent_fd)
             temp_parent_fd = -1
@@ -749,9 +1101,11 @@ try:
             expected_temp_uid != expected_uid
             or expected_temp_mode & 0o022
             or expected_temp_nlink != 1
-            or expected_temp_inode != expected_temp_identity
+            or (expected_temp_identity and expected_temp_inode != expected_temp_identity)
         ):
             fail("ready temp owner/mode/nlink is invalid")
+        if not expected_temp_identity:
+            expected_temp_identity = expected_temp_inode
         temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
         try:
             try:
@@ -833,6 +1187,15 @@ prepare_stage_temp_manifest() {
 	fi
 	[[ ! -e "$manifest_path" && ! -L "$manifest_path" ]] || return 125
 	local precreate_output precreate_status temp_identity manifest_identity
+	# Publish every basename and parent before the helper can create either
+	# artifact.  A signal or helper KILL can therefore recover temp-only,
+	# manifest-only, or both-partial states without guessing a pathname.
+	pending_stage_temp_name="$temp_name"
+	pending_stage_temp_parent="$temp_parent"
+	pending_stage_temp_inode=""
+	pending_stage_temp_target_name="$target_name"
+	pending_stage_temp_manifest="$manifest_path"
+	pending_stage_temp_manifest_inode=""
 	set +e
 	precreate_output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" <<'PY'
 import os
@@ -844,6 +1207,7 @@ from pathlib import Path
 manifest = Path(sys.argv[1])
 temp_parent = Path(sys.argv[2])
 temp_name = sys.argv[3]
+import time
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -863,6 +1227,22 @@ cleanup_error = None
 
 def identity(value: os.stat_result) -> str:
     return f"{value.st_dev}:{value.st_ino}"
+
+
+def wait_precreate_gate(env_name: str) -> None:
+    gate_name = os.environ.get(env_name, "")
+    if not gate_name:
+        return
+    gate = Path(gate_name)
+    gate_fd = os.open(gate, os.O_WRONLY | nofollow | cloexec)
+    try:
+        os.ftruncate(gate_fd, 0)
+        os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(gate_fd)
+    finally:
+        os.close(gate_fd)
+    while gate.exists() or gate.is_symlink():
+        time.sleep(0.05)
 
 
 def unlink_if_owned(fd: int, name: str, expected: str, parent_fd: int) -> bool:
@@ -900,6 +1280,7 @@ try:
         or temp_stat.st_nlink != 1
     ):
         raise RuntimeError("same-state precreated temp identity is invalid")
+    wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE")
     manifest_fd = os.open(
         manifest_name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
@@ -919,9 +1300,31 @@ try:
         f"PENDING{chr(9)}{temp_name}{chr(9)}{temp_identity}{chr(9)}"
         f"{os.getuid()}{chr(9)}0600{chr(9)}1{chr(10)}"
     ).encode("ascii")
-    written = 0
-    while written < len(payload):
-        written += os.write(manifest_fd, payload[written:])
+    partial_mode = os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_PARTIAL_MODE", "")
+    if partial_mode == "empty-manifest":
+        wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE")
+    elif partial_mode == "partial-manifest":
+        partial_payload = payload[: max(1, len(payload) // 2)]
+        os.write(manifest_fd, partial_payload)
+        os.fsync(manifest_fd)
+        wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE")
+    elif partial_mode == "manifest-only":
+        written = 0
+        while written < len(payload):
+            written += os.write(manifest_fd, payload[written:])
+        os.fsync(manifest_fd)
+        os.unlink(temp_name, dir_fd=temp_parent_fd)
+        os.fsync(temp_parent_fd)
+        wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE")
+    else:
+        wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE")
+    if partial_mode in {"empty-manifest", "partial-manifest"}:
+        if partial_mode == "partial-manifest":
+            pass
+    else:
+        written = 0
+        while written < len(payload) and partial_mode != "manifest-only":
+            written += os.write(manifest_fd, payload[written:])
     os.fsync(manifest_fd)
     os.fsync(temp_parent_fd)
     os.fsync(manifest_parent_fd)
@@ -1813,6 +2216,10 @@ cleanup_capture() {
 	trap - EXIT ERR
 	trap '' HUP INT TERM
 	set +e
+	if ! title_exterior_cleanup_pending_barrier_marker; then
+		exit_status=125
+		pre_cleanup_failed=1
+	fi
 	if ! cleanup_active_stage_child; then
 		child_cleanup_failed=1
 		exit_status=125
@@ -1825,6 +2232,11 @@ cleanup_capture() {
 	if ! cleanup_stage_child_pid_file; then
 		exit_status=125
 		echo "same-state active stage child pid file cleanup failed; preserving diagnostic root: $capture_root" >&2
+	fi
+	if ! cleanup_known_stage_pause_markers; then
+		pre_cleanup_failed=1
+		exit_status=125
+		echo "same-state stage pause marker cleanup failed; preserving diagnostic root: $capture_root" >&2
 	fi
 	if ! cleanup_stage_spawn_hook; then
 		pre_cleanup_failed=1
@@ -1853,17 +2265,19 @@ cleanup_capture() {
 			echo "same-state rollback failed; preserving recovery transaction root: $transaction_root" >&2
 		fi
 	fi
-	if [[ -d "$capture_root" ]]; then
-		find "$capture_root" -depth -delete
+	if ! cleanup_reserved_directory "$capture_root" "$capture_root_inode"; then
+		exit_status=125
 	fi
-	if [[ -d "$baseline_home" ]]; then
-		find "$baseline_home" -depth -delete
+	if ! cleanup_reserved_directory "$baseline_home" "$baseline_home_inode"; then
+		exit_status=125
 	fi
-	if [[ -d "$after_home" ]]; then
-		find "$after_home" -depth -delete
+	if ! cleanup_reserved_directory "$after_home" "$after_home_inode"; then
+		exit_status=125
 	fi
-	if [[ "$rollback_failed" != "1" && -n "$transaction_root" && -d "$transaction_root" ]]; then
-		find "$transaction_root" -depth -delete
+	if [[ "$rollback_failed" != "1" && -n "$transaction_root" ]]; then
+		if ! cleanup_reserved_directory "$transaction_root" "$transaction_root_inode"; then
+			exit_status=125
+		fi
 	fi
 	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" ]]; then
 		if ! title_exterior_remove_barrier_marker_with_identity \
@@ -2023,7 +2437,7 @@ for state in normal empty occupied 3slot difficulty overwrite storage_blocked in
 	test -s "$capture_root/after/$state.png"
 done
 assert_clean_after_source
-transaction_root="$(mktemp -d "$transaction_parent/tsuri_title_exterior_same_state_transaction.XXXXXX")"
+reserve_owned_directory transaction_root "$transaction_parent/tsuri_title_exterior_same_state_transaction"
 mkdir -p "$transaction_root/backup" "$transaction_root/stage"
 for target in "${transaction_targets[@]}"; do
 	test -f "$target" && [[ ! -L "$target" ]]
