@@ -80,12 +80,16 @@ pause_marker_owner=""
 pause_marker_content=""
 capture_root=""
 capture_root_inode=""
+capture_root_reservation=""
 baseline_home=""
 baseline_home_inode=""
+baseline_home_reservation=""
 after_home=""
 after_home_inode=""
+after_home_reservation=""
 transaction_root=""
 transaction_root_inode=""
+transaction_root_reservation=""
 transaction_committed=0
 stage_spawn_marker_created=0
 stage_spawn_marker_device_inode=""
@@ -123,6 +127,7 @@ active_stage_temp_inode=""
 active_stage_temp_target_name=""
 active_stage_temp_manifest=""
 active_stage_temp_manifest_inode=""
+active_stage_temp_identity_manifest=""
 active_stage_temp_child_pid=""
 pending_stage_temp_name=""
 pending_stage_temp_parent=""
@@ -130,6 +135,7 @@ pending_stage_temp_inode=""
 pending_stage_temp_target_name=""
 pending_stage_temp_manifest=""
 pending_stage_temp_manifest_inode=""
+pending_stage_temp_identity_manifest=""
 stage_temp_cleanup_failed=0
 active_stage_pid=""
 active_stage_launch_pid=""
@@ -139,41 +145,132 @@ active_stage_pgid=""
 active_stage_command=""
 
 cleanup_reserved_directory() {
-	local path="$1" expected_identity="${2:-}"
+	local path="$1" expected_identity="${2:-}" reservation="${3:-}"
 	[[ -n "$path" ]] || return 0
-	[[ ! -e "$path" && ! -L "$path" ]] && return 0
-	[[ "$expected_identity" =~ ^[0-9]+:[0-9]+$ ]] || return 125
-	[[ -d "$path" && ! -L "$path" ]] || return 125
-	python3 - "$path" "$(id -u)" "$expected_identity" <<'PY'
+	[[ -n "$reservation" ]] || reservation="$path.reservation"
+	python3 - "$path" "$reservation" "$(id -u)" "$expected_identity" <<'PY'
 import os
+import re
 import stat
 import sys
+from pathlib import Path
 
-path = sys.argv[1]
-expected_uid = int(sys.argv[2])
-expected_identity = sys.argv[3]
+root_path, reservation_path, expected_uid_text, expected_identity = sys.argv[1:]
+expected_uid = int(expected_uid_text)
+root = Path(root_path)
+reservation = Path(reservation_path)
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
-fd = os.open(path, os.O_RDONLY | directory_flag | nofollow)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+
+def ident(value: os.stat_result) -> str:
+    return f"{value.st_dev}:{value.st_ino}"
+
+def fail(message: str) -> None:
+    print(f"same-state reserved directory cleanup refused: {message}", file=sys.stderr)
+    raise SystemExit(125)
+
+def validate_entry(fd: int, name: str, parent_fd: int, kind: str) -> os.stat_result:
+    value = os.fstat(fd)
+    path_value = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if (fd == parent_fd or ident(value) != ident(path_value) or value.st_uid != expected_uid
+            or value.st_nlink < 1 or path_value.st_nlink < 1):
+        fail(f"{kind} fd/path identity changed")
+    if kind == "root" and (not stat.S_ISDIR(value.st_mode)
+            or stat.S_IMODE(value.st_mode) != 0o700 or value.st_nlink < 2):
+        fail("root is not an owned 0700 directory")
+    return value
+
+def remove_tree(dir_fd: int) -> None:
+    for name in sorted(os.listdir(dir_fd)):
+        child_fd = -1
+        try:
+            child_fd = os.open(name, os.O_RDONLY | nofollow | cloexec, dir_fd=dir_fd)
+            child = os.fstat(child_fd)
+            path_child = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if (ident(child) != ident(path_child) or child.st_uid != expected_uid
+                    or child.st_nlink < 1 or path_child.st_nlink < 1):
+                fail(f"child {name!r} identity changed")
+            if stat.S_ISDIR(child.st_mode):
+                remove_tree(child_fd)
+                if os.listdir(child_fd):
+                    fail(f"child directory {name!r} is not empty")
+                os.rmdir(name, dir_fd=dir_fd)
+            elif stat.S_ISREG(child.st_mode):
+                os.unlink(name, dir_fd=dir_fd)
+            else:
+                fail(f"unsupported child type {name!r}")
+        except FileNotFoundError:
+            fail(f"child {name!r} disappeared")
+        finally:
+            if child_fd >= 0:
+                os.close(child_fd)
+
+if root.parent != reservation.parent or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name):
+    fail("root/reservation parent or basename is invalid")
+parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
+root_fd = -1
+reservation_fd = -1
 try:
-    fd_stat = os.fstat(fd)
-    path_stat = os.stat(path, follow_symlinks=False)
-    if (
-        not stat.S_ISDIR(fd_stat.st_mode)
-        or fd_stat.st_uid != expected_uid
-        or stat.S_IMODE(fd_stat.st_mode) != 0o700
-        or fd_stat.st_nlink < 2
-        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
-        or path_stat.st_nlink < 2
-        or f"{fd_stat.st_dev}:{fd_stat.st_ino}" != expected_identity
-        or f"{path_stat.st_dev}:{path_stat.st_ino}" != expected_identity
-    ):
-        raise SystemExit(125)
+    parent_stat = os.fstat(parent_fd)
+    try:
+        reservation_fd = os.open(reservation.name, os.O_RDONLY | nofollow | cloexec, dir_fd=parent_fd)
+    except FileNotFoundError:
+        reservation_fd = -1
+    try:
+        root_fd = os.open(root.name, os.O_RDONLY | directory_flag | nofollow | cloexec, dir_fd=parent_fd)
+    except FileNotFoundError:
+        root_fd = -1
+    if root_fd < 0 and reservation_fd < 0:
+        raise SystemExit(0)
+    record_identity = ""
+    if reservation_fd >= 0:
+        reservation_stat = os.fstat(reservation_fd)
+        reservation_path_stat = os.stat(reservation.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (not stat.S_ISREG(reservation_stat.st_mode) or reservation_stat.st_uid != expected_uid
+                or stat.S_IMODE(reservation_stat.st_mode) != 0o600 or reservation_stat.st_nlink != 1
+                or ident(reservation_stat) != ident(reservation_path_stat)):
+            fail("reservation identity/owner/mode changed")
+        os.lseek(reservation_fd, 0, os.SEEK_SET)
+        record = os.read(reservation_fd, 4096).decode("ascii")
+        fields = record.rstrip("\n").split("\t")
+        if len(fields) not in {3, 7} or fields[1] != root.name or fields[0] not in {"PENDING", "READY"}:
+            fail("reservation record is invalid")
+        if fields[0] == "READY":
+            record_identity = fields[2]
+        if not re.fullmatch(r"[0-9]+:[0-9]+", record_identity or "") and fields[0] == "READY":
+            fail("ready reservation identity is invalid")
+    if root_fd >= 0:
+        root_stat = validate_entry(root_fd, root.name, parent_fd, "root")
+        actual_identity = ident(root_stat)
+        if expected_identity and expected_identity != actual_identity:
+            fail("root identity differs from the published identity")
+        if record_identity and record_identity != actual_identity:
+            fail("root identity differs from the durable reservation")
+        remove_tree(root_fd)
+        if os.listdir(root_fd):
+            fail("root is not empty after fd-relative cleanup")
+        current_parent = os.fstat(parent_fd)
+        current_root_path = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+        if ((current_parent.st_dev, current_parent.st_ino) != (parent_stat.st_dev, parent_stat.st_ino)
+                or ident(current_root_path) != actual_identity):
+            fail("parent or root changed before rmdir")
+        os.rmdir(root.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    if reservation_fd >= 0:
+        current_reservation = os.fstat(reservation_fd)
+        current_reservation_path = os.stat(reservation.name, dir_fd=parent_fd, follow_symlinks=False)
+        if ident(current_reservation) != ident(current_reservation_path):
+            fail("reservation changed before retirement")
+        os.unlink(reservation.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
 finally:
-    os.close(fd)
+    if root_fd >= 0:
+        os.close(root_fd)
+    if reservation_fd >= 0:
+        os.close(reservation_fd)
+    os.close(parent_fd)
 PY
-	find "$path" -depth -delete || return 125
-	[[ ! -e "$path" && ! -L "$path" ]]
 }
 
 reserve_owned_marker_temp() {
@@ -184,46 +281,46 @@ reserve_owned_marker_temp() {
 	done
 	# Publish the exact candidate before the O_EXCL creation side effect.
 	printf -v "$destination" '%s' "$candidate"
-	( set -C; : >"$candidate" ) || return 125
 	local candidate_inode
-	candidate_inode="$(stat -f '%d:%i' "$candidate" 2>/dev/null || true)"
-	printf -v "${destination}_inode" '%s' "$candidate_inode"
-	[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
-	chmod 600 "$candidate" || return 125
-	python3 - "$candidate" "$(id -u)" "$candidate_inode" <<'PY'
+	candidate_inode="$(python3 - "$candidate" "$(id -u)" <<'PY'
 import os
 import stat
 import sys
+from pathlib import Path
 
-path = sys.argv[1]
-expected_uid = int(sys.argv[2])
-expected_identity = sys.argv[3]
-nofollow = getattr(os, "O_NOFOLLOW", 0)
-fd = os.open(path, os.O_RDONLY | nofollow)
+path = Path(sys.argv[1])
+uid = int(sys.argv[2])
+parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+fd = -1
 try:
+    fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=parent_fd)
     fd_stat = os.fstat(fd)
-    path_stat = os.stat(path, follow_symlinks=False)
-    if (
-        not stat.S_ISREG(fd_stat.st_mode)
-        or fd_stat.st_uid != expected_uid
-        or stat.S_IMODE(fd_stat.st_mode) != 0o600
-        or fd_stat.st_nlink != 1
-        or path_stat.st_nlink != 1
-        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
-        or f"{fd_stat.st_dev}:{fd_stat.st_ino}" != expected_identity
-        or f"{path_stat.st_dev}:{path_stat.st_ino}" != expected_identity
-    ):
+    path_stat = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_uid != uid
+            or stat.S_IMODE(fd_stat.st_mode) != 0o600 or fd_stat.st_nlink != 1
+            or path_stat.st_nlink != 1
+            or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)):
         raise SystemExit(125)
+    os.fsync(fd)
+    os.fsync(parent_fd)
+    print(f"{fd_stat.st_dev}:{fd_stat.st_ino}")
 finally:
-    os.close(fd)
+    if fd >= 0:
+        os.close(fd)
+    os.close(parent_fd)
 PY
+ )" || return 125
+	printf -v "${destination}_inode" '%s' "$candidate_inode"
+	[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 }
 
 cleanup_owned_marker_temp() {
 	local path="$1" inode="$2" owner="$3" content="$4"
 	if [[ -z "$inode" ]]; then
+		[[ -n "$path" && -e "$path" && ! -L "$path" ]] || return 125
 		title_exterior_remove_pending_barrier_path "$path" "$(id -u)"
 	else
+		[[ -n "$path" && -e "$path" && ! -L "$path" ]] || return 125
 		title_exterior_remove_barrier_marker_with_identity "$path" "$inode" "$owner" "$content"
 	fi
 }
@@ -275,12 +372,12 @@ early_cleanup_capture() {
 	fi
 	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
 		case "$_early_path" in
-			"$capture_root") _early_identity="$capture_root_inode" ;;
-			"$baseline_home") _early_identity="$baseline_home_inode" ;;
-			"$after_home") _early_identity="$after_home_inode" ;;
-			*) _early_identity="" ;;
+			"$capture_root") _early_identity="$capture_root_inode"; _early_reservation="$capture_root_reservation" ;;
+			"$baseline_home") _early_identity="$baseline_home_inode"; _early_reservation="$baseline_home_reservation" ;;
+			"$after_home") _early_identity="$after_home_inode"; _early_reservation="$after_home_reservation" ;;
+			*) _early_identity=""; _early_reservation="" ;;
 		esac
-		if ! cleanup_reserved_directory "$_early_path" "$_early_identity"; then
+		if ! cleanup_reserved_directory "$_early_path" "$_early_identity" "$_early_reservation"; then
 			cleanup_failed=1
 		fi
 	done
@@ -294,7 +391,7 @@ early_cleanup_capture() {
 		fi
 		early_phase_marker_created=0
 	fi
-	if [[ -n "$early_phase_marker_tmp" && -e "$early_phase_marker_tmp" && ! -L "$early_phase_marker_tmp" ]]; then
+	if [[ -n "$early_phase_marker_tmp" ]]; then
 		if ! cleanup_owned_marker_temp \
 			"$early_phase_marker_tmp" "$early_phase_marker_tmp_inode" "$early_phase_marker_owner" "$early_phase_marker_content"; then
 			cleanup_failed=1
@@ -412,46 +509,85 @@ validate_pause_path gate "$early_cleanup_gate"
 validate_pause_path marker "$resource_root_marker"
 validate_pause_path gate "$resource_root_gate"
 reserve_owned_directory() {
-	local destination="$1" prefix="$2" candidate
+	local destination="$1" prefix="$2" candidate reservation candidate_inode
 	while :; do
 		candidate="$prefix.$$.$RANDOM"
 		[[ ! -e "$candidate" && ! -L "$candidate" ]] && break
 	done
-	# Publish the cleanup-visible candidate before the mkdir side effect.
+	reservation="$candidate.reservation"
+	# The path and its durable reservation are published before either mkdir or
+	# the reservation file is created; an interrupted helper is therefore
+	# recoverable without discovering arbitrary names.
 	printf -v "$destination" '%s' "$candidate"
-	mkdir -m 700 "$candidate" || return 125
-	local candidate_inode
-	candidate_inode="$(stat -f '%d:%i' "$candidate" 2>/dev/null || true)"
-	printf -v "${destination}_inode" '%s' "$candidate_inode"
-	[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
-	python3 - "$candidate" "$(id -u)" "$candidate_inode" <<'PY'
+	printf -v "${destination}_reservation" '%s' "$reservation"
+	set +e
+	candidate_inode="$(TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="${TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE:-}" python3 - "$candidate" "$reservation" "$(id -u)" <<'PY'
 import os
+import re
 import stat
 import sys
+import time
+from pathlib import Path
 
-path = sys.argv[1]
-expected_uid = int(sys.argv[2])
-expected_identity = sys.argv[3]
+root = Path(sys.argv[1])
+reservation = Path(sys.argv[2])
+uid = int(sys.argv[3])
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
-fd = os.open(path, os.O_RDONLY | directory_flag | nofollow)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+if root.parent != reservation.parent or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name):
+    raise SystemExit(125)
+parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
+reservation_fd = -1
+root_fd = -1
 try:
-    fd_stat = os.fstat(fd)
-    path_stat = os.stat(path, follow_symlinks=False)
-    if (
-        not stat.S_ISDIR(fd_stat.st_mode)
-        or fd_stat.st_uid != expected_uid
-        or stat.S_IMODE(fd_stat.st_mode) != 0o700
-        or fd_stat.st_nlink < 2
-        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
-        or path_stat.st_nlink < 2
-        or f"{fd_stat.st_dev}:{fd_stat.st_ino}" != expected_identity
-        or f"{path_stat.st_dev}:{path_stat.st_ino}" != expected_identity
-    ):
+    reservation_fd = os.open(reservation.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600, dir_fd=parent_fd)
+    os.write(reservation_fd, f"PENDING\t{root.name}\t{uid}\n".encode("ascii"))
+    os.fsync(reservation_fd)
+    os.fsync(parent_fd)
+    os.mkdir(root.name, 0o700, dir_fd=parent_fd)
+    root_fd = os.open(root.name, os.O_RDONLY | directory_flag | nofollow | cloexec, dir_fd=parent_fd)
+    root_stat = os.fstat(root_fd)
+    root_path_stat = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+    identity = f"{root_stat.st_dev}:{root_stat.st_ino}"
+    if (not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != uid
+            or stat.S_IMODE(root_stat.st_mode) != 0o700 or root_stat.st_nlink < 2
+            or identity != f"{root_path_stat.st_dev}:{root_path_stat.st_ino}"
+            or root_path_stat.st_nlink < 2):
         raise SystemExit(125)
+    gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE", "")
+    if gate_name:
+        gate = Path(gate_name)
+        if gate.parent != root.parent or gate.is_symlink() or not gate.is_file():
+            raise SystemExit(125)
+        gate_fd = os.open(gate.name, os.O_WRONLY | nofollow | cloexec, dir_fd=parent_fd)
+        try:
+            os.ftruncate(gate_fd, 0)
+            os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
+            os.fsync(gate_fd)
+        finally:
+            os.close(gate_fd)
+        while gate.exists() or gate.is_symlink():
+            time.sleep(0.05)
+    os.ftruncate(reservation_fd, 0)
+    os.lseek(reservation_fd, 0, os.SEEK_SET)
+    os.write(reservation_fd, f"READY\t{root.name}\t{identity}\t{uid}\t0700\t{root_stat.st_nlink}\t1\n".encode("ascii"))
+    os.fsync(reservation_fd)
+    os.fsync(parent_fd)
+    print(identity)
 finally:
-    os.close(fd)
+    if root_fd >= 0:
+        os.close(root_fd)
+    if reservation_fd >= 0:
+        os.close(reservation_fd)
+    os.close(parent_fd)
 PY
+)"
+	status=$?
+	set -e
+	[[ "$status" == "0" ]] || return 125
+	printf -v "${destination}_inode" '%s' "$candidate_inode"
+	[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 }
 
 prepare_resource_root_hook() {
@@ -587,12 +723,12 @@ cleanup_early_phase_setup_failure() {
 	set +e
 	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
 		case "$_early_path" in
-			"$capture_root") _early_identity="$capture_root_inode" ;;
-			"$baseline_home") _early_identity="$baseline_home_inode" ;;
-			"$after_home") _early_identity="$after_home_inode" ;;
-			*) _early_identity="" ;;
+			"$capture_root") _early_identity="$capture_root_inode"; _early_reservation="$capture_root_reservation" ;;
+			"$baseline_home") _early_identity="$baseline_home_inode"; _early_reservation="$baseline_home_reservation" ;;
+			"$after_home") _early_identity="$after_home_inode"; _early_reservation="$after_home_reservation" ;;
+			*) _early_identity=""; _early_reservation="" ;;
 		esac
-		if ! cleanup_reserved_directory "$_early_path" "$_early_identity"; then
+		if ! cleanup_reserved_directory "$_early_path" "$_early_identity" "$_early_reservation"; then
 			cleanup_failed=1
 		fi
 	done
@@ -603,7 +739,7 @@ cleanup_early_phase_setup_failure() {
 			cleanup_failed=1
 		fi
 	fi
-	if [[ -n "$early_phase_marker_tmp" && -e "$early_phase_marker_tmp" && ! -L "$early_phase_marker_tmp" ]]; then
+	if [[ -n "$early_phase_marker_tmp" ]]; then
 		if ! cleanup_owned_marker_temp \
 			"$early_phase_marker_tmp" "$early_phase_marker_tmp_inode" "$early_phase_marker_owner" "$early_phase_marker_content"; then
 			cleanup_failed=1
@@ -683,7 +819,7 @@ cleanup_stage_precreate_assignment_hook() {
 			cleanup_failed=1
 		fi
 	fi
-	if [[ -n "$stage_precreate_assignment_tmp" && -e "$stage_precreate_assignment_tmp" && ! -L "$stage_precreate_assignment_tmp" ]]; then
+	if [[ -n "$stage_precreate_assignment_tmp" ]]; then
 		if ! cleanup_owned_marker_temp \
 			"$stage_precreate_assignment_tmp" "$stage_precreate_assignment_tmp_inode" \
 			"$stage_precreate_assignment_marker_owner" "$stage_precreate_assignment_marker_content"; then
@@ -709,14 +845,14 @@ wait_stage_precreate_assignment_hook() {
 }
 
 recover_stage_pending_identity() {
-	local manifest_path="$1" temp_parent="$2" temp_name="$3" output status
+	local manifest_path="$1" temp_parent="$2" temp_name="$3" identity_manifest_path="${4:-$1.identity}" output status
 	set +e
-	output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" "$(id -u)" <<'PY'
+	output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path" "$(id -u)" <<'PY'
 import os
 import stat
 import sys
 
-manifest_path, temp_parent, temp_name, expected_uid = sys.argv[1:]
+manifest_path, temp_parent, temp_name, identity_manifest_path, expected_uid = sys.argv[1:]
 expected_uid = int(expected_uid)
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
@@ -744,12 +880,28 @@ def inspect(path: str, parent_fd: int | None = None, name: str | None = None) ->
         os.close(fd)
 
 
+identity_identity = inspect(identity_manifest_path)
+if identity_identity == "-":
+    raise SystemExit(125)
+identity_fd = os.open(identity_manifest_path, os.O_RDONLY | nofollow)
+try:
+    identity_record = os.read(identity_fd, 4096).decode("ascii").rstrip("\n").split("\t")
+finally:
+    os.close(identity_fd)
+if (len(identity_record) != 6 or identity_record[0] != "PENDING" or identity_record[1] != temp_name
+        or not identity_record[2].count(":") == 1 or int(identity_record[3]) != expected_uid
+        or identity_record[4] != "0600" or identity_record[5] != "1"):
+    raise SystemExit(125)
 manifest_identity = inspect(manifest_path)
 parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
 try:
     temp_identity = inspect(temp_parent, parent_fd, temp_name)
 finally:
     os.close(parent_fd)
+if temp_identity != identity_record[2] and temp_identity != "-":
+    raise SystemExit(125)
+if temp_identity == "-":
+    temp_identity = identity_record[2]
 print(f"{temp_identity}\t{manifest_identity}")
 PY
  )"
@@ -761,10 +913,50 @@ PY
 	[[ "$recovered_manifest" == "-" ]] || pending_stage_temp_manifest_inode="$recovered_manifest"
 }
 
+cleanup_stage_identity_manifest() {
+	local identity_path="$1" temp_name="$2" temp_identity="$3"
+	[[ -n "$identity_path" ]] || return 0
+	[[ -e "$identity_path" && ! -L "$identity_path" ]] || return 0
+	python3 - "$identity_path" "$temp_name" "$temp_identity" "$(id -u)" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+identity_path, temp_name, temp_identity, uid_text = sys.argv[1:]
+uid = int(uid_text)
+path = Path(identity_path)
+parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+fd = -1
+try:
+    fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    fd_stat = os.fstat(fd)
+    path_stat = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_uid != uid
+            or stat.S_IMODE(fd_stat.st_mode) != 0o600 or fd_stat.st_nlink != 1
+            or path_stat.st_nlink != 1
+            or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)):
+        raise SystemExit(125)
+    record = os.read(fd, 4096).decode("ascii").rstrip("\n").split("\t")
+    if (len(record) != 6 or record[0] != "PENDING" or record[1] != temp_name
+            or record[2] != temp_identity or not re.fullmatch(r"[0-9]+", record[3])
+            or int(record[3]) != uid or record[4] != "0600" or record[5] != "1"):
+        raise SystemExit(125)
+    os.unlink(path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+finally:
+    if fd >= 0:
+        os.close(fd)
+    os.close(parent_fd)
+PY
+}
+
 cleanup_stage_temp_manifest() {
 	local manifest_path="$active_stage_temp_manifest" manifest_inode="$active_stage_temp_manifest_inode"
 	local temp_name="$active_stage_temp_name" temp_parent="$active_stage_temp_parent"
 	local temp_identity="$active_stage_temp_inode" target_name="$active_stage_temp_target_name"
+	local identity_manifest_path="$active_stage_temp_identity_manifest"
 	if [[ -z "$manifest_path" && -n "$pending_stage_temp_manifest" ]]; then
 		manifest_path="$pending_stage_temp_manifest"
 		manifest_inode="$pending_stage_temp_manifest_inode"
@@ -772,6 +964,7 @@ cleanup_stage_temp_manifest() {
 		temp_parent="$pending_stage_temp_parent"
 		temp_identity="$pending_stage_temp_inode"
 		target_name="$pending_stage_temp_target_name"
+		identity_manifest_path="$pending_stage_temp_identity_manifest"
 	fi
 	[[ -n "$manifest_path" ]] || return 0
 	[[ -n "$temp_name" && -n "$temp_parent" ]] || return 125
@@ -781,7 +974,9 @@ cleanup_stage_temp_manifest() {
 		pending_stage_temp_inode="$temp_identity"
 		pending_stage_temp_manifest="$manifest_path"
 		pending_stage_temp_manifest_inode="$manifest_inode"
-		recover_stage_pending_identity "$manifest_path" "$temp_parent" "$temp_name" || return 125
+		identity_manifest_path="${identity_manifest_path:-$manifest_path.identity}"
+		pending_stage_temp_identity_manifest="$identity_manifest_path"
+		recover_stage_pending_identity "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path" || return 125
 		manifest_inode="$pending_stage_temp_manifest_inode"
 		temp_identity="$pending_stage_temp_inode"
 	fi
@@ -842,12 +1037,14 @@ finally:
     os.close(parent_fd)
 PY
 		fi
+		cleanup_stage_identity_manifest "$identity_manifest_path" "$temp_name" "$temp_identity" || return 125
 		active_stage_temp_name=""
 		active_stage_temp_parent=""
 		active_stage_temp_inode=""
 		active_stage_temp_target_name=""
 		active_stage_temp_manifest=""
 		active_stage_temp_manifest_inode=""
+		active_stage_temp_identity_manifest=""
 		active_stage_temp_child_pid=""
 		pending_stage_temp_name=""
 		pending_stage_temp_parent=""
@@ -855,6 +1052,7 @@ PY
 		pending_stage_temp_target_name=""
 		pending_stage_temp_manifest=""
 		pending_stage_temp_manifest_inode=""
+		pending_stage_temp_identity_manifest=""
 		return 0
 	fi
 	[[ -f "$manifest_path" && ! -L "$manifest_path" ]] || return 125
@@ -1150,12 +1348,14 @@ finally:
     if manifest_parent_fd >= 0:
         os.close(manifest_parent_fd)
 PY
+	cleanup_stage_identity_manifest "$identity_manifest_path" "$temp_name" "$temp_identity" || return 125
 	active_stage_temp_name=""
 	active_stage_temp_parent=""
 	active_stage_temp_inode=""
 	active_stage_temp_target_name=""
 	active_stage_temp_manifest=""
 	active_stage_temp_manifest_inode=""
+	active_stage_temp_identity_manifest=""
 	active_stage_temp_child_pid=""
 	pending_stage_temp_name=""
 	pending_stage_temp_parent=""
@@ -1163,10 +1363,11 @@ PY
 	pending_stage_temp_target_name=""
 	pending_stage_temp_manifest=""
 	pending_stage_temp_manifest_inode=""
+	pending_stage_temp_identity_manifest=""
 }
 
 prepare_stage_temp_manifest() {
-	local manifest_parent manifest_base temp_parent temp_name target_name manifest_path
+	local manifest_parent manifest_base temp_parent temp_name target_name manifest_path identity_manifest_path
 	temp_parent="$(dirname "$2")"
 	temp_name=".u04_same_state_stage.$$.$RANDOM"
 	target_name="$(basename "$2")"
@@ -1175,6 +1376,7 @@ prepare_stage_temp_manifest() {
 		temp_name=".u04_same_state_stage.$$.$RANDOM"
 	done
 	manifest_path="${TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST:-$capture_root/.u04_same_state_stage_manifest.$$.$RANDOM}"
+	identity_manifest_path="$manifest_path.identity"
 	manifest_parent="$(dirname "$manifest_path")"
 	manifest_base="$(basename "$manifest_path")"
 	[[ "$manifest_base" =~ ^[A-Za-z0-9._-]+$ && -d "$manifest_parent" && ! -L "$manifest_parent" ]] || return 125
@@ -1185,7 +1387,7 @@ prepare_stage_temp_manifest() {
 	else
 		[[ "$manifest_parent" == "$capture_root" ]] || return 125
 	fi
-	[[ ! -e "$manifest_path" && ! -L "$manifest_path" ]] || return 125
+	[[ ! -e "$manifest_path" && ! -L "$manifest_path" && ! -e "$identity_manifest_path" && ! -L "$identity_manifest_path" ]] || return 125
 	local precreate_output precreate_status temp_identity manifest_identity
 	# Publish every basename and parent before the helper can create either
 	# artifact.  A signal or helper KILL can therefore recover temp-only,
@@ -1196,8 +1398,9 @@ prepare_stage_temp_manifest() {
 	pending_stage_temp_target_name="$target_name"
 	pending_stage_temp_manifest="$manifest_path"
 	pending_stage_temp_manifest_inode=""
+	pending_stage_temp_identity_manifest="$identity_manifest_path"
 	set +e
-	precreate_output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" <<'PY'
+	precreate_output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path" <<'PY'
 import os
 import re
 import stat
@@ -1207,18 +1410,24 @@ from pathlib import Path
 manifest = Path(sys.argv[1])
 temp_parent = Path(sys.argv[2])
 temp_name = sys.argv[3]
+identity_manifest = Path(sys.argv[4])
 import time
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
 manifest_parent = manifest.parent
 manifest_name = manifest.name
-if not re.fullmatch(r"[A-Za-z0-9._-]+", temp_name) or not re.fullmatch(r"[A-Za-z0-9._-]+", manifest_name):
+identity_manifest_name = identity_manifest.name
+if (not re.fullmatch(r"[A-Za-z0-9._-]+", temp_name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", manifest_name)
+        or identity_manifest.parent != manifest_parent
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", identity_manifest_name)):
     raise SystemExit(125)
 temp_parent_fd = -1
 manifest_parent_fd = -1
 temp_fd = -1
 manifest_fd = -1
+identity_fd = -1
 temp_identity = None
 manifest_identity = None
 success = False
@@ -1280,6 +1489,30 @@ try:
         or temp_stat.st_nlink != 1
     ):
         raise RuntimeError("same-state precreated temp identity is invalid")
+    identity_fd = os.open(
+        identity_manifest_name,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+        0o600,
+        dir_fd=manifest_parent_fd,
+    )
+    identity_stat = os.fstat(identity_fd)
+    identity_path_stat = os.stat(identity_manifest_name, dir_fd=manifest_parent_fd, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(identity_stat.st_mode)
+        or identity_stat.st_uid != os.getuid()
+        or stat.S_IMODE(identity_stat.st_mode) != 0o600
+        or identity_stat.st_nlink != 1
+        or identity_path_stat.st_nlink != 1
+        or identity(identity_stat) != identity(identity_path_stat)
+    ):
+        raise RuntimeError("same-state precreate identity manifest is invalid")
+    identity_payload = (
+        f"PENDING{chr(9)}{temp_name}{chr(9)}{temp_identity}{chr(9)}"
+        f"{os.getuid()}{chr(9)}0600{chr(9)}1{chr(10)}"
+    ).encode("ascii")
+    os.write(identity_fd, identity_payload)
+    os.fsync(identity_fd)
+    os.fsync(manifest_parent_fd)
     wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE")
     manifest_fd = os.open(
         manifest_name,
@@ -1349,6 +1582,8 @@ finally:
                 cleanup_error = error
     if manifest_fd >= 0:
         os.close(manifest_fd)
+    if identity_fd >= 0:
+        os.close(identity_fd)
     if temp_fd >= 0:
         os.close(temp_fd)
     if manifest_parent_fd >= 0:
@@ -1362,63 +1597,9 @@ PY
 	precreate_status=$?
 	set -e
 	if [[ "$precreate_status" != "0" || ! "$precreate_output" =~ ^[0-9]+:[0-9]+$'\t'[0-9]+:[0-9]+$ ]]; then
-		local recovery_output recovery_status
-		set +e
-		recovery_output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" "$(id -u)" <<'PY'
-import os
-import stat
-import sys
-
-manifest_path, temp_parent, temp_name, expected_uid = sys.argv[1:]
-expected_uid = int(expected_uid)
-nofollow = getattr(os, "O_NOFOLLOW", 0)
-directory_flag = getattr(os, "O_DIRECTORY", 0)
-
-
-def identity(value: os.stat_result) -> str:
-    return f"{value.st_dev}:{value.st_ino}"
-
-
-def open_owned(path: str, parent_fd: int | None = None, name: str | None = None) -> tuple[int, os.stat_result]:
-    flags = os.O_RDONLY | nofollow
-    fd = os.open(name if parent_fd is not None else path, flags, dir_fd=parent_fd)
-    fd_stat = os.fstat(fd)
-    path_stat = os.stat(name if parent_fd is not None else path, dir_fd=parent_fd, follow_symlinks=False)
-    if (
-        not stat.S_ISREG(fd_stat.st_mode)
-        or fd_stat.st_uid != expected_uid
-        or stat.S_IMODE(fd_stat.st_mode) != 0o600
-        or fd_stat.st_nlink != 1
-        or path_stat.st_nlink != 1
-        or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
-    ):
-        os.close(fd)
-        raise SystemExit(125)
-    return fd, fd_stat
-
-
-manifest_fd, manifest_stat = open_owned(manifest_path)
-parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
-temp_fd, temp_stat = open_owned(temp_parent, parent_fd, temp_name)
-try:
-    print(f"{identity(temp_stat)}\t{identity(manifest_stat)}")
-finally:
-    os.close(temp_fd)
-    os.close(parent_fd)
-    os.close(manifest_fd)
-PY
-)"
-		recovery_status=$?
-		set -e
-		if [[ "$recovery_status" == "0" && "$recovery_output" =~ ^[0-9]+:[0-9]+$'\t'[0-9]+:[0-9]+$ ]]; then
-			temp_identity="${recovery_output%%$'\t'*}"
-			manifest_identity="${recovery_output#*$'\t'}"
-			pending_stage_temp_name="$temp_name"
-			pending_stage_temp_parent="$temp_parent"
-			pending_stage_temp_inode="$temp_identity"
-			pending_stage_temp_target_name="$target_name"
-			pending_stage_temp_manifest="$manifest_path"
-			pending_stage_temp_manifest_inode="$manifest_identity"
+		if recover_stage_pending_identity "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path"; then
+			temp_identity="$pending_stage_temp_inode"
+			manifest_identity="$pending_stage_temp_manifest_inode"
 		fi
 		echo "same-state precreate helper failed before parent identity assignment: rc=$precreate_status" >&2
 		return 125
@@ -1432,6 +1613,7 @@ PY
 		pending_stage_temp_target_name="$target_name"
 		pending_stage_temp_manifest="$manifest_path"
 		pending_stage_temp_manifest_inode="$manifest_identity"
+		pending_stage_temp_identity_manifest="$identity_manifest_path"
 		return 125
 	fi
 	if ! wait_stage_precreate_assignment_hook; then
@@ -1441,6 +1623,7 @@ PY
 		pending_stage_temp_target_name="$target_name"
 		pending_stage_temp_manifest="$manifest_path"
 		pending_stage_temp_manifest_inode="$manifest_identity"
+		pending_stage_temp_identity_manifest="$identity_manifest_path"
 		return 125
 	fi
 	pending_stage_temp_name="$temp_name"
@@ -1449,18 +1632,21 @@ PY
 	pending_stage_temp_target_name="$target_name"
 	pending_stage_temp_manifest="$manifest_path"
 	pending_stage_temp_manifest_inode="$manifest_identity"
+	pending_stage_temp_identity_manifest="$identity_manifest_path"
 	active_stage_temp_name="$pending_stage_temp_name"
 	active_stage_temp_parent="$pending_stage_temp_parent"
 	active_stage_temp_inode="$pending_stage_temp_inode"
 	active_stage_temp_target_name="$pending_stage_temp_target_name"
 	active_stage_temp_manifest="$pending_stage_temp_manifest"
 	active_stage_temp_manifest_inode="$pending_stage_temp_manifest_inode"
+	active_stage_temp_identity_manifest="$pending_stage_temp_identity_manifest"
 	pending_stage_temp_name=""
 	pending_stage_temp_parent=""
 	pending_stage_temp_inode=""
 	pending_stage_temp_target_name=""
 	pending_stage_temp_manifest=""
 	pending_stage_temp_manifest_inode=""
+	pending_stage_temp_identity_manifest=""
 }
 
 register_stage_child() {
@@ -2265,17 +2451,17 @@ cleanup_capture() {
 			echo "same-state rollback failed; preserving recovery transaction root: $transaction_root" >&2
 		fi
 	fi
-	if ! cleanup_reserved_directory "$capture_root" "$capture_root_inode"; then
+	if ! cleanup_reserved_directory "$capture_root" "$capture_root_inode" "$capture_root_reservation"; then
 		exit_status=125
 	fi
-	if ! cleanup_reserved_directory "$baseline_home" "$baseline_home_inode"; then
+	if ! cleanup_reserved_directory "$baseline_home" "$baseline_home_inode" "$baseline_home_reservation"; then
 		exit_status=125
 	fi
-	if ! cleanup_reserved_directory "$after_home" "$after_home_inode"; then
+	if ! cleanup_reserved_directory "$after_home" "$after_home_inode" "$after_home_reservation"; then
 		exit_status=125
 	fi
 	if [[ "$rollback_failed" != "1" && -n "$transaction_root" ]]; then
-		if ! cleanup_reserved_directory "$transaction_root" "$transaction_root_inode"; then
+		if ! cleanup_reserved_directory "$transaction_root" "$transaction_root_inode" "$transaction_root_reservation"; then
 			exit_status=125
 		fi
 	fi
@@ -2476,19 +2662,13 @@ for target in "${transaction_targets[@]}"; do
 done
 assert_clean_after_source
 if [[ -n "$pause_marker" ]]; then
-	marker_tmp="$(mktemp "$(dirname "$pause_marker")/.tsuri_title_exterior_pause_marker.XXXXXX")"
-	printf '%s\n' "$$" >"$marker_tmp"
-	if ! ln "$marker_tmp" "$pause_marker"; then
-		unlink "$marker_tmp"
-		echo "same-state pause marker was created concurrently: $pause_marker" >&2
-		exit 1
-	fi
-	unlink "$marker_tmp"
+	title_exterior_prepare_barrier_marker "$pause_marker" "$pause_gate" || exit 125
 	pause_marker_created=1
-	pause_marker_device_inode="$(stat -f '%d:%i' "$pause_marker")"
-	pause_marker_owner="$(stat -f '%Su' "$pause_marker")"
-	pause_marker_content="$$"
-	while [[ -e "$pause_gate" ]]; do
+	pause_marker_device_inode="$title_exterior_barrier_marker_inode"
+	pause_marker_owner="$title_exterior_barrier_marker_owner"
+	pause_marker_content="$title_exterior_barrier_marker_content"
+	title_exterior_acknowledge_barrier_marker
+	while [[ -e "$pause_gate" || -L "$pause_gate" ]]; do
 		sleep 0.05
 	done
 fi

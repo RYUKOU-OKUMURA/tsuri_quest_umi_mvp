@@ -494,17 +494,20 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_resource_acquisition$'; 
         local target_path="$evidence_dir/published-target.png"
         local marker_path="$fixture_root/e6a-root.marker"
         local gate_path="$fixture_root/e6a-root.gate"
+        local root_gate_path="$fixture_root/e6a-root.after-mkdir.gate"
         local product_log="$case_root/product.log"
-        local child_pid child_status=0
+        local child_pid child_status=0 gate_pid
         mkdir -p "$product_worktree/tools" "$evidence_dir"
         cp "$ROOT/tools/title_exterior_same_state_capture.sh" "$product_worktree/tools/title_exterior_same_state_capture.sh"
         cp "$ROOT/tools/title_exterior_evidence_lock.sh" "$product_worktree/tools/title_exterior_evidence_lock.sh"
         cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
         printf 'old evidence\n' >"$target_path"
         : >"$gate_path"
+        : >"$root_gate_path"
         TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
         TSURI_TITLE_EXTERIOR_RESOURCE_ROOT_MARKER="$marker_path" \
         TSURI_TITLE_EXTERIOR_RESOURCE_ROOT_GATE="$gate_path" \
+        TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="$root_gate_path" \
         TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
         TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
         TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
@@ -525,18 +528,21 @@ PY
         old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
         old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
         old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
-        for _wait in $(seq 1 200); do [[ -f "$marker_path" ]] && break; sleep 0.02; done
-        [[ -f "$marker_path" && ! -L "$marker_path" ]] || return 1
-        kill -TERM "$child_pid"
+        for _wait in $(seq 1 200); do [[ -s "$root_gate_path" ]] && break; sleep 0.02; done
+        [[ -s "$root_gate_path" && ! -L "$root_gate_path" ]] || return 1
+        gate_pid="$(<"$root_gate_path")"
+        [[ "$gate_pid" =~ ^[0-9]+$ ]] || return 1
+        kill -KILL "$gate_pid"
+        unlink "$root_gate_path"
         wait "$child_pid" 2>/dev/null || child_status=$?
         old_pid=""
-        [[ "$child_status" == 143 ]] || return 1
+        [[ "$child_status" == 125 ]] || return 1
         [[ ! -e "$marker_path" && ! -L "$marker_path" ]] || return 1
         unlink "$gate_path"
         [[ "$(<"$target_path")" == 'old evidence' ]] || return 1
         find "$case_root" -depth -delete
         assert_case_clean "$case_root"
-        printf 'e6a-root-after-create-signal: rc=143 roots=0 marker=0 target=unchanged process=0\n'
+        printf 'e6a-root-after-create-kill: rc=125 roots=0 marker=0 target=unchanged process=0\n'
     }
 
     run_e6a_barrier_case() {
@@ -547,12 +553,14 @@ PY
         local temp_gate_path="$fixture_root/e6a-barrier-$kind.temp.gate"
         local link_gate_path="$fixture_root/e6a-barrier-$kind.link.gate"
         local helper_path="$ROOT/tools/title_exterior_evidence_lock.sh"
-        local child_pid child_status=0 gate_pid active_gate
+        local child_pid child_status=0 gate_pid active_gate expected_status
         mkdir -p "$case_root"
         if [[ "$kind" == temp ]]; then
             active_gate="$temp_gate_path"
+            expected_status=125
         else
             active_gate="$link_gate_path"
+            expected_status=137
         fi
         : >"$active_gate"
         : >"$fixture_root/e6a-barrier-$kind.gate-file"
@@ -574,8 +582,10 @@ PY
         kill -KILL "$gate_pid"
         wait "$child_pid" 2>/dev/null || child_status=$?
         old_pid=""
-        [[ "$child_status" == 137 ]] || return 1
-        title_exterior_remove_pending_barrier_path "$marker_path" "$(id -u)" || return 1
+        [[ "$child_status" == "$expected_status" ]] || return 1
+        if [[ -e "$marker_path" || -L "$marker_path" ]]; then
+            title_exterior_remove_pending_barrier_path "$marker_path" "$(id -u)" || return 1
+        fi
         title_exterior_remove_pending_barrier_path "$temp_path" "$(id -u)" || return 1
         [[ ! -e "$marker_path" && ! -L "$marker_path" && ! -e "$temp_path" && ! -L "$temp_path" ]] || return 1
         for _barrier_path in "$temp_gate_path" "$link_gate_path" "$fixture_root/e6a-barrier-$kind.gate-file"; do
@@ -583,7 +593,27 @@ PY
         done
         find "$case_root" -depth -delete
         [[ ! -e "$case_root" && ! -L "$case_root" ]] || return 1
-        printf 'e6a-barrier-%s: rc=137 exact-partial-cleanup=0 process=0\n' "$kind"
+        printf 'e6a-barrier-%s: rc=%s exact-partial-cleanup=0 process=0\n' "$kind" "$expected_status"
+    }
+
+    run_e6a_pending_symlink_case() {
+        local case_root="$fixture_root/e6a-pending-symlink"
+        local marker_path="$case_root/pending-marker"
+        local external_path="$case_root/external"
+        local status=0
+        mkdir -p "$case_root"
+        printf 'external unchanged\n' >"$external_path"
+        ln -s "$external_path" "$marker_path"
+        set +e
+        title_exterior_remove_pending_barrier_path "$marker_path" "$(id -u)"
+        status=$?
+        set -e
+        [[ "$status" == 125 ]] || return 1
+        [[ -L "$marker_path" && "$(<"$external_path")" == 'external unchanged' ]] || return 1
+        unlink "$marker_path"
+        unlink "$external_path"
+        rmdir "$case_root"
+        printf 'e6a-pending-symlink: rc=125 symlink=retained external=unchanged process=0\n'
     }
 
     run_e6a_lock_case() {
@@ -593,7 +623,9 @@ PY
         local token_path="$lock_path.owner_token"
         local mutex_path="$lock_path.mutex"
         local gate_path="$fixture_root/e6a-lock-$kind.gate"
-        local staging_path="$case_root/.$(basename "$token_path").$$.pending"
+        local owner_nonce staging_path
+        owner_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+        staging_path="$case_root/.$(basename "$token_path").$owner_nonce.pending"
         local output_path="$case_root/output"
         local helper_path="$ROOT/tools/title_exterior_atomic_publish.py"
         local child_pid child_status=0 gate_pid
@@ -602,9 +634,10 @@ PY
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
             TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
             TSURI_TITLE_EXTERIOR_LOCK_AFTER_CREATE_GATE="$([[ "$kind" == after-create ]] && printf '%s' "$gate_path" || true)" \
+            TSURI_TITLE_EXTERIOR_LOCK_AFTER_STAGING_CREATE_GATE="$([[ "$kind" == after-staging-create ]] && printf '%s' "$gate_path" || true)" \
             TSURI_TITLE_EXTERIOR_LOCK_AFTER_TOKEN_GATE="$([[ "$kind" == after-token ]] && printf '%s' "$gate_path" || true)" \
             python3 "$helper_path" try-acquire --lock-path "$lock_path" --token-path "$token_path" \
-                --mutex-path "$mutex_path" --owner-pid "$$" >"$output_path" 2>"$case_root/helper.log" &
+                --mutex-path "$mutex_path" --owner-pid "$$" --owner-nonce "$owner_nonce" >"$output_path" 2>"$case_root/helper.log" &
         child_pid=$!
         old_pid="$child_pid"
         old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
@@ -619,7 +652,7 @@ PY
         old_pid=""
         [[ "$child_status" == 137 ]] || return 1
         python3 "$helper_path" rollback-acquire --lock-path "$lock_path" --token-path "$token_path" \
-            --mutex-path "$mutex_path" --owner-pid "$$" || return 1
+            --mutex-path "$mutex_path" --owner-pid "$$" --owner-nonce "$owner_nonce" || return 1
         [[ ! -e "$lock_path" && ! -e "$token_path" && ! -e "$staging_path" ]] || return 1
         unlink "$gate_path" 2>/dev/null || true
         find "$case_root" -depth -delete
@@ -631,14 +664,14 @@ PY
         local lock_path="$case_root/tsuri_title_exterior_evidence_publish.lock"
         local token_path="$lock_path.owner_token"
         local mutex_path="$lock_path.mutex"
-        local owner_suffix token_value
+        local owner_nonce token_value
         mkdir -p "$case_root"
-        owner_suffix="$(printf '%08x' "$$")"
-        token_value="0123456789abcdef01234567${owner_suffix}"
+        owner_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+        token_value="$owner_nonce"
         printf '%s\n' "$token_value" >"$token_path"
         chmod 600 "$token_path"
         python3 "$ROOT/tools/title_exterior_atomic_publish.py" rollback-acquire --lock-path "$lock_path" \
-            --token-path "$token_path" --mutex-path "$mutex_path" --owner-pid "$$"
+            --token-path "$token_path" --mutex-path "$mutex_path" --owner-pid "$$" --owner-nonce "$owner_nonce"
         [[ ! -e "$token_path" && ! -L "$token_path" ]] || return 1
         find "$case_root" -depth -delete
         printf 'e6a-lock-token-only: rc=0 token=0 process=0\n'
@@ -742,6 +775,7 @@ PY
         [[ "$(<"$target_path")" == 'old evidence' ]] || return 1
         [[ ! -e "$manifest_path" && ! -L "$manifest_path" ]] || return 1
         [[ -z "$(find "$evidence_dir" -maxdepth 1 \( -name '.u04_same_state_stage.*' -o -name '..u04_same_state_stage.*.atomic.*' \) -print -quit)" ]] || return 1
+        [[ ! -e "$manifest_path.identity" && ! -L "$manifest_path.identity" ]] || return 1
         [[ -z "$(find "$fixture_root" -maxdepth 1 -name 'tsuri_title_exterior_same_state_capture.*' -print -quit)" ]] || return 1
         [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]] || return 1
         unlink "$gate_path" 2>/dev/null || true
@@ -753,8 +787,10 @@ PY
     run_e6a_barrier_case temp
     run_e6a_barrier_case link
     run_e6a_lock_case after-create
+    run_e6a_lock_case after-staging-create
     run_e6a_lock_case after-token
     run_e6a_token_only_case
+    run_e6a_pending_symlink_case
     run_e6a_shell_acquire_case
     run_e6a_precreate_case temp-only
     run_e6a_precreate_case empty
@@ -1147,9 +1183,10 @@ def acquire(case_root: Path) -> tuple[Path, Path, Path, tuple[str, str, str, str
     lock_path = case_root / "publish.lock"
     token_path = Path(f"{lock_path}.owner_token")
     mutex_path = Path(f"{lock_path}.mutex")
+    owner_nonce = "0123456789abcdef0123456789abcdef"
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        assert module.acquire_lock_once(lock_path, token_path, mutex_path, str(os.getppid())) == 0
+        assert module.acquire_lock_once(lock_path, token_path, mutex_path, str(os.getppid()), owner_nonce) == 0
     fields = output.getvalue().strip().split("\t")
     assert len(fields) == 4
     return lock_path, token_path, mutex_path, tuple(fields)
@@ -1345,8 +1382,9 @@ for _attempt in $(seq 1 100); do [[ -e "$ready" ]] && break; sleep 0.02; done
 
 ( sh -c '
 owner=$$
+nonce=0123456789abcdef0123456789abcdef
 while :; do
-    output=$(python3 "$1" try-acquire --lock-path "$2" --token-path "$3" --owner-pid "$owner" 2>"$7")
+    output=$(python3 "$1" try-acquire --lock-path "$2" --token-path "$3" --owner-pid "$owner" --owner-nonce "$nonce" 2>"$7")
     status=$?
     if [ "$status" -eq 0 ]; then
         printf "%s\n" "$output" >"$4"
@@ -1407,6 +1445,7 @@ lock_path = root / "tsuri_title_exterior_evidence_publish.lock"
 token_path = Path(f"{lock_path}.owner_token")
 mutex_path = Path(f"{lock_path}.mutex")
 owner_pid = str(os.getppid())
+owner_nonce = "0123456789abcdef0123456789abcdef"
 original_open = module.os.open
 observed_name = "shlock-observed.lock"
 fired = False
@@ -1432,7 +1471,7 @@ def swap_before_open(path, flags, mode=0o777, *, dir_fd=None):
 module.os.open = swap_before_open
 try:
     try:
-        module.acquire_lock_once(lock_path, token_path, mutex_path, owner_pid)
+        module.acquire_lock_once(lock_path, token_path, mutex_path, owner_pid, owner_nonce)
     except module.LockBoundaryError:
         rc = 125
     else:

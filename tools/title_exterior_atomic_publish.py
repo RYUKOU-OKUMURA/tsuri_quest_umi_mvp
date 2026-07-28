@@ -43,12 +43,10 @@ def _default_token_path(lock_path: Path) -> Path:
     return Path(f"{lock_path}.owner_token")
 
 
-def _token_belongs_to_owner(token: str, owner_pid: str) -> bool:
+def _valid_owner_nonce(owner_nonce: str) -> bool:
     return (
-        owner_pid.isdigit()
-        and len(token) == 32
-        and all(character in "0123456789abcdef" for character in token)
-        and token[-8:] == f"{int(owner_pid):08x}"
+        len(owner_nonce) == 32
+        and all(character in "0123456789abcdef" for character in owner_nonce)
     )
 
 
@@ -397,10 +395,10 @@ def _lock_mutex(mutex_path: Path) -> int:
     return fd
 
 
-def _remove_owned_token_staging_temp(parent_fd: int, token_path: Path, owner_pid: str) -> bool:
+def _remove_owned_token_staging_temp(parent_fd: int, token_path: Path, owner_nonce: str) -> bool:
     """Remove the deterministic pre-link token temp left by a killed helper."""
 
-    staging_name = f".{token_path.name}.{owner_pid}.pending"
+    staging_name = f".{token_path.name}.{owner_nonce}.pending"
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = -1
     try:
@@ -418,7 +416,7 @@ def _remove_owned_token_staging_temp(parent_fd: int, token_path: Path, owner_pid
             or fd_stat.st_nlink < 1
             or path_stat.st_nlink < 1
             or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
-            or not _token_belongs_to_owner(value, owner_pid)
+            or (value and not owner_nonce.startswith(value))
         ):
             return False
         os.unlink(staging_name, dir_fd=parent_fd)
@@ -447,6 +445,7 @@ def acquire_lock_once(
     token_path: Path,
     mutex_path: Path,
     owner_pid: str,
+    owner_nonce: str,
 ) -> int:
     """Attempt one mutex-protected shlock acquisition and token publish.
 
@@ -456,10 +455,10 @@ def acquire_lock_once(
 
     if not owner_pid.isdigit() or not _ancestor_contains(int(owner_pid)):
         raise LockBoundaryError("evidence lock owner pid is not this helper's ancestor")
+    if not _valid_owner_nonce(owner_nonce):
+        raise LockBoundaryError("evidence lock owner nonce is not a 128-bit hex value")
     mutex_fd = _lock_mutex(mutex_path)
-    # The final eight hex digits bind a token-only rollback to this owner PID;
-    # the leading 96 bits remain unpredictable for cooperating descendants.
-    owner_token = secrets.token_hex(12) + f"{int(owner_pid):08x}"
+    owner_token = owner_nonce
     parent_fd = -1
     temp_name = ""
     token_created = False
@@ -555,7 +554,7 @@ def acquire_lock_once(
                 raise LockBoundaryError("existing evidence lock token cannot be adopted by a new lock")
             _token_entry_from_dir(parent_fd, token_path.name)
             raise LockBoundaryError("existing evidence lock token cannot be adopted")
-        temp_name = f".{token_path.name}.{owner_pid}.pending"
+        temp_name = f".{token_path.name}.{owner_nonce}.pending"
         fd = os.open(
             temp_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
@@ -564,6 +563,7 @@ def acquire_lock_once(
         )
         try:
             os.fchmod(fd, 0o600)
+            _wait_acquire_gate("TSURI_TITLE_EXTERIOR_LOCK_AFTER_STAGING_CREATE_GATE")
             os.write(fd, (owner_token + "\n").encode("utf-8"))
             os.fsync(fd)
         finally:
@@ -599,6 +599,7 @@ def rollback_acquired_lock(
     token_path: Path,
     mutex_path: Path,
     owner_pid: str,
+    owner_nonce: str,
 ) -> bool:
     """Remove only a just-acquired lock owned by the direct caller.
 
@@ -610,13 +611,15 @@ def rollback_acquired_lock(
 
     if not owner_pid.isdigit() or int(owner_pid) != os.getppid():
         raise LockBoundaryError("evidence lock rollback requires its direct caller pid")
+    if not _valid_owner_nonce(owner_nonce):
+        raise LockBoundaryError("evidence lock rollback requires the exact owner nonce")
     mutex_fd = _lock_mutex(mutex_path)
     lock_fd = -1
     try:
         parent_fd = _MUTEX_PARENT_FDS.get(mutex_fd)
         if parent_fd is None:
             raise LockBoundaryError("evidence lock rollback parent handle is unavailable")
-        if not _remove_owned_token_staging_temp(parent_fd, token_path, owner_pid):
+        if not _remove_owned_token_staging_temp(parent_fd, token_path, owner_nonce):
             return False
         try:
             lock_path_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -628,7 +631,7 @@ def rollback_acquired_lock(
             except (LockBoundaryError, OSError, UnicodeError):
                 return False
             if (
-                not _token_belongs_to_owner(token_value, owner_pid)
+                token_value != owner_nonce
                 or token_path_stat.st_nlink != 1
             ):
                 return False
@@ -662,7 +665,7 @@ def rollback_acquired_lock(
         except (LockBoundaryError, OSError, UnicodeError):
             return False
         if token_value is not None and (
-            not _token_belongs_to_owner(token_value, owner_pid)
+            token_value != owner_nonce
         ):
             return False
 
@@ -1345,6 +1348,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--after-capture-ready", type=Path)
     parser.add_argument("--mutex-path", type=Path)
     parser.add_argument("--owner-pid")
+    parser.add_argument("--owner-nonce")
     return parser
 
 
@@ -1361,15 +1365,15 @@ def main() -> int:
         return 125
     args.token_path = expected_token_path
     if args.mode in {"try-acquire", "acquire"}:
-        if not args.owner_pid:
+        if not args.owner_pid or not args.owner_nonce:
             print("atomic acquire requires owner pid", file=sys.stderr)
             return 2
-        return acquire_lock_once(args.lock_path, args.token_path, mutex_path, args.owner_pid)
+        return acquire_lock_once(args.lock_path, args.token_path, mutex_path, args.owner_pid, args.owner_nonce)
     if args.mode == "rollback-acquire":
-        if not args.owner_pid:
+        if not args.owner_pid or not args.owner_nonce:
             print("atomic acquire rollback requires owner pid", file=sys.stderr)
             return 2
-        return 0 if rollback_acquired_lock(args.lock_path, args.token_path, mutex_path, args.owner_pid) else 125
+        return 0 if rollback_acquired_lock(args.lock_path, args.token_path, mutex_path, args.owner_pid, args.owner_nonce) else 125
     if args.mode == "replace":
         if args.source is None or args.target is None or any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
             print("atomic replace requires source and target", file=sys.stderr)
