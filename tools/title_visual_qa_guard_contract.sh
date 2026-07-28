@@ -1970,8 +1970,11 @@ run_pending_wait_focus_case() {
     [[ -n "$runner_pid" ]] && break
     sleep 0.02
   done
-  if [[ -z "$runner_pid" ]] || ! register_test_pid "$runner_pid" runner || ! test_pid_matches 1; then terminate_test_pids || true; exit 125; fi
-  if ! refresh_guard_exec_command 0 || ! test_pid_matches 0; then
+  if [[ -z "$runner_pid" ]] || ! register_test_pid "$runner_pid" runner; then
+    terminate_test_pids || true
+    exit 125
+  fi
+  if ! refresh_guard_exec_command 0 || ! test_pid_matches 0 || ! test_pid_matches 1; then
     terminate_test_pids || true
     exit 125
   fi
