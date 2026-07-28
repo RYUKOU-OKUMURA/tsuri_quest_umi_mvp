@@ -31,6 +31,14 @@ class OwnerLeaseError(ValueError):
     """The run-owned lease cannot be safely inherited or inspected."""
 
 
+class ProcessIdentityReservationError(OwnerLeaseError):
+    """Identity reservation failed after observing a possible child identity."""
+
+    def __init__(self, message: str, last_identity: dict[str, str] | None) -> None:
+        super().__init__(message)
+        self.last_identity = last_identity
+
+
 @dataclass(frozen=True)
 class OwnerLeaseHolder:
     pid: int
@@ -345,6 +353,40 @@ def _process_identity(process_id: int) -> dict[str, str] | None:
     return {"pid": str(process_id), "start": start, "command": command, "pgid": process_group}
 
 
+def _reserve_process_identity(
+    process_id: int,
+    initial_identity: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Capture an exec-stable identity without polling or reaping the child."""
+    deadline = time.monotonic() + 0.5
+    previous = initial_identity
+    stable_since: float | None = None
+    while time.monotonic() < deadline:
+        current = _process_identity(process_id)
+        if current is not None:
+            if _process_is_zombie(process_id):
+                # The zombie itself is the deferred-reap reservation boundary;
+                # one complete identity sample is sufficient at this point.
+                return current
+            if current == previous:
+                if stable_since is None:
+                    stable_since = time.monotonic()
+                elif time.monotonic() - stable_since >= 0.2:
+                    return current
+            else:
+                previous = current
+                stable_since = time.monotonic()
+        elif previous is not None and _process_is_zombie(process_id):
+            # A short-lived child can reach the deferred-reap zombie boundary
+            # before the second ps sample; the first identity still reserves
+            # its PID/PGID until the caller performs the eventual wait().
+            return previous
+        time.sleep(0.01)
+    raise ProcessIdentityReservationError(
+        "child process identity did not stabilize before cleanup", previous
+    )
+
+
 def _process_identity_matches(process_id: int, expected: dict[str, str]) -> bool:
     current = _process_identity(process_id)
     return current is not None and all(current[key] == expected[key] for key in ("start", "command", "pgid"))
@@ -414,12 +456,21 @@ def _leader_boundary_is_reserved(saved_identity: dict[str, str]) -> str:
         raise OwnerLeaseError("leader process state disappeared before cleanup completed")
     if leader_state.startswith("Z"):
         return "zombie"
-    if not _process_identity_matches(int(saved_identity["pid"]), saved_identity):
-        leader_state = _process_field(int(saved_identity["pid"]), "stat")
-        if leader_state.startswith("Z"):
-            return "zombie"
-        raise OwnerLeaseError("leader process identity changed before cleanup completed")
-    return "live"
+    current_identity = _process_identity(int(saved_identity["pid"]))
+    if current_identity is not None:
+        same_owned_process = all(
+            current_identity[key] == saved_identity[key] for key in ("start", "pgid")
+        )
+        if same_owned_process:
+            # A shebang/interpreter exec can update command after Popen while
+            # the unreaped PID and PGID remain ours. Refresh only that command
+            # field; start/PGID continue to be the reuse-safe boundary.
+            saved_identity["command"] = current_identity["command"]
+            return "live"
+    leader_state = _process_field(int(saved_identity["pid"]), "stat")
+    if leader_state.startswith("Z"):
+        return "zombie"
+    raise OwnerLeaseError("leader process identity changed before cleanup completed")
 
 
 def _observe_process_exit_without_reap(process: subprocess.Popen[bytes]) -> bool | None:
@@ -738,6 +789,133 @@ def terminate_process_group(
     )
 
 
+def _owned_pgid_has_live_members(process_group_id: int) -> bool:
+    try:
+        output = subprocess.check_output(
+            ["ps", "-axo", "pid=,pgid=,stat="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise OwnerLeaseError("reserved child process group could not be inspected") from error
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) != 3:
+            continue
+        try:
+            _process_id, current_group = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        if current_group == process_group_id and not fields[2].startswith("Z"):
+            return True
+    return False
+
+
+def _emergency_cleanup_reserved_child(
+    process: subprocess.Popen[bytes],
+    grace_seconds: float,
+    lease_configuration: tuple[str, str] | None,
+    secondary_configuration: tuple[str, str] | None,
+) -> bool:
+    """Recover a Popen child when identity reservation itself failed.
+
+    The direct child is still unreaped, so its PID is an ownership capability.
+    start_new_session=True additionally reserves PID=PGID; that unreaped
+    numeric boundary remains valid even when Darwin hides a zombie from ps.
+    Detached members remain restricted to the verified lease and stdio scans.
+    """
+    process_group_id = process.pid
+    try:
+        current_group = os.getpgid(process.pid)
+        if current_group != process_group_id:
+            raise OwnerLeaseError("reserved child PID/PGID boundary changed")
+    except ProcessLookupError:
+        # The unreaped Popen child still reserves its numeric PID=PGID even
+        # when Darwin no longer reports the zombie leader through getpgid().
+        # Keep the owned numeric group for the TERM/KILL boundary.
+        pass
+    scanner_error = False
+    try:
+        os.killpg(process_group_id, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        if lease_configuration is not None:
+            _signal_lease_holders(lease_configuration, signal.SIGTERM)
+        if secondary_configuration is not None:
+            _signal_secondary_holders(secondary_configuration, signal.SIGTERM)
+    except OwnerLeaseError:
+        scanner_error = True
+
+    deadline = time.monotonic() + grace_seconds
+    while not scanner_error:
+        try:
+            group_empty = not _owned_pgid_has_live_members(process_group_id)
+            lease_empty = (
+                lease_configuration is None
+                or not _lease_holders_except_runner(lease_configuration)
+            )
+            secondary_empty = (
+                secondary_configuration is None
+                or not _secondary_holders_except_runner(secondary_configuration)
+            )
+        except OwnerLeaseError:
+            scanner_error = True
+            break
+        if group_empty and lease_empty and secondary_empty:
+            process.wait()
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        time.sleep(min(0.02, remaining))
+
+    try:
+        # The unreaped Popen child keeps this numeric PGID owned for KILL too.
+        os.killpg(process_group_id, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        if lease_configuration is not None:
+            _signal_lease_holders(lease_configuration, signal.SIGKILL)
+        if secondary_configuration is not None:
+            _signal_secondary_holders(secondary_configuration, signal.SIGKILL)
+    except OwnerLeaseError:
+        scanner_error = True
+
+    deadline = time.monotonic() + grace_seconds
+    while True:
+        try:
+            group_empty = not _owned_pgid_has_live_members(process_group_id)
+            lease_empty = (
+                lease_configuration is None
+                or not _lease_holders_except_runner(lease_configuration)
+            )
+            secondary_empty = (
+                secondary_configuration is None
+                or not _secondary_holders_except_runner(secondary_configuration)
+            )
+        except OwnerLeaseError:
+            scanner_error = True
+            group_empty = False
+            lease_empty = False
+            secondary_empty = False
+        if group_empty and lease_empty and secondary_empty:
+            process.wait()
+            return not scanner_error
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        time.sleep(min(0.02, remaining))
+    # KILL was already sent through the Popen-owned numeric PGID. Reap the
+    # direct child even when a holder scanner was anomalous, then fail closed.
+    try:
+        process.wait()
+    except ChildProcessError:
+        pass
+    return False
+
+
 def _open_log(log_path: Path):
     if not log_path.is_absolute():
         raise ValueError(f"log path must be absolute: {log_path}")
@@ -875,16 +1053,61 @@ def run_command(
                 previous_handlers[signum] = signal.getsignal(signum)
                 signal.signal(signum, handle_signal)
             try:
-                process = subprocess.Popen(
-                    command,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                    **({"pass_fds": (owner_lease_fd,)} if owner_lease_fd is not None else {}),
-                )
-                saved_identity = _process_identity(process.pid)
-                if saved_identity is None:
-                    raise OwnerLeaseError("child process identity was unavailable")
+                reservation_identity: dict[str, str] | None = None
+                reservation_mask = None
+                try:
+                    reservation_mask = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+                    try:
+                        process = subprocess.Popen(
+                            command,
+                            stdout=log_file,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                            **({"pass_fds": (owner_lease_fd,)} if owner_lease_fd is not None else {}),
+                        )
+                        reservation_identity = _process_identity(process.pid)
+                        saved_identity = _reserve_process_identity(process.pid, reservation_identity)
+                    except OwnerLeaseError as reservation_error:
+                        if process is not None and saved_identity is None:
+                            fallback_identity = (
+                                reservation_error.last_identity
+                                if isinstance(reservation_error, ProcessIdentityReservationError)
+                                else None
+                            ) or reservation_identity or _process_identity(process.pid)
+                            if fallback_identity is not None:
+                                saved_identity = fallback_identity
+                                saved_members.append(saved_identity)
+                                try:
+                                    cleanup_succeeded = terminate_process_group(
+                                        process,
+                                        grace_seconds,
+                                        saved_identity,
+                                        lease_configuration,
+                                        saved_members,
+                                        secondary_configuration,
+                                    )
+                                except OwnerLeaseError:
+                                    cleanup_succeeded = False
+                                if not cleanup_succeeded:
+                                    cleanup_succeeded = _emergency_cleanup_reserved_child(
+                                        process,
+                                        grace_seconds,
+                                        lease_configuration,
+                                        secondary_configuration,
+                                    )
+                                if cleanup_succeeded:
+                                    process.wait()
+                            else:
+                                _emergency_cleanup_reserved_child(
+                                    process,
+                                    grace_seconds,
+                                    lease_configuration,
+                                    secondary_configuration,
+                                )
+                        raise
+                finally:
+                    if reservation_mask is not None:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, reservation_mask)
                 saved_members.append(saved_identity)
                 handoff_record = os.environ.get("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD")
                 if handoff_record:

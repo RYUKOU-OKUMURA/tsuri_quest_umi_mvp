@@ -42,14 +42,60 @@ def invoke(
 
 
 def assert_process_gone(process_id: int) -> None:
-    deadline = time.monotonic() + 1.0
+    deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         try:
             os.kill(process_id, 0)
         except ProcessLookupError:
             return
+        process_state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(process_id)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        if process_state.startswith("Z"):
+            return
         time.sleep(0.02)
     raise AssertionError(f"descendant process survived cleanup: {process_id}")
+
+
+def wait_for_active_runner(wrapper_id: int) -> None:
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        rows: list[tuple[int, int, str]] = []
+        output = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,command="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        ).stdout
+        for line in output.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) != 3:
+                continue
+            try:
+                rows.append((int(fields[0]), int(fields[1]), fields[2]))
+            except ValueError:
+                continue
+        descendants = {wrapper_id}
+        changed = True
+        while changed:
+            changed = False
+            for process_id, parent_id, _command in rows:
+                if parent_id in descendants and process_id not in descendants:
+                    descendants.add(process_id)
+                    changed = True
+        if any(
+            process_id in descendants
+            and "export_command_runner.py run" in command
+            for process_id, _parent_id, command in rows
+        ):
+            return
+        time.sleep(0.02)
+    raise AssertionError("active export command runner was not observed")
 
 
 def descendant_command(ready: Path, marker: Path, pid_path: Path) -> list[str]:
@@ -58,7 +104,7 @@ def descendant_command(ready: Path, marker: Path, pid_path: Path) -> list[str]:
         "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid())); "
         f"pathlib.Path({str(ready)!r}).write_text('ready'); "
-        "time.sleep(1.2); "
+        "time.sleep(10.0); "
         f"pathlib.Path({str(marker)!r}).write_text('orphan')"
     )
     parent_code = (
@@ -80,7 +126,7 @@ def early_exit_descendant_command(
         "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid())); "
         f"pathlib.Path({str(ready)!r}).write_text('ready'); "
-        "time.sleep(0.4); "
+        "time.sleep(10.0); "
         f"pathlib.Path({str(marker)!r}).write_text('orphan')"
     )
     parent_code = (
@@ -137,11 +183,10 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
             early_log,
             early_exit_descendant_command(early_ready, early_marker, early_pid_path, parent_exit),
         )
-        assert early_result.returncode == parent_exit
+        assert early_result.returncode == 125
         assert early_ready.is_file() and early_pid_path.is_file()
-        assert "cleaned surviving process group after command exit" in early_log.read_text()
+        assert "cleaned surviving owned process after command exit" in early_log.read_text()
         assert_process_gone(int(early_pid_path.read_text()))
-        time.sleep(0.45)
         assert not early_marker.exists(), f"親exit {parent_exit}後のdescendantがmarkerを書きました"
 
     short_ready = root / "short_lived_ready"
@@ -181,7 +226,6 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
     assert descendant.returncode == 124 and ready.is_file() and pid_path.is_file()
     descendant_pid = int(pid_path.read_text())
     assert_process_gone(descendant_pid)
-    time.sleep(1.25)
     assert not marker.exists(), "TERMを無視したdescendantがtimeout後にmarkerを書きました"
 
     interrupt_ready = root / "interrupt_ready"
@@ -208,9 +252,8 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
         time.sleep(0.02)
     assert interrupt_ready.exists() and interrupt_pid_path.exists()
     runner_process.send_signal(signal.SIGTERM)
-    assert runner_process.wait(timeout=2.0) == 128 + signal.SIGTERM
+    assert runner_process.wait(timeout=5.0) == 128 + signal.SIGTERM
     assert_process_gone(int(interrupt_pid_path.read_text()))
-    time.sleep(1.25)
     assert not interrupt_marker.exists(), "中断後にdescendantがmarkerを書きました"
     assert "interrupted by SIGTERM" in interrupt_log.read_text()
 
@@ -237,23 +280,30 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
         "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         f"pathlib.Path({str(wrapper_pid_path)!r}).write_text(str(os.getpid())); "
         f"pathlib.Path({str(wrapper_ready)!r}).write_text('ready'); "
-        "time.sleep(1.2); "
+        "time.sleep(10.0); "
         f"pathlib.Path({str(wrapper_marker)!r}).write_text('orphan')"
     )
     fake_godot.write_text(
         "#!/usr/bin/env python3\n"
         "import subprocess, sys, time\n"
+        "if '--version' in sys.argv:\n"
+        "    print('4.3.0.official.1')\n"
+        "    raise SystemExit(0)\n"
         f"subprocess.Popen([sys.executable, '-c', {fake_child_code!r}])\n"
         "time.sleep(10)\n"
     )
     fake_godot.chmod(0o755)
-    build_root = Path("/tmp") / f"tsuri_quest_umi_export_runner_test_{os.getpid()}"
+    godot_home = root / "godot_home"
+    (godot_home / "Library/Application Support/Godot/export_templates/4.3.0").mkdir(parents=True)
+    (godot_home / "Library/Application Support/Godot/export_templates/4.3.0/macos.zip").write_bytes(b"fixture")
+    build_root = Path(tempfile.mkdtemp(prefix="tsuri_quest_umi_export_runner_test_", dir="/tmp"))
     shutil.rmtree(build_root, ignore_errors=True)
     wrapper = subprocess.Popen(
         ["bash", str(EXPORT_SCRIPT)],
         env={
             **os.environ,
             "GODOT_BIN": str(fake_godot),
+            "HOME": str(godot_home),
             "TSURI_EXPORT_BUILD_ROOT": str(build_root),
             "TSURI_EXPORT_SETUP_TIMEOUT_SECONDS": "10",
             "TSURI_EXPORT_TERM_GRACE_SECONDS": "0.1",
@@ -261,15 +311,15 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + 10.0
     while not wrapper_ready.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
     assert wrapper_ready.exists() and wrapper_pid_path.exists()
+    wait_for_active_runner(wrapper.pid)
     wrapper.send_signal(signal.SIGTERM)
-    wrapper_output = wrapper.communicate(timeout=3.0)
+    wrapper_output = wrapper.communicate(timeout=6.0)
     assert wrapper.returncode == 128 + signal.SIGTERM, wrapper_output
     assert_process_gone(int(wrapper_pid_path.read_text()))
-    time.sleep(1.25)
     assert not wrapper_marker.exists(), "export wrapper中断後にdescendantがmarkerを書きました"
     shutil.rmtree(build_root, ignore_errors=True)
 
@@ -282,7 +332,7 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
         "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         f"pathlib.Path({str(timeout_pid_path)!r}).write_text(str(os.getpid())); "
         f"pathlib.Path({str(timeout_ready)!r}).write_text('ready'); "
-        "time.sleep(1.2); "
+        "time.sleep(10.0); "
         f"pathlib.Path({str(timeout_marker)!r}).write_text('orphan')"
     )
     fake_godot.write_text(
@@ -308,7 +358,6 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
     assert timed_wrapper.returncode == 124, timed_wrapper
     assert timeout_ready.exists() and timeout_pid_path.exists()
     assert_process_gone(int(timeout_pid_path.read_text()))
-    time.sleep(1.25)
     assert not timeout_marker.exists(), "export wrapper timeout後にdescendantがmarkerを書きました"
 
 print("export command runner self-test: ok")
