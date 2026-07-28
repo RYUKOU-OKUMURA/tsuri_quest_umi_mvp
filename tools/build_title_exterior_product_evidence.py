@@ -260,7 +260,10 @@ def main() -> int:
             safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")
             barrier_info = None
         temp_name = ""
-    except (RuntimeError, LockBoundaryError) as error:
+    except LockBoundaryError as error:
+        preserve_temp = True
+        raise RuntimeError("inherited evidence lock became unavailable before product publish") from error
+    except RuntimeError as error:
         preserve_temp = "lock" in str(error) or "product publish pause" in str(error)
         raise
     finally:
