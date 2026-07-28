@@ -21,6 +21,10 @@ managed_snapshot_pgids=()
 managed_snapshot_starts=()
 managed_snapshot_commands=()
 managed_snapshot_lease_derived=()
+managed_signal_pids=()
+managed_signal_starts=()
+managed_signal_phases=()
+managed_test_signal_trace_path=""
 managed_child_log=""
 managed_handoff_record=""
 managed_handoff_root=""
@@ -90,6 +94,12 @@ early_cleanup_persist() {
     set -e
     if [[ "$process_cleanup_status" != "0" ]]; then
       echo "persist early cleanup failed; preserving process recovery state" >&2
+      exit 125
+    fi
+  fi
+  if [[ -n "$managed_test_signal_trace_path" ]]; then
+    if ! write_managed_signal_trace; then
+      echo "persist signal trace could not be recorded" >&2
       exit 125
     fi
   fi
@@ -559,6 +569,39 @@ reset_managed_snapshot_registry() {
 	managed_snapshot_lease_derived=()
 }
 
+reset_managed_signal_ledger() {
+	managed_signal_pids=()
+	managed_signal_starts=()
+	managed_signal_phases=()
+}
+
+managed_signal_ledger_contains() {
+	local phase="$1" pid="$2" start="$3" index
+	for index in "${!managed_signal_pids[@]}"; do
+		if [[ "${managed_signal_phases[$index]}" == "$phase" && "${managed_signal_pids[$index]}" == "$pid" && "${managed_signal_starts[$index]}" == "$start" ]]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+managed_signal_ledger_register() {
+	local phase="$1" pid="$2" start="$3"
+	managed_signal_phases+=("$phase")
+	managed_signal_pids+=("$pid")
+	managed_signal_starts+=("$start")
+}
+
+write_managed_signal_trace() {
+	local trace_path="$managed_test_signal_trace_path" trace="" index
+	[[ -n "$trace_path" ]] || return 0
+	for index in "${!managed_signal_pids[@]}"; do
+		trace+="${managed_signal_phases[$index]}|${managed_signal_pids[$index]}|${managed_signal_starts[$index]}"$'\n'
+	done
+	[[ -n "$trace" ]] || trace="empty"
+	write_owned_fixture_file "$trace_path" "${trace%$'\n'}"
+}
+
 collect_managed_descendants() {
 	local parent child
 	local -a frontier=()
@@ -730,11 +773,13 @@ snapshot_current_chain_is_owned() {
 }
 
 managed_lease_snapshot_is_owned() {
-	local index="$1" pid current_start
+	local index="$1" pid current_start current_parent current_group
 	pid="${managed_snapshot_pids[$index]}"
 	managed_lease_holder_list_contains "$pid" || return 1
 	current_start="$(process_start_identity "$pid")"
-	[[ -n "$current_start" && "$current_start" == "${managed_snapshot_starts[$index]}" ]]
+	current_parent="$(process_parent_id "$pid")"
+	current_group="$(process_group_id "$pid")"
+	[[ -n "$current_start" && "$current_start" == "${managed_snapshot_starts[$index]}" && "$current_parent" == "${managed_snapshot_ppids[$index]}" && "$current_group" == "${managed_snapshot_pgids[$index]}" ]]
 }
 
 snapshot_process_identity_is_owned() {
@@ -769,17 +814,37 @@ snapshot_process_identity_is_owned() {
 }
 
 kill_verified_managed_processes() {
-	local index pid
+	local index pid cleanup_status=0
 	if [[ -n "$managed_lease_path" ]]; then
 		managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 1
 	fi
 	# Descendants first; no PGID-wide fallback is permitted after the grace.
 	for ((index=${#managed_snapshot_pids[@]} - 1; index >= 0; index--)); do
 		pid="${managed_snapshot_pids[$index]}"
-		if kill -0 "$pid" 2>/dev/null && snapshot_process_identity_is_owned "$index"; then
-			kill -KILL "$pid" 2>/dev/null || true
-		fi
+		[[ "$pid" == "$managed_child_pid" ]] && continue
+		signal_verified_snapshot_process_once KILL "$index" || cleanup_status=1
 	done
+	return "$cleanup_status"
+}
+
+wait_managed_descendants_after_kill() {
+	local attempt index state descendants_live
+	for attempt in $(seq 1 40); do
+		descendants_live=0
+		for index in "${!managed_snapshot_pids[@]}"; do
+			[[ "${managed_snapshot_pids[$index]}" == "$managed_child_pid" ]] && continue
+			managed_process_identity_state "$index"
+			state="$?"
+			case "$state" in
+				0) descendants_live=1;;
+				1) ;;
+				*) return 1;;
+			esac
+		done
+		[[ "$descendants_live" == "0" ]] && return 0
+		sleep 0.05
+	done
+	return 1
 }
 
 managed_process_identity_state() {
@@ -788,6 +853,8 @@ managed_process_identity_state() {
 	if ! kill -0 "$pid" 2>/dev/null; then
 		return 1
 	fi
+	process_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+	[[ "$process_state" == Z* ]] && return 1
 	if snapshot_process_identity_is_owned "$index"; then
 		return 0
 	fi
@@ -918,6 +985,82 @@ managed_runner_live() {
 	kill -0 "$pid" 2>/dev/null || return 1
 	process_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
 	[[ -n "$process_state" && "$process_state" != Z* ]]
+}
+
+signal_verified_outer_runner_once() {
+	local signum="$1" phase state pid start recheck_state
+	case "$signum" in
+		TERM) phase=TERM;;
+		KILL) phase=KILL;;
+		*) return 1;;
+	esac
+	pid="$managed_child_pid"
+	start="$managed_child_start"
+	[[ "$pid" =~ ^[0-9]+$ && -n "$start" ]] || return 1
+	managed_runner_identity_state "$pid"
+	state=$?
+	case "$state" in
+		1|3) return 0;;
+		0) ;;
+		*) return 1;;
+	esac
+	if managed_signal_ledger_contains "$phase" "$pid" "$start"; then
+		return 0
+	fi
+	# Register the exact PID/start pair before the syscall. A later call may
+	# never resend to this identity, even if the first syscall raced with exit.
+	managed_signal_ledger_register "$phase" "$pid" "$start"
+	managed_runner_identity_state "$pid"
+	recheck_state=$?
+	case "$recheck_state" in
+		1|3) return 0;;
+		0)
+			if ! kill -"$signum" "$managed_child_pid" 2>/dev/null; then
+				managed_runner_identity_state "$pid"
+				recheck_state=$?
+				case "$recheck_state" in 1|3) return 0;; *) return 1;; esac
+			fi
+			;;
+		*) return 1;;
+	esac
+	return 0
+}
+
+signal_verified_snapshot_process_once() {
+	local signum="$1" index="$2" phase state pid start recheck_state
+	case "$signum" in
+		KILL) phase=KILL;;
+		TERM) phase=TERM;;
+		*) return 1;;
+	esac
+	pid="${managed_snapshot_pids[$index]}"
+	start="${managed_snapshot_starts[$index]}"
+	[[ "$pid" =~ ^[0-9]+$ && -n "$start" ]] || return 1
+	managed_process_identity_state "$index"
+	state=$?
+	case "$state" in
+		1) return 0;;
+		0) ;;
+		*) return 1;;
+	esac
+	if managed_signal_ledger_contains "$phase" "$pid" "$start"; then
+		return 0
+	fi
+	managed_signal_ledger_register "$phase" "$pid" "$start"
+	managed_process_identity_state "$index"
+	recheck_state=$?
+	case "$recheck_state" in
+		1) return 0;;
+		0)
+			if ! kill -"$signum" "$pid" 2>/dev/null; then
+				managed_process_identity_state "$index"
+				recheck_state=$?
+				case "$recheck_state" in 1) return 0;; *) return 1;; esac
+			fi
+			;;
+		*) return 1;;
+	esac
+	return 0
 }
 
 reserve_managed_runner_identity() {
@@ -1136,19 +1279,6 @@ seed_managed_runner_snapshot() {
 	managed_snapshot_lease_derived+=("0")
 }
 
-signal_managed_lease_processes() {
-	local signum="$1" index pid
-	[[ -n "$managed_lease_path" ]] || return 0
-	managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 1
-	for index in "${!managed_snapshot_pids[@]}"; do
-		[[ "${managed_snapshot_lease_derived[$index]:-0}" == "1" ]] || continue
-		pid="${managed_snapshot_pids[$index]}"
-		managed_lease_holder_list_contains "$pid" || continue
-		managed_lease_snapshot_is_owned "$index" || return 1
-		kill -"$signum" "$pid" 2>/dev/null || true
-	done
-}
-
 terminate_managed_child() {
 	local attempt state runner_state
 	if [[ -n "$managed_lease_path" ]]; then
@@ -1226,22 +1356,13 @@ terminate_managed_child() {
 		managed_child_start="forced-unverified-start-identity"
 	fi
 	if [[ -n "$managed_child_pid" ]]; then
-		if managed_runner_identity_matches "$managed_child_pid"; then
-			kill -TERM "$managed_child_pid" 2>/dev/null || true
-		elif managed_runner_live "$managed_child_pid"; then
-			echo "persist cleanup found a live outer runner with an unverifiable identity; preserving recovery state" >&2
+		if ! signal_verified_outer_runner_once TERM; then
+			echo "persist cleanup refused TERM for an unverifiable outer runner" >&2
 			return 1
-		else
-			echo "persist cleanup skipped TERM for an unverified or already-exited outer runner" >&2
 		fi
 	fi
-	if ! signal_managed_lease_processes TERM; then
-		echo "persist cleanup refused TERM for an unverifiable lease holder" >&2
-		return 1
-	fi
-	# inner same-state/boot runners each have a 1s grace plus their KILL/reap
-	# window. The outer runner therefore gets 4s, and this wrapper waits 6s
-	# before its own fallback KILL so the nested process groups can settle.
+	# The outer runner owns TERM delivery to its inner session. The wrapper only
+	# waits the bounded grace before collecting fresh descendant/lease identities.
 	for attempt in $(seq 1 "$PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS"); do
 		if managed_process_tree_state; then
 			state=0
@@ -1260,11 +1381,30 @@ terminate_managed_child() {
 		echo "persist cleanup found a live process with an unverifiable identity; refusing fallback kill" >&2
 		return 1
 	fi
-	kill_verified_managed_processes
-	if [[ -n "$managed_child_pid" ]] && kill -0 "$managed_child_pid" 2>/dev/null; then
+	if ! collect_managed_lease_processes || ! collect_managed_late_descendants; then
+		echo "persist cleanup could not refresh owned descendants/lease holders before KILL" >&2
+		return 1
+	fi
+	if ! kill_verified_managed_processes; then
+		echo "persist cleanup refused KILL for an unverifiable owned process" >&2
+		return 1
+	fi
+	if [[ -n "$managed_child_pid" ]]; then
+		if ! wait_managed_descendants_after_kill; then
+			echo "persist cleanup could not verify descendant retirement before outer KILL" >&2
+			return 1
+		fi
+		if ! signal_verified_outer_runner_once KILL; then
+			echo "persist cleanup refused KILL for an unverifiable outer runner" >&2
+			return 1
+		fi
 		wait "$managed_child_pid" 2>/dev/null || true
 	fi
 	for attempt in $(seq 1 40); do
+		if ! collect_managed_lease_processes || ! collect_managed_late_descendants; then
+			return 1
+		fi
+		kill_verified_managed_processes || return 1
 		if managed_process_tree_state; then
 			state=0
 		else
@@ -1294,6 +1434,7 @@ run_managed() {
 	local -a runner_args=()
 	managed_cleanup_required=0
 	managed_keep_state=0
+	reset_managed_signal_ledger
 	child_log_dir="${TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR:-/private/tmp}"
 	[[ -d "$child_log_dir" && ! -L "$child_log_dir" ]] || {
 		echo "persist child log directory must be a physical directory: $child_log_dir" >&2
@@ -1455,13 +1596,11 @@ PY
 	done
 	if [[ "$managed_signal_pending" != "0" ]]; then
 		pending_signal="$managed_signal_pending"
-		if [[ -n "$managed_child_pid" ]] && managed_runner_identity_matches "$managed_child_pid"; then
-			kill -TERM "$managed_child_pid" 2>/dev/null || true
-		elif [[ -n "$managed_child_pid" ]] && managed_runner_live "$managed_child_pid"; then
+		if [[ -n "$managed_child_pid" ]] && ! signal_verified_outer_runner_once TERM; then
 			echo "persist signal refused TERM for an unverified runner identity" >&2
 			managed_signal_pending=125
 			managed_keep_state=1
-		else
+		elif [[ -z "$managed_child_pid" ]]; then
 			child_status=125
 		fi
 	fi
@@ -1510,12 +1649,10 @@ PY
 			sleep 0.05
 		done
 		if managed_runner_live "$managed_child_pid"; then
-			if managed_runner_identity_matches "$managed_child_pid"; then
-				kill -KILL "$managed_child_pid" 2>/dev/null || true
-			else
-				echo "persist runner identity changed during bounded cleanup; refusing fallback kill" >&2
-				child_status=125
-			fi
+				if ! signal_verified_outer_runner_once KILL; then
+					echo "persist runner identity changed during bounded cleanup; refusing fallback kill" >&2
+					child_status=125
+				fi
 		fi
 		if managed_runner_live "$managed_child_pid"; then
 			child_status=125
@@ -3779,6 +3916,208 @@ PY
 	exit 0
 fi
 
+if [[ "${1:-}" == "--term-ownership-graceful-worker" && "$#" -eq 3 ]]; then
+	term_worker_root="$2"
+	term_worker_trace="$3"
+	validate_owned_fixture_root "$term_worker_root" || exit 125
+	[[ "$term_worker_trace" == /private/tmp/tsuri_title_b2_signal_trace.* ]] || exit 125
+	[[ ! -e "$term_worker_trace" && ! -L "$term_worker_trace" ]] || exit 125
+	term_worker_case="$term_worker_root/graceful"
+	mkdir -m 700 "$term_worker_case"
+	term_worker_script="$term_worker_case/inner.py"
+	term_worker_ready="$term_worker_case/inner.ready"
+	term_worker_marker="$term_worker_case/inner.term"
+	term_worker_pid="$term_worker_case/inner.pid"
+	term_worker_handoff_record="$term_worker_case/handoff.root"
+	create_owned_fixture_file "$term_worker_handoff_record" "pending"
+	create_owned_fixture_file "$term_worker_case/outer.pid" "pending"
+	create_owned_fixture_file "$term_worker_case/outer.identity" "pending"
+	create_owned_fixture_file "$term_worker_trace" "pending"
+	cat >"$term_worker_script" <<'PY'
+import os
+import pathlib
+import signal
+import sys
+import time
+
+ready = pathlib.Path(sys.argv[1])
+marker = pathlib.Path(sys.argv[2])
+pid_path = pathlib.Path(sys.argv[3])
+wrapper_pid = int(os.environ["TSURI_B2_WRAPPER_PID"])
+
+def on_term(_signum, _frame):
+    marker.write_text("TERM", encoding="utf-8")
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+pid_path.write_text(str(os.getpid()), encoding="utf-8")
+ready.write_text("ready", encoding="utf-8")
+os.kill(wrapper_pid, signal.SIGTERM)
+time.sleep(30)
+PY
+	managed_test_signal_trace_path="$term_worker_trace"
+	managed_test_runner_pid_record="$term_worker_case/outer.pid"
+	managed_test_runner_identity_record="$term_worker_case/outer.identity"
+	managed_test_handoff_root_record="$term_worker_handoff_record"
+	export TSURI_B2_WRAPPER_PID="$$"
+	set +e
+	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$term_worker_case" \
+	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=8 \
+	run_managed python3 "$term_worker_script" "$term_worker_ready" "$term_worker_marker" "$term_worker_pid"
+	term_worker_status="$?"
+	set -e
+	write_managed_signal_trace || exit 125
+	[[ "$term_worker_status" == "143" ]] || exit 125
+	[[ -s "$term_worker_ready" && -s "$term_worker_marker" && -s "$term_worker_pid" ]] || exit 125
+	exit "$term_worker_status"
+fi
+
+if [[ "${1:-}" == "--term-ownership-fallback-worker" && "$#" -eq 3 ]]; then
+	term_worker_root="$2"
+	term_worker_trace="$3"
+	validate_owned_fixture_root "$term_worker_root" || exit 125
+	[[ "$term_worker_trace" == /private/tmp/tsuri_title_b2_signal_trace.* ]] || exit 125
+	[[ ! -e "$term_worker_trace" && ! -L "$term_worker_trace" ]] || exit 125
+	term_worker_case="$term_worker_root/fallback"
+	mkdir -m 700 "$term_worker_case"
+	term_worker_script="$term_worker_case/outer.py"
+	term_worker_ready="$term_worker_case/outer.ready"
+	term_worker_outer_pid="$term_worker_case/outer.pid"
+	term_worker_inner_pid="$term_worker_case/inner.pid"
+	term_worker_lease="$term_worker_case/owner.lease"
+	create_managed_lease "$term_worker_lease" || exit 125
+	create_owned_fixture_file "$term_worker_trace" "pending"
+	exec 9<"$term_worker_lease"
+	cat >"$term_worker_script" <<'PY'
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+outer_pid_path = Path(sys.argv[1])
+inner_pid_path = Path(sys.argv[2])
+ready_path = Path(sys.argv[3])
+
+inner_pid = os.fork()
+if inner_pid == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    inner_pid_path.write_text(str(os.getpid()), encoding="utf-8")
+    while True:
+        time.sleep(1)
+
+outer_pid_path.write_text(str(os.getpid()), encoding="utf-8")
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ready_path.write_text("ready", encoding="utf-8")
+inner_reaped = False
+while True:
+    if not inner_reaped:
+        try:
+            waited, _status = os.waitpid(inner_pid, os.WNOHANG)
+            inner_reaped = waited == inner_pid
+        except ChildProcessError:
+            inner_reaped = True
+    time.sleep(0.01)
+PY
+	managed_test_signal_trace_path="$term_worker_trace"
+	managed_lease_path="$term_worker_lease"
+	managed_direct_root_fixture=1
+	python3 "$term_worker_script" "$term_worker_outer_pid" "$term_worker_inner_pid" "$term_worker_ready" &
+	managed_child_pid="$!"
+	for _term_worker_attempt in $(seq 1 120); do
+		[[ -s "$term_worker_ready" && -s "$term_worker_inner_pid" ]] && break
+		sleep 0.02
+	done
+	[[ -s "$term_worker_ready" && -s "$term_worker_inner_pid" ]] || exit 125
+	managed_child_start="$(process_start_identity "$managed_child_pid")"
+	managed_child_parent="$(process_parent_id "$managed_child_pid")"
+	managed_child_group="$(process_group_id "$managed_child_pid")"
+	managed_child_command="$(process_command_identity "$managed_child_pid")"
+	[[ -n "$managed_child_start" && "$managed_child_parent" == "$$" && "$managed_child_group" =~ ^[0-9]+$ ]] || exit 125
+	collect_managed_descendants
+	collect_managed_lease_processes || exit 125
+	PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS=4
+	set +e
+	terminate_managed_child
+	term_worker_status="$?"
+	set -e
+	write_managed_signal_trace || exit 125
+	exec 9<&-
+	[[ "$term_worker_status" == "0" ]] || exit 125
+	! kill -0 "$managed_child_pid" 2>/dev/null || exit 125
+	! kill -0 "$(<"$term_worker_inner_pid")" 2>/dev/null || exit 125
+	[[ -z "$managed_child_pid" && -z "$managed_lease_path" ]] || exit 125
+	trap - EXIT HUP INT TERM
+	exit 0
+fi
+
+if [[ "${1:-}" == "--term-ownership-focus" && "$#" -eq 1 ]]; then
+	term_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_term_ownership_focus.XXXXXX)"
+	validate_owned_fixture_root "$term_focus_root" || exit 125
+	term_focus_trace_graceful_tmp="$(mktemp /private/tmp/tsuri_title_b2_signal_trace.XXXXXX)"
+	term_focus_trace_fallback_tmp="$(mktemp /private/tmp/tsuri_title_b2_signal_trace.XXXXXX)"
+	term_focus_trace_graceful="$term_focus_trace_graceful_tmp"
+	term_focus_trace_fallback="$term_focus_trace_fallback_tmp"
+	unlink "$term_focus_trace_graceful_tmp"
+	unlink "$term_focus_trace_fallback_tmp"
+	term_focus_cleanup() {
+		local status="$?" cleanup_status=0
+		trap - EXIT HUP INT TERM
+		for term_focus_trace in "$term_focus_trace_graceful" "$term_focus_trace_fallback"; do
+			if [[ -e "$term_focus_trace" || -L "$term_focus_trace" ]]; then
+				[[ ! -L "$term_focus_trace" ]] || cleanup_status=1
+				unlink "$term_focus_trace" || cleanup_status=1
+			fi
+		done
+		if [[ -d "$term_focus_root" && ! -L "$term_focus_root" ]]; then
+			find "$term_focus_root" -depth -delete || cleanup_status=1
+		fi
+		[[ "$cleanup_status" == "0" ]] || status=125
+		exit "$status"
+	}
+	trap term_focus_cleanup EXIT
+	set +e
+	"$0" --term-ownership-graceful-worker "$term_focus_root" "$term_focus_trace_graceful" >"$term_focus_root/graceful.worker.log" 2>&1
+	term_focus_graceful_status="$?"
+	"$0" --term-ownership-fallback-worker "$term_focus_root" "$term_focus_trace_fallback" >"$term_focus_root/fallback.worker.log" 2>&1
+	term_focus_fallback_status="$?"
+	set -e
+	cat "$term_focus_root/graceful.worker.log" "$term_focus_root/fallback.worker.log"
+	echo "term ownership focus worker rc graceful=$term_focus_graceful_status fallback=$term_focus_fallback_status" >&2
+	[[ -e "$term_focus_trace_graceful" ]] && cat "$term_focus_trace_graceful" >&2 || true
+	[[ -e "$term_focus_trace_fallback" ]] && cat "$term_focus_trace_fallback" >&2 || true
+	[[ "$term_focus_graceful_status" == "143" ]] || exit 125
+	[[ "$term_focus_fallback_status" == "0" ]] || exit 125
+	term_focus_graceful_inner_pid="$(<"$term_focus_root/graceful/inner.pid")"
+	term_focus_graceful_outer_pid="$(<"$term_focus_root/graceful/outer.pid")"
+	term_focus_fallback_outer_pid="$(<"$term_focus_root/fallback/outer.pid")"
+	term_focus_fallback_inner_pid="$(<"$term_focus_root/fallback/inner.pid")"
+	echo "term ownership focus pids graceful_outer=$term_focus_graceful_outer_pid graceful_inner=$term_focus_graceful_inner_pid fallback_outer=$term_focus_fallback_outer_pid fallback_inner=$term_focus_fallback_inner_pid" >&2
+	for term_focus_pid in "$term_focus_graceful_inner_pid" "$term_focus_graceful_outer_pid" "$term_focus_fallback_outer_pid" "$term_focus_fallback_inner_pid"; do
+		[[ "$term_focus_pid" =~ ^[0-9]+$ ]] || exit 125
+		! kill -0 "$term_focus_pid" 2>/dev/null || exit 125
+	done
+	[[ "$(<"$term_focus_root/graceful/inner.term")" == "TERM" ]] || exit 125
+	[[ -f "$term_focus_trace_graceful" && ! -L "$term_focus_trace_graceful" ]] || exit 125
+	[[ "$(stat -f '%Su' "$term_focus_trace_graceful")" == "$(id -un)" ]] || exit 125
+	term_focus_graceful_term_count="$(awk -F'|' '$1 == "TERM" {count++} END {print count + 0}' "$term_focus_trace_graceful")"
+	term_focus_graceful_kill_count="$(awk -F'|' '$1 == "KILL" {count++} END {print count + 0}' "$term_focus_trace_graceful")"
+	[[ "$term_focus_graceful_term_count" == "1" && "$term_focus_graceful_kill_count" == "0" ]] || exit 125
+	[[ "$(awk -F'|' -v pid="$term_focus_graceful_inner_pid" '$1 == "TERM" && $2 == pid {count++} END {print count + 0}' "$term_focus_trace_graceful")" == "0" ]] || exit 125
+	[[ -f "$term_focus_trace_fallback" && ! -L "$term_focus_trace_fallback" ]] || exit 125
+	term_focus_fallback_term_count="$(awk -F'|' '$1 == "TERM" {count++} END {print count + 0}' "$term_focus_trace_fallback")"
+	term_focus_fallback_kill_count="$(awk -F'|' '$1 == "KILL" {count++} END {print count + 0}' "$term_focus_trace_fallback")"
+	[[ "$term_focus_fallback_term_count" == "1" && "$term_focus_fallback_kill_count" == "2" ]] || exit 125
+	for term_focus_pid in "$term_focus_fallback_outer_pid" "$term_focus_fallback_inner_pid"; do
+		[[ "$(awk -F'|' -v pid="$term_focus_pid" '$1 == "KILL" && $2 == pid {count++} END {print count + 0}' "$term_focus_trace_fallback")" == "1" ]] || exit 125
+	done
+	[[ "$(awk -F'|' -v pid="$term_focus_fallback_inner_pid" '$1 == "TERM" && $2 == pid {count++} END {print count + 0}' "$term_focus_trace_fallback")" == "0" ]] || exit 125
+	[[ ! -e "$term_focus_root/fallback/owner.lease" ]] || exit 125
+	echo "title_exterior_visual_qa_persist: term ownership focus pass graceful=143 fallback=0 term_outer=1 inner_term=0 kill_outer=1 kill_inner=1"
+	trap - EXIT HUP INT TERM
+	term_focus_cleanup 0
+fi
+
 if [[ "${1:-}" == "--graceful-term-focus" && "$#" -eq 1 ]]; then
 	graceful_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_graceful_term_focus.XXXXXX)"
 	graceful_focus_script="$graceful_focus_root/graceful_term.py"
@@ -4461,9 +4800,7 @@ persist_signal() {
 		*) managed_signal_pending=125 ;;
 	esac
 	if [[ "$managed_wait_in_progress" == "1" ]]; then
-		if [[ -n "$managed_child_pid" ]] && managed_runner_identity_matches "$managed_child_pid"; then
-			kill -TERM "$managed_child_pid" 2>/dev/null || true
-		elif [[ -n "$managed_child_pid" ]] && managed_runner_live "$managed_child_pid"; then
+		if [[ -n "$managed_child_pid" ]] && ! signal_verified_outer_runner_once TERM; then
 			echo "persist signal refused TERM for an unverified runner identity" >&2
 			managed_signal_pending=125
 			managed_keep_state=1

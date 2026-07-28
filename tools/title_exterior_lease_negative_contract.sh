@@ -74,6 +74,39 @@ if [[ "${1:-}" == "--duplicate-signal-focus" ]]; then
     exit $?
 fi
 
+term_ownership_focus_log=""
+cleanup_term_ownership_focus() {
+    if [[ -n "$term_ownership_focus_log" && -e "$term_ownership_focus_log" && ! -L "$term_ownership_focus_log" ]]; then
+        unlink "$term_ownership_focus_log" 2>/dev/null || true
+    fi
+}
+
+run_term_ownership_focus() {
+    local focus_status
+    if rg -n 'signal_managed_lease_processes' "$ROOT/tools/title_exterior_visual_qa_persist.sh" >/dev/null 2>&1; then
+        echo "title_exterior_lease_negative_contract: obsolete lease signal path remains" >&2
+        return 125
+    fi
+    term_ownership_focus_log="$(mktemp /private/tmp/tsuri_title_lease_term_ownership.XXXXXX)"
+    trap cleanup_term_ownership_focus EXIT
+    set +e
+    "$ROOT/tools/title_exterior_visual_qa_persist.sh" --term-ownership-focus >"$term_ownership_focus_log" 2>&1
+    focus_status="$?"
+    set -e
+    cat "$term_ownership_focus_log"
+    [[ "$focus_status" == "0" ]] || return 125
+    rg -q '^title_exterior_visual_qa_persist: term ownership focus pass graceful=143 fallback=0 term_outer=1 inner_term=0 kill_outer=1 kill_inner=1$' "$term_ownership_focus_log" || return 125
+    trap - EXIT
+    cleanup_term_ownership_focus
+    term_ownership_focus_log=""
+    echo "title_exterior_lease_negative_contract: term ownership focus pass rc=0"
+}
+
+if [[ "${1:-}" == "--term-ownership-focus" ]]; then
+    run_term_ownership_focus
+    exit $?
+fi
+
 unsaved_reservation_focus_root=""
 cleanup_unsaved_reservation_focus() {
     if [[ -n "$unsaved_reservation_focus_root" && -d "$unsaved_reservation_focus_root" && ! -L "$unsaved_reservation_focus_root" ]]; then
