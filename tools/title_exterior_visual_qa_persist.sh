@@ -461,8 +461,17 @@ collect_managed_late_descendants() {
 		groups+=("$group")
 		while read -r pid; do
 			[[ "$pid" =~ ^[0-9]+$ ]] || continue
+			# The managed runner can share the wrapper's process group.  Only
+			# adopt processes that are still descendants of the managed child;
+			# wrapper/ancestor PIDs are never owned by this cleanup.
+			if lock_owner_is_process_ancestor "$pid"; then
+				continue
+			fi
 			snapshot_managed_process "$pid"
 		done < <(ps -axo pid=,pgid= | awk -v group="$group" '$2 == group {print $1}')
+		# The runner normally shares the wrapper's process group. Do not adopt
+		# the wrapper or any of its ancestors merely because they have the same
+		# PGID; they are never managed descendants and must not affect cleanup.
 	done
 }
 
