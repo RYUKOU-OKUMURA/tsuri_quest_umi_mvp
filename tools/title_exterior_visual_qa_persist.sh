@@ -1704,7 +1704,7 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return 0
 	}
 	focus_wait_recorded_pair_retired() {
-		local pid_file="$1" identity_file="$2" allow_owned_after_kill="${3:-0}" owned_after_kill_marker="${4:-}" pair_status
+		local pid_file="$1" identity_file="$2" retirement_mode="${3:-retire}" kill_marker="${4:-}" pair_status signal_sent=0
 		for _focus_retire_attempt in $(seq 1 160); do
 			focus_classify_recorded_pair "$pid_file" "$identity_file"
 			pair_status=$?
@@ -1717,11 +1717,44 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 					fi
 					;;
 				owned)
-					if [[ "$allow_owned_after_kill" != "1" ]]; then
+					if [[ "$retirement_mode" != "kill_owned_once" ]]; then
 						return 1
 					fi
-					if [[ -n "$owned_after_kill_marker" && ! -e "$owned_after_kill_marker" && ! -L "$owned_after_kill_marker" ]]; then
-						create_owned_fixture_file "$owned_after_kill_marker" "owned-after-kill" || return 1
+					if [[ "$signal_sent" == "0" ]]; then
+						focus_target_registration_child_kill_count=$((focus_target_registration_child_kill_count + 1))
+						if [[ -n "$kill_marker" ]]; then
+							create_owned_fixture_file "$kill_marker" "identity-verified-kill-issued" || return 1
+						fi
+						focus_classify_recorded_pair "$pid_file" "$identity_file"
+						pair_status=$?
+						if [[ "$pair_status" != "0" ]]; then
+							return 1
+						fi
+						case "$focus_pair_state" in
+							owned)
+								kill -KILL "$focus_pair_pid" 2>/dev/null || return 1
+								signal_sent=1
+								;;
+							gone|reused|pending-gone)
+								focus_target_registration_child_kill_count=$((focus_target_registration_child_kill_count - 1))
+								if [[ -n "$kill_marker" && -e "$kill_marker" ]]; then
+									unlink "$kill_marker" || return 1
+								fi
+								focus_target_registration_kill_marker=""
+								return 0
+								;;
+							zombie)
+								focus_target_registration_child_kill_count=$((focus_target_registration_child_kill_count - 1))
+								if [[ -n "$kill_marker" && -e "$kill_marker" ]]; then
+									unlink "$kill_marker" || return 1
+								fi
+								focus_target_registration_kill_marker=""
+								if [[ "$focus_pair_parent" == "$$" ]]; then
+									wait "$focus_pair_pid" 2>/dev/null || true
+								fi
+								;;
+							*) return 1;;
+						esac
 					fi
 					;;
 				*) return 1;;
@@ -2297,10 +2330,8 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	focus_target_registration_force_failure=0
 	focus_target_registration_force_child_pair_failure=0
 	focus_target_registration_force_holder_failure=0
-	focus_target_registration_owned_after_kill_marker=""
+	focus_target_registration_kill_marker=""
 	focus_target_registration_child_kill_count=0
-	focus_target_registration_defer_child_kill=0
-	focus_target_registration_child_kill_sender_pid=""
 	focus_registration_holder_start=""
 	focus_registration_holder_group=""
 	focus_registration_holder_used_kill=0
@@ -2479,21 +2510,7 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 				;;
 			owned)
 				if [[ "$focus_registration_holder_used_kill" == "1" ]]; then
-					focus_classify_recorded_pair "$pid_file" "$identity_file"
-					pair_status=$?
-					[[ "$pair_status" == "0" && "$focus_pair_state" == "owned" ]] || return 1
-					focus_target_registration_child_kill_count=$((focus_target_registration_child_kill_count + 1))
-					if [[ "$focus_target_registration_defer_child_kill" == "1" ]]; then
-						(sleep 0.2; kill -KILL "$focus_pair_pid" 2>/dev/null) &
-						focus_target_registration_child_kill_sender_pid=$!
-					else
-						kill -KILL "$focus_pair_pid" 2>/dev/null || return 1
-					fi
-					focus_wait_recorded_pair_retired "$pid_file" "$identity_file" 1 "$focus_target_registration_owned_after_kill_marker" || return 1
-					if [[ -n "$focus_target_registration_child_kill_sender_pid" ]]; then
-						wait "$focus_target_registration_child_kill_sender_pid" 2>/dev/null || return 1
-						focus_target_registration_child_kill_sender_pid=""
-					fi
+					focus_wait_recorded_pair_retired "$pid_file" "$identity_file" kill_owned_once "$focus_target_registration_kill_marker" || return 1
 				else
 					focus_signal_recorded_identity "$identity_file" || return 1
 				fi
@@ -2538,10 +2555,6 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 			if [[ "$holder_status" == "0" && -n "$focus_target_registration_child_identity" ]]; then
 				focus_retire_registration_child_pair
 				child_status=$?
-			fi
-			if [[ -n "$focus_target_registration_child_kill_sender_pid" ]]; then
-				wait "$focus_target_registration_child_kill_sender_pid" 2>/dev/null || cleanup_status=1
-				focus_target_registration_child_kill_sender_pid=""
 			fi
 			if [[ "$holder_status" != "0" || "$child_status" != "0" ]]; then
 				cleanup_status=1
@@ -2601,11 +2614,11 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		# log retirement failed. Deleting it is authorized only after every
 		# identity-bound cleanup above has succeeded; this keeps the recovery
 		# records available for the sticky rc125 path.
-		if [[ "$cleanup_status" == "0" && -n "$focus_target_registration_owned_after_kill_marker" ]]; then
-			if [[ "$focus_target_registration_child_kill_count" != "1" || ! -f "$focus_target_registration_owned_after_kill_marker" || -L "$focus_target_registration_owned_after_kill_marker" || "$(<"$focus_target_registration_owned_after_kill_marker")" != "owned-after-kill" ]]; then
+		if [[ "$cleanup_status" == "0" && -n "$focus_target_registration_kill_marker" ]]; then
+			if [[ "$focus_target_registration_child_kill_count" != "1" || ! -f "$focus_target_registration_kill_marker" || -L "$focus_target_registration_kill_marker" || "$(<"$focus_target_registration_kill_marker")" != "identity-verified-kill-issued" ]]; then
 				cleanup_status=1
 			else
-				echo "B1e registration child-kill-count=$focus_target_registration_child_kill_count owned-after-kill=1" >&2
+				echo "B1e registration child-kill-count=$focus_target_registration_child_kill_count identity-verified-kill=1" >&2
 			fi
 		fi
 		if [[ "$cleanup_status" == "0" ]]; then
@@ -3065,8 +3078,7 @@ PY
 			child-prep) focus_target_registration_force_child_pair_failure=1;;
 			holder-fallback) focus_target_registration_force_holder_failure=1;;
 			child-kill-race)
-				focus_target_registration_owned_after_kill_marker="$case_dir/child.owned-after-kill"
-				focus_target_registration_defer_child_kill=1
+				focus_target_registration_kill_marker="$case_dir/child.identity-verified-kill"
 				;;
 			child-zombie|none) ;;
 			*) return 1;;
