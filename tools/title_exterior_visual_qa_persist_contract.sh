@@ -1414,6 +1414,14 @@ done
 parallel_log_record_a="$parallel_root_a/logs/record"
 parallel_log_record_b="$parallel_root_b/logs/record"
 set +e
+# The parent contract may still export the identity of its immediately
+# preceding barrier lock.  Each parallel child owns a different lock and must
+# start with no inherited-owner fast path; otherwise both children reject a
+# valid fresh lock as stale-parent re-entry.
+env \
+  -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD \
+  -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID \
+  -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN \
 TSURI_PERSIST_CONTRACT_MODE=success \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$parallel_root_a/docs/qa/evidence/title" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$parallel_root_a/same_state.marker" \
@@ -1429,6 +1437,10 @@ TSURI_PERSIST_CONTRACT_ROOT="$parallel_root_a" \
   "$parallel_root_a/tools/title_exterior_visual_qa_persist.sh" >"$parallel_root_a/wrapper.log" 2>&1 &
 parallel_persist_a=$!
 register_owned_pid "$parallel_persist_a"
+env \
+  -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD \
+  -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID \
+  -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN \
 TSURI_PERSIST_CONTRACT_MODE=success \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$parallel_root_b/docs/qa/evidence/title" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$parallel_root_b/same_state.marker" \
