@@ -1744,9 +1744,17 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return 1
 	}
 	focus_signal_recorded_identity() {
-		local identity_file="$1" pid_file="${identity_file%.identity}.pid" pair_status
-		focus_classify_recorded_pair "$pid_file" "$identity_file"
-		pair_status=$?
+		local identity_file="$1" pid_file pair_status
+		pid_file="${identity_file%.identity}.pid"
+		for _focus_initial_scan_attempt in $(seq 1 40); do
+			focus_classify_recorded_pair "$pid_file" "$identity_file"
+			pair_status=$?
+			[[ "$pair_status" == "0" ]] && break
+			case "$focus_pair_state" in
+				unknown|pending-live) sleep 0.05;;
+				*) return 1;;
+			esac
+		done
 		[[ "$pair_status" == "0" ]] || return 1
 		case "$focus_pair_state" in
 			none|gone|reused|pending-gone) return 0;;
@@ -1759,10 +1767,15 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		esac
 		pid="$focus_pair_pid"
 		kill -TERM "$pid" 2>/dev/null || true
-		for _focus_term_attempt in $(seq 1 40); do
+		for _focus_term_attempt in $(seq 1 160); do
 			focus_classify_recorded_pair "$pid_file" "$identity_file"
 			pair_status=$?
-			[[ "$pair_status" == "0" ]] || return 1
+			if [[ "$pair_status" != "0" ]]; then
+				case "$focus_pair_state" in
+					unknown|pending-live) sleep 0.05; continue;;
+					*) return 1;;
+				 esac
+			fi
 			case "$focus_pair_state" in
 				gone|reused|pending-gone) return 0;;
 				zombie)
@@ -2265,8 +2278,30 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	focus_target_extra_parent=""
 	focus_target_extra_group=""
 	focus_target_extra_reparentable=0
+	focus_target_extra_pair_case=""
 	focus_target_signal_marker=""
+	focus_target_cleanup_entry_marker=""
+	focus_target_cleanup_entry_ack=""
 	focus_target_signal_sender_pid=""
+	focus_target_registration_in_progress=0
+	focus_target_pending_signal=0
+	focus_target_handle_signal() {
+		local signal_status="$1"
+		# The first command in the handler closes the second-signal window. The
+		# registration fixture may defer the first signal, but every later signal
+		# remains ignored until the common EXIT teardown is complete.
+		trap '' HUP INT TERM
+		if [[ "$focus_target_registration_in_progress" == "1" ]]; then
+			if [[ "$focus_target_pending_signal" == "0" ]]; then
+				focus_target_pending_signal="$signal_status"
+			fi
+			trap 'focus_target_handle_signal 129' HUP
+			trap 'focus_target_handle_signal 130' INT
+			trap 'focus_target_handle_signal 143' TERM
+			return 0
+		fi
+		exit "$signal_status"
+	}
 	focus_target_register_process() {
 		local pid="$1"
 		focus_target_process_pid="$pid"
@@ -2289,27 +2324,32 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	}
 	focus_target_cleanup() {
 		local status="$?" cleanup_status=0 current_parent extra_status case_key
-		trap - EXIT
 		trap '' HUP INT TERM
+		trap - EXIT
 		set +e
+		if [[ -n "$focus_target_cleanup_entry_marker" ]]; then
+			create_owned_fixture_file "$focus_target_cleanup_entry_marker" "cleanup-entry" || cleanup_status=1
+			if [[ -n "$focus_target_cleanup_entry_ack" ]]; then
+				for _entry_ack_attempt in $(seq 1 120); do
+					[[ -e "$focus_target_cleanup_entry_ack" ]] && break
+					sleep 0.01
+				done
+				[[ -e "$focus_target_cleanup_entry_ack" ]] || cleanup_status=1
+			fi
+		fi
 		if [[ -n "$focus_target_signal_marker" ]]; then
 			create_owned_fixture_file "$focus_target_signal_marker" "cleanup-start" || cleanup_status=1
 		fi
 		if [[ -n "$focus_target_extra_pid" ]]; then
-			if [[ "$focus_target_extra_reparentable" == "1" && -f "$outer_identity_focus_root/reparent/runner.pid" && -f "$outer_identity_focus_root/reparent/runner.identity" ]]; then
-				focus_signal_recorded_identity "$outer_identity_focus_root/reparent/runner.identity"
+			if [[ "$focus_target_extra_reparentable" == "1" && -n "$focus_target_extra_pair_case" && -f "$outer_identity_focus_root/$focus_target_extra_pair_case/runner.pid" && -f "$outer_identity_focus_root/$focus_target_extra_pair_case/runner.identity" ]]; then
+				focus_signal_recorded_identity "$outer_identity_focus_root/$focus_target_extra_pair_case/runner.identity"
 				extra_status=$?
 			else
-				focus_classify_wrapper_identity "$focus_target_extra_pid" "$focus_target_extra_start" "$focus_target_extra_parent" "$focus_target_extra_group"
+				focus_stop_case_wrapper "$focus_target_extra_pid" "$focus_target_extra_start" "$focus_target_extra_parent" "$focus_target_extra_group" 0
 				extra_status=$?
+				wait "$focus_target_extra_pid" 2>/dev/null || true
 			fi
-			if [[ "$focus_target_extra_reparentable" == "1" && "$extra_status" == "0" ]]; then
-				:
-			elif [[ "$extra_status" == "0" && "$focus_wrapper_state" == "owned" ]]; then
-				kill -KILL "$focus_target_extra_pid" 2>/dev/null || true
-			elif [[ "$extra_status" != "0" && "$focus_wrapper_state" != "zombie" && "$focus_wrapper_state" != "gone" ]]; then
-				cleanup_status=1
-			fi
+			[[ "$extra_status" == "0" ]] || cleanup_status=1
 		fi
 		if [[ -n "$focus_target_process_pid" ]]; then
 			if [[ -n "$focus_target_process_start" ]]; then
@@ -2323,26 +2363,24 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 				fi
 			fi
 			wait "$focus_target_process_pid" 2>/dev/null || true
-			kill -0 "$focus_target_process_pid" 2>/dev/null && cleanup_status=1
-		fi
-		if [[ -n "$focus_target_extra_pid" ]]; then
-			for _extra_cleanup_attempt in $(seq 1 160); do
-				kill -0 "$focus_target_extra_pid" 2>/dev/null || break
-				sleep 0.05
-			done
-			kill -0 "$focus_target_extra_pid" 2>/dev/null && cleanup_status=1
 		fi
 		if [[ -n "$focus_target_signal_sender_pid" ]]; then
 			wait "$focus_target_signal_sender_pid" 2>/dev/null || true
-			kill -0 "$focus_target_signal_sender_pid" 2>/dev/null && cleanup_status=1
 		fi
 		# Every targeted case uses this same post-process teardown. It is safe to
 		# remove a case directory only after its recorded process pairs and
 		# handoff/lease/log resources have been identity-checked and retired.
-		for case_key in pending-invalid zombie reparent record-pair pgid tristate normal-success double-signal forced-failure; do
+		for case_key in pending-invalid zombie reparent registration-before-signal record-pair pgid tristate normal-success double-signal cleanup-entry-signal forced-failure cleanup-failure-preserve; do
 			if [[ -d "$outer_identity_focus_root/$case_key" && ! -L "$outer_identity_focus_root/$case_key" ]]; then
 				focus_cleanup_case_recorded_processes "$case_key" || cleanup_status=1
-				focus_cleanup_case_handoff "$case_key" 1 || cleanup_status=1
+				case "$case_key" in
+					pending-invalid|zombie|reparent|registration-before-signal|record-pair|pgid|tristate|double-signal|cleanup-entry-signal|forced-failure|cleanup-failure-preserve)
+						focus_cleanup_case_handoff "$case_key" 1 || cleanup_status=1
+						;;
+					*)
+						focus_cleanup_case_handoff "$case_key" || cleanup_status=1
+						;;
+				 esac
 				focus_cleanup_case_child_logs "$case_key" || cleanup_status=1
 			fi
 		done
@@ -2352,11 +2390,16 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		# records available for the sticky rc125 path.
 		if [[ "$cleanup_status" == "0" ]]; then
 			if [[ -d "$outer_identity_focus_root" && ! -L "$outer_identity_focus_root" ]]; then
-				find "$outer_identity_focus_root" -depth -delete || cleanup_status=1
+				if validate_owned_fixture_root "$outer_identity_focus_root"; then
+					find "$outer_identity_focus_root" -depth -delete || cleanup_status=1
+				else
+					cleanup_status=1
+				fi
 			fi
-			[[ ! -e "$outer_identity_focus_root" ]] || cleanup_status=1
+			[[ ! -e "$outer_identity_focus_root" && ! -L "$outer_identity_focus_root" ]] || cleanup_status=1
 		fi
 		if [[ "$cleanup_status" != "0" ]]; then
+			echo "B1e target cleanup preserved owned root: $outer_identity_focus_root" >&2
 			status=125
 		fi
 		exit "$status"
@@ -2614,6 +2657,7 @@ PY
 		create_owned_fixture_file "$pid_file" "$child_pid"
 		create_owned_fixture_file "$identity_file" "$child_pid|$child_start|$child_parent|$child_group"
 		focus_target_extra_reparentable=1
+		focus_target_extra_pair_case="reparent"
 		create_owned_fixture_file "$gate_file" "release"
 		wait "$holder_pid" 2>/dev/null || true
 		focus_target_clear_process
@@ -2635,7 +2679,85 @@ PY
 		focus_target_extra_parent=""
 		focus_target_extra_group=""
 		focus_target_extra_reparentable=0
+		focus_target_extra_pair_case=""
 		! kill -0 "$child_pid" 2>/dev/null
+	}
+	focus_targeted_registration_before_signal_case() {
+		local case_dir="$outer_identity_focus_root/registration-before-signal" holder_pid child_pid child_pid_file gate_file pid_file identity_file
+		local child_start child_parent child_group previous_sample="" current_sample stable_samples=0
+		mkdir -m 700 "$case_dir"
+		child_pid_file="$case_dir/child.pid"
+		gate_file="$case_dir/registration.gate"
+		pid_file="$case_dir/runner.pid"
+		identity_file="$case_dir/runner.identity"
+		focus_target_registration_in_progress=1
+		python3 - "$child_pid_file" "$gate_file" <<'PY' &
+import os
+import sys
+import time
+from pathlib import Path
+
+child_path = Path(sys.argv[1])
+gate_path = Path(sys.argv[2])
+child_pid = os.fork()
+if child_pid == 0:
+    time.sleep(30)
+    os._exit(0)
+child_path.write_text(str(child_pid) + "\n", encoding="utf-8")
+while not gate_path.exists():
+    time.sleep(0.01)
+os._exit(0)
+PY
+		holder_pid=$!
+		# Keep the direct-child boundary known before the pair is recorded. If a
+		# signal arrives now, the deferred handler lets registration finish.
+		focus_target_process_pid="$holder_pid"
+		for _registration_ready_attempt in $(seq 1 120); do
+			[[ -s "$child_pid_file" ]] && break
+			sleep 0.01
+		done
+		[[ -s "$child_pid_file" ]] || return 1
+		child_pid="$(<"$child_pid_file")"
+		[[ "$child_pid" =~ ^[0-9]+$ ]] || return 1
+		create_owned_fixture_file "$case_dir/registration.signal.sent" "pending" || return 1
+		kill -TERM "$$"
+		[[ "$focus_target_pending_signal" == "143" ]] || return 1
+		focus_target_register_process "$holder_pid" || return 1
+		for _registration_reserve_attempt in $(seq 1 120); do
+			child_start="$(process_start_identity "$child_pid")"
+			child_parent="$(process_parent_id "$child_pid")"
+			child_group="$(process_group_id "$child_pid")"
+			if [[ -n "$child_start" && "$child_parent" == "$holder_pid" && "$child_group" =~ ^[0-9]+$ ]]; then
+				current_sample="$child_start|$child_parent|$child_group"
+				if [[ "$current_sample" == "$previous_sample" ]]; then
+					stable_samples=$((stable_samples + 1))
+				else
+					previous_sample="$current_sample"
+					stable_samples=1
+				fi
+				[[ "$stable_samples" -ge 2 ]] && break
+			else
+				previous_sample=""
+				stable_samples=0
+			fi
+			sleep 0.01
+		done
+		[[ "$stable_samples" -ge 2 ]] || return 1
+		focus_target_extra_pid="$child_pid"
+		focus_target_extra_start="$child_start"
+		focus_target_extra_parent="$child_parent"
+		focus_target_extra_group="$child_group"
+		create_owned_fixture_file "$pid_file" "$child_pid" || return 1
+		create_owned_fixture_file "$identity_file" "$child_pid|$child_start|$child_parent|$child_group" || return 1
+		focus_target_extra_reparentable=1
+		focus_target_extra_pair_case="registration-before-signal"
+		create_owned_fixture_file "$case_dir/registration.pair.recorded" "registered" || return 1
+		create_owned_fixture_file "$gate_file" "release" || return 1
+		wait "$holder_pid" 2>/dev/null || true
+		focus_target_clear_process
+		focus_target_registration_in_progress=0
+		[[ "$focus_target_pending_signal" == "143" ]]
+		return "$focus_target_pending_signal"
 	}
 	focus_targeted_double_signal_case() {
 		local case_dir="$outer_identity_focus_root/double-signal" marker pid sender
@@ -2655,6 +2777,32 @@ PY
 		focus_target_signal_sender_pid="$sender"
 		kill -TERM "$$"
 	}
+	focus_targeted_cleanup_entry_signal_case() {
+		local case_dir="$outer_identity_focus_root/cleanup-entry-signal" marker entry_marker entry_ack pid sender
+		mkdir -m 700 "$case_dir"
+		marker="$case_dir/cleanup.started"
+		entry_marker="$case_dir/cleanup.entry"
+		entry_ack="$case_dir/cleanup.entry.ack"
+		sleep 30 &
+		pid=$!
+		focus_target_register_process "$pid" || return 1
+		(
+			for _entry_sender_attempt in $(seq 1 240); do
+				[[ -e "$entry_marker" ]] && break
+				sleep 0.01
+			done
+			if [[ -e "$entry_marker" ]]; then
+				create_owned_fixture_file "$entry_ack" "ack" || exit 1
+				kill -TERM "$$"
+			fi
+		) &
+		sender=$!
+		focus_target_cleanup_entry_marker="$entry_marker"
+		focus_target_cleanup_entry_ack="$entry_ack"
+		focus_target_signal_marker="$marker"
+		focus_target_signal_sender_pid="$sender"
+		kill -TERM "$$"
+	}
 	focus_targeted_forced_failure_case() {
 		local case_dir="$outer_identity_focus_root/forced-failure" pid pid_file identity_file
 		mkdir -m 700 "$case_dir"
@@ -2667,31 +2815,49 @@ PY
 		create_owned_fixture_file "$identity_file" "$pid|$focus_test_start|$focus_test_parent|$focus_test_group"
 		return 125
 	}
+	focus_targeted_cleanup_failure_preserve_case() {
+		local case_dir="$outer_identity_focus_root/cleanup-failure-preserve" pid pid_file identity_file
+		mkdir -m 700 "$case_dir"
+		pid_file="$case_dir/runner.pid"
+		identity_file="$case_dir/runner.identity"
+		sleep 30 &
+		pid=$!
+		focus_target_register_process "$pid" || return 1
+		create_owned_fixture_file "$pid_file" "$pid" || return 1
+		# The process is still owned, but the pair is intentionally malformed. The
+		# common teardown must stop/reap the process and retain this recovery pair.
+		create_owned_fixture_file "$identity_file" "malformed-identity" || return 1
+		return 0
+	}
 	focus_targeted_normal_clear_case() {
-		local case_status pid
+		local case_status pid handoff_record
+		handoff_record="$outer_identity_focus_root/normal-success/handoff.root"
 		TSURI_TITLE_EXTERIOR_FOCUS_ROOT="$outer_identity_focus_root" bash "$0" --outer-runner-normal-success-clear-delete-failure-case &
 		pid=$!
 		focus_target_register_process "$pid" || return 1
 		wait "$pid" 2>/dev/null
 		case_status=$?
 		focus_target_clear_process
-		[[ "$case_status" == "0" ]]
+		[[ "$case_status" == "0" && -s "$handoff_record" && "$(<"$handoff_record")" != "pending" ]]
 	}
 	if [[ -n "${TSURI_TITLE_EXTERIOR_FOCUS_TARGET:-}" ]]; then
 		trap 'focus_target_cleanup' EXIT
-		trap 'exit 129' HUP
-		trap 'exit 130' INT
-		trap 'exit 143' TERM
+		trap 'focus_target_handle_signal 129' HUP
+		trap 'focus_target_handle_signal 130' INT
+		trap 'focus_target_handle_signal 143' TERM
 		set +e
 		case "${TSURI_TITLE_EXTERIOR_FOCUS_TARGET}" in
 			pending-invalid) focus_targeted_pending_invalid_case;;
 			zombie) focus_targeted_zombie_case;;
 			reparent) focus_targeted_reparent_case;;
+			registration-before-signal) focus_targeted_registration_before_signal_case;;
 			record-pair) focus_targeted_record_pair_case;;
 			pgid) focus_targeted_pgid_case;;
 			tristate) focus_targeted_tristate_case;;
 			double-signal) focus_targeted_double_signal_case;;
+			cleanup-entry-signal) focus_targeted_cleanup_entry_signal_case;;
 			forced-failure) focus_targeted_forced_failure_case;;
+			cleanup-failure-preserve) focus_targeted_cleanup_failure_preserve_case;;
 			normal-clear) focus_targeted_normal_clear_case;;
 			*) exit 125;;
 		esac
@@ -3168,14 +3334,16 @@ if [[ "${1:-}" == "--outer-runner-normal-success-clear-delete-failure-case" && "
 	validate_owned_fixture_root "$outer_normal_clear_root" || exit 125
 	outer_normal_clear_dir="$outer_normal_clear_root/normal-success"
 	mkdir -m 700 "$outer_normal_clear_dir"
+	outer_normal_clear_handoff_record="$outer_normal_clear_dir/handoff.root"
 	outer_normal_clear_observed="$outer_normal_clear_dir/normal-clear-delete-failure.observed"
+	create_owned_fixture_file "$outer_normal_clear_handoff_record" "pending"
 	create_owned_fixture_file "$outer_normal_clear_observed" "pending"
 	managed_test_force_reservation_failure=0
 	managed_test_clear_delete_failure=1
 	managed_test_clear_delete_observed="$outer_normal_clear_observed"
 	managed_test_runner_pid_record=""
 	managed_test_runner_identity_record=""
-	managed_test_handoff_root_record=""
+	managed_test_handoff_root_record="$outer_normal_clear_handoff_record"
 	set +e
 	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$outer_normal_clear_dir" \
 	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=4 \
