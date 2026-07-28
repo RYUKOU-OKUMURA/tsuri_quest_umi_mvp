@@ -174,6 +174,19 @@ def _create_fixture_marker(path: Path, content: bytes = b"ready\n") -> None:
         os.close(fd)
 
 
+def _validate_fixture_gate(path: Path) -> None:
+    parent = path.parent
+    if (
+        path.is_symlink()
+        or not path.is_file()
+        or parent.resolve(strict=True) != parent
+        or parent.parent != Path("/private/tmp")
+        or not parent.name.startswith("tsuri_title_")
+        or os.stat(parent, follow_symlinks=False).st_uid != os.getuid()
+    ):
+        raise LockBoundaryError("atomic after-capture gate is not an owned fixture file")
+
+
 def _rename_noreplace(
     source_name: str,
     source_dir_fd: int,
@@ -704,6 +717,8 @@ def atomic_replace(
     mutex_path: Path | None = None,
     critical_gate: Path | None = None,
     critical_ready: Path | None = None,
+    after_capture_gate: Path | None = None,
+    after_capture_ready: Path | None = None,
     timeout_seconds: float = 30.0,
     source_dir_fd: int | None = None,
     target_dir_fd: int | None = None,
@@ -841,6 +856,27 @@ def atomic_replace(
                 dir_fd=source_dir_fd,
             )
             _assert_stable_publish_source(capture_fd, source_dir_fd, capture_name, source_stat)
+            if after_capture_gate is not None:
+                if after_capture_ready is None:
+                    raise LockBoundaryError("atomic after-capture gate requires a ready marker")
+                _validate_fixture_gate(after_capture_gate)
+                _create_fixture_marker(after_capture_ready)
+                deadline = time.monotonic() + timeout_seconds
+                while after_capture_gate.exists() or after_capture_gate.is_symlink():
+                    if time.monotonic() >= deadline:
+                        raise LockBoundaryError("atomic after-capture barrier gate timed out")
+                    time.sleep(0.05)
+                _same_identity(
+                    lock_path,
+                    token_path,
+                    lock_fd,
+                    expected_pid,
+                    expected_token,
+                    expected_inode,
+                    expected_token_inode,
+                )
+                _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_chain)
+                _assert_stable_publish_source(capture_fd, source_dir_fd, capture_name, source_stat)
             os.rename(capture_name, target_name, src_dir_fd=source_dir_fd, dst_dir_fd=target_dir_fd)
             capture_name = ""
             os.fsync(target_dir_fd)
@@ -1194,6 +1230,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--gate", type=Path)
     parser.add_argument("--critical-gate", type=Path)
     parser.add_argument("--critical-ready", type=Path)
+    parser.add_argument("--after-capture-gate", type=Path)
+    parser.add_argument("--after-capture-ready", type=Path)
     parser.add_argument("--mutex-path", type=Path)
     parser.add_argument("--owner-pid")
     return parser
@@ -1244,6 +1282,8 @@ def main() -> int:
                 mutex_path,
                 args.critical_gate,
                 args.critical_ready,
+                args.after_capture_gate,
+                args.after_capture_ready,
                 source_dir_fd=source_dir_fd,
                 target_dir_fd=target_dir_fd,
                 source_name=args.source.name,

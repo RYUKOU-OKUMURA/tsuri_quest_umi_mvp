@@ -72,7 +72,12 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
         local spawn_gate_path="$fixture_root/${case_name}-spawn.gate"
         local stage_manifest_path="$fixture_root/${case_name}-stage-temp.manifest"
         local stage_pid_file="$fixture_root/${case_name}-stage-child.pid"
+        local capture_ready_path="$fixture_root/critical-ready"
+        local ready_path="$marker_path"
         local child_pid child_status marker_seen python_pid manifest_ready pid_ready
+        if [[ "$case_mode" == "kill" ]]; then
+            ready_path="$capture_ready_path"
+        fi
 
         mkdir -p "$product_worktree/tools" "$evidence_dir"
         cp "$ROOT/tools/title_exterior_same_state_capture.sh" "$product_worktree/tools/title_exterior_same_state_capture.sh"
@@ -82,7 +87,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; 
         chmod 644 "$target_path"
         printf 'unrelated unchanged\n' >"$unrelated_path"
 
-        if [[ "$case_mode" == "pre" || "$case_mode" == "post" || "$case_mode" == "spawn" || "$case_mode" == "kill" ]]; then
+        if [[ "$case_mode" == "pre" || "$case_mode" == "post" || "$case_mode" == "spawn" || "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ]]; then
             : >"$gate_path"
             if [[ "$case_mode" == "spawn" ]]; then
                 : >"$spawn_gate_path"
@@ -128,14 +133,34 @@ for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, signal.SIG_DFL)
 os.execv(sys.argv[1], [sys.argv[1]])
 PY
+            elif [[ "$case_mode" == "precreate-kill" ]]; then
+                TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+                TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+                TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
+                TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
+                TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_AFTER_PRECREATE_MARKER="$marker_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_AFTER_PRECREATE_GATE="$gate_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_IGNORE_TERM=1 \
+                TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST="$stage_manifest_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE="$stage_pid_file" \
+                    python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
+import os
+import signal
+import sys
+
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, signal.SIG_DFL)
+os.execv(sys.argv[1], [sys.argv[1]])
+PY
             elif [[ "$case_mode" == "kill" ]]; then
                 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
                 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
                 TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
                 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
                 TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
-                TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_MARKER="$marker_path" \
-                TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_GATE="$gate_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_MARKER="$capture_ready_path" \
+                TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_GATE="$gate_path" \
                 TSURI_TITLE_EXTERIOR_STAGE_IGNORE_TERM=1 \
                 TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST="$stage_manifest_path" \
                 TSURI_TITLE_EXTERIOR_STAGE_CHILD_PID_FILE="$stage_pid_file" \
@@ -184,7 +209,7 @@ PY
                 if [[ "$case_mode" != "spawn" && ! -s "$stage_pid_file" ]]; then
                     pid_ready=0
                 fi
-                if [[ -f "$marker_path" && ! -L "$marker_path" && "$pid_ready" == "1" && ( "$case_mode" != "spawn" || -f "$spawn_marker_path" ) && "$manifest_ready" == "1" ]]; then
+                if [[ -f "$ready_path" && ! -L "$ready_path" && "$pid_ready" == "1" && ( "$case_mode" != "spawn" || -f "$spawn_marker_path" ) && "$manifest_ready" == "1" ]]; then
                     marker_seen=0
                     break
                 fi
@@ -198,24 +223,18 @@ PY
                 [[ "$python_pid" =~ ^[0-9]+$ ]] || return 1
                 ps -p "$python_pid" -o pid= >/dev/null || return 1
             else
-                python_pid="$(awk -F '\t' '$1 == "READY" { print $6; exit }' "$stage_manifest_path")"
+                python_pid="$(awk -F '\t' '$1 == "READY" { print $7; exit }' "$stage_manifest_path")"
                 [[ "$python_pid" =~ ^[0-9]+$ ]] || return 1
                 ps -p "$python_pid" -o pid= >/dev/null || return 1
             fi
             ps -p "$child_pid" -o pid= >/dev/null || return 1
             if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" ]]; then
                 kill -s "$signal_name" "$child_pid"
-            elif [[ "$case_mode" == "kill" ]]; then
-                kill -TERM "$python_pid"
-                for _grace in $(seq 1 50); do
-                    kill -0 "$python_pid" 2>/dev/null && break
-                    sleep 0.02
-                done
-                if ! kill -0 "$python_pid" 2>/dev/null; then
-                    echo "same-state TERM-ignore fixture child exited before forced KILL" >&2
-                    return 1
-                fi
-                kill -KILL "$python_pid"
+            elif [[ "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ]]; then
+                kill -TERM "$child_pid"
+                sleep 0.2
+                kill -0 "$child_pid" 2>/dev/null || return 1
+                kill -0 "$python_pid" 2>/dev/null || return 1
             else
                 kill -TERM "$python_pid"
                 unlink "$gate_path"
@@ -224,13 +243,13 @@ PY
             wait "$child_pid" || child_status=$?
             set -e
             old_pid=""
-            [[ "$case_mode" == "post" && "$child_status" == 0 || "$case_mode" == "kill" && "$child_status" == 125 || ( "$case_mode" == "pre" || "$case_mode" == "spawn" ) && "$child_status" == "$expected_status" ]] || return 1
+            [[ "$case_mode" == "post" && "$child_status" == 0 || ( "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ) && "$child_status" == 143 || ( "$case_mode" == "pre" || "$case_mode" == "spawn" ) && "$child_status" == "$expected_status" ]] || return 1
             [[ ! -e "$stage_pid_file" && ! -L "$stage_pid_file" ]] || return 1
-            if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "kill" ]]; then
+            if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ]]; then
                 unlink "$gate_path" || return 1
                 [[ "$case_mode" != "spawn" ]] || unlink "$spawn_gate_path" || return 1
             fi
-            if [[ "$case_mode" == "kill" && -e "$marker_path" && ! -L "$marker_path" ]]; then
+            if [[ ( "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ) && -e "$marker_path" && ! -L "$marker_path" ]]; then
                 marker_inode="$(stat -f '%d:%i' "$marker_path")"
                 python3 - "$product_worktree/tools/title_exterior_atomic_publish.py" "$marker_path" "$marker_inode" "$(id -u)" <<'PY'
 import importlib.util
@@ -245,24 +264,40 @@ spec.loader.exec_module(module)
 module.safe_remove_marker(pathlib.Path(marker), marker_inode, int(marker_uid), b"")
 PY
             fi
-            [[ ! -e "$marker_path" && ! -L "$marker_path" && ! -e "$spawn_marker_path" && ! -L "$spawn_marker_path" ]] || return 1
+            if [[ "$case_mode" == "kill" && -e "$capture_ready_path" && ! -L "$capture_ready_path" ]]; then
+                capture_ready_inode="$(stat -f '%d:%i' "$capture_ready_path")"
+                python3 - "$product_worktree/tools/title_exterior_atomic_publish.py" "$capture_ready_path" "$capture_ready_inode" "$(id -u)" <<'PY'
+import importlib.util
+import pathlib
+import sys
+
+helper_path, marker, marker_inode, marker_uid = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", helper_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+module.safe_remove_marker(pathlib.Path(marker), marker_inode, int(marker_uid), bytes([114, 101, 97, 100, 121, 10]))
+PY
+            fi
+            [[ ! -e "$marker_path" && ! -L "$marker_path" && ! -e "$spawn_marker_path" && ! -L "$spawn_marker_path" && ! -e "$capture_ready_path" && ! -L "$capture_ready_path" ]] || return 1
             if [[ -n "$python_pid" ]]; then
                 ! kill -0 "$python_pid" 2>/dev/null || return 1
                 ! ps -p "$python_pid" -o pid= >/dev/null 2>&1 || return 1
             fi
             ! kill -0 "$child_pid" 2>/dev/null || return 1
             ! ps -p "$child_pid" -o pid= >/dev/null 2>&1 || return 1
-            if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "kill" ]]; then
+            if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ]]; then
                 cmp -s <(printf 'old evidence\n') "$target_path" || return 1
             else
                 cmp -s <(printf 'same-state focused payload\n') "$target_path" || return 1
             fi
             cmp -s <(printf 'unrelated unchanged\n') "$unrelated_path" || return 1
-            [[ -z "$(find "$evidence_dir" -name '.u04_same_state_stage.*' -print -quit)" ]] || return 1
+            [[ -z "$(find "$evidence_dir" \( -name '.u04_same_state_stage.*' -o -name '..u04_same_state_stage.*.atomic.*' \) -print -quit)" ]] || return 1
+            [[ -z "$(find "$fixture_root" -maxdepth 1 \( -type d -name 'tsuri_title_exterior_baseline_home.*' -o -type d -name 'tsuri_title_exterior_after_home.*' \) -print -quit)" ]] || return 1
             [[ ! -e "$stage_manifest_path" && ! -L "$stage_manifest_path" ]] || return 1
             [[ -z "$(find "$fixture_root" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_capture.*' -print -quit)" ]] || return 1
             [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]] || return 1
-            if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "kill" ]]; then
+            if [[ "$case_mode" == "pre" || "$case_mode" == "spawn" || "$case_mode" == "kill" || "$case_mode" == "precreate-kill" ]]; then
                 printf '%s: rc=%s interrupt-wins target=unchanged stage-temp=0 lock=0 process=0\n' "$case_name" "$child_status"
             else
                 printf '%s: rc=%s commit-wins target=published stage-temp=0 lock=0 process=0\n' "$case_name" "$child_status"
@@ -302,7 +337,8 @@ import sys
 assert stat.S_IMODE(os.stat(sys.argv[1], follow_symlinks=False).st_mode) == 0o644
 PY
             cmp -s <(printf 'unrelated unchanged\n') "$unrelated_path" || return 1
-            [[ -z "$(find "$evidence_dir" -name '.u04_same_state_stage.*' -print -quit)" ]] || return 1
+            [[ -z "$(find "$evidence_dir" \( -name '.u04_same_state_stage.*' -o -name '..u04_same_state_stage.*.atomic.*' \) -print -quit)" ]] || return 1
+            [[ -z "$(find "$fixture_root" -maxdepth 1 \( -type d -name 'tsuri_title_exterior_baseline_home.*' -o -type d -name 'tsuri_title_exterior_after_home.*' \) -print -quit)" ]] || return 1
             [[ -z "$(find "$fixture_root" -maxdepth 1 -type d -name 'tsuri_title_exterior_same_state_capture.*' -print -quit)" ]] || return 1
             [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]] || return 1
             printf '%s: rc=%s stage-parent-separate=1 publish=1 mode=0644 residue=0 process=0\n' "$case_name" "$child_status"
@@ -314,9 +350,10 @@ PY
     run_same_state_case same-state-int pre INT 130 || exit 1
     run_same_state_case same-state-term pre TERM 143 || exit 1
     run_same_state_case same-state-spawn-hup spawn HUP 129 || exit 1
-    run_same_state_case same-state-term-kill kill TERM 125 || exit 1
+    run_same_state_case same-state-term-kill kill TERM 143 || exit 1
+    run_same_state_case same-state-precreate-term-kill precreate-kill TERM 143 || exit 1
     run_same_state_case same-state-post-term post TERM 0 || exit 1
-    printf 'same-state-stage-minimal: happy=0 wrapper-hup=129 wrapper-int=130 wrapper-term=143 spawn-hup=129 term-ignore-kill=125 child-post-term=0 interrupt-wins=1 commit-wins=1 temp-lock-process-residue=0\n'
+    printf 'same-state-stage-minimal: happy=0 wrapper-hup=129 wrapper-int=130 wrapper-term=143 spawn-hup=129 term-ignore-kill=143 precreate-term-ignore-kill=143 child-post-term=0 interrupt-wins=1 commit-wins=1 temp-lock-process-residue=0\n'
     exit 0
 fi
 

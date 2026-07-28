@@ -54,6 +54,10 @@ pause_marker="${TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_MARKER:-}"
 pause_gate="${TSURI_TITLE_EXTERIOR_PAUSE_BEFORE_PUBLISH_GATE:-}"
 stage_spawn_marker="${TSURI_TITLE_EXTERIOR_STAGE_SPAWN_MARKER:-}"
 stage_spawn_gate="${TSURI_TITLE_EXTERIOR_STAGE_SPAWN_GATE:-}"
+stage_precreate_marker="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_PRECREATE_MARKER:-}"
+stage_precreate_gate="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_PRECREATE_GATE:-}"
+stage_after_capture_marker="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_MARKER:-}"
+stage_after_capture_gate="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_GATE:-}"
 pause_marker_created=0
 pause_marker_device_inode=""
 pause_marker_owner=""
@@ -69,13 +73,18 @@ stage_spawn_marker_owner=""
 stage_spawn_marker_content=""
 stage_spawn_registering=0
 deferred_stage_signal=""
+stage_signal_delivery=0
+stage_cleanup_ready=0
 active_stage_temp_name=""
 active_stage_temp_parent=""
+active_stage_temp_inode=""
+active_stage_temp_target_name=""
 active_stage_temp_manifest=""
 active_stage_temp_manifest_inode=""
 active_stage_temp_child_pid=""
 stage_temp_cleanup_failed=0
 active_stage_pid=""
+active_stage_launch_pid=""
 active_stage_start=""
 active_stage_parent=""
 active_stage_pgid=""
@@ -91,9 +100,24 @@ early_cleanup_capture() {
 	done
 	exit "$exit_status"
 }
-trap 'early_cleanup_capture 129' HUP
-trap 'early_cleanup_capture 130' INT
-trap 'early_cleanup_capture 143' TERM
+handle_stage_signal() {
+	local signal_status="$1"
+	if [[ -z "$deferred_stage_signal" ]]; then
+		deferred_stage_signal="$signal_status"
+	fi
+	if [[ "$stage_cleanup_ready" != "1" ]]; then
+		early_cleanup_capture "$signal_status"
+		return
+	fi
+	if [[ "$stage_spawn_registering" == "1" || "$stage_signal_delivery" == "1" ]]; then
+		return
+	fi
+	stage_signal_delivery=1
+	cleanup_capture "$deferred_stage_signal"
+}
+trap 'handle_stage_signal 129' HUP
+trap 'handle_stage_signal 130' INT
+trap 'handle_stage_signal 143' TERM
 validate_pause_path() {
 	local kind="$1" requested="$2" parent base canonical pause_root
 	[[ -n "$requested" ]] || return 0
@@ -141,6 +165,10 @@ validate_pause_path marker "$pause_marker"
 validate_pause_path gate "$pause_gate"
 validate_pause_path marker "$stage_spawn_marker"
 validate_pause_path gate "$stage_spawn_gate"
+validate_pause_path marker "$stage_precreate_marker"
+validate_pause_path gate "$stage_precreate_gate"
+validate_pause_path marker "$stage_after_capture_marker"
+validate_pause_path gate "$stage_after_capture_gate"
 capture_root="$(mktemp -d "$capture_temp_parent/tsuri_title_exterior_same_state_capture.XXXXXX")"
 baseline_root="$capture_root/baseline"
 after_root="$capture_root/after"
@@ -177,17 +205,8 @@ atomic_replace_locked() {
 	python3 "$helper" "${args[@]}"
 }
 
-defer_stage_signal() {
-	local signal_status="$1"
-	if [[ -z "$deferred_stage_signal" ]]; then
-		deferred_stage_signal="$signal_status"
-	fi
-}
-
 install_full_stage_signal_traps() {
-	trap 'cleanup_capture 129' HUP
-	trap 'cleanup_capture 130' INT
-	trap 'cleanup_capture 143' TERM
+	:
 }
 
 prepare_stage_spawn_hook() {
@@ -231,13 +250,15 @@ cleanup_stage_temp_manifest() {
 	if [[ ! -e "$manifest_path" && ! -L "$manifest_path" ]]; then
 		active_stage_temp_name=""
 		active_stage_temp_parent=""
+		active_stage_temp_inode=""
+		active_stage_temp_target_name=""
 		active_stage_temp_manifest=""
 		active_stage_temp_manifest_inode=""
 		active_stage_temp_child_pid=""
 		return 0
 	fi
 	[[ -f "$manifest_path" && ! -L "$manifest_path" ]] || return 125
-	python3 - "$manifest_path" "$manifest_inode" "$temp_parent" "$temp_name" "$(id -u)" "$active_stage_temp_child_pid" <<'PY'
+    python3 - "$manifest_path" "$manifest_inode" "$temp_parent" "$temp_name" "$active_stage_temp_inode" "$active_stage_temp_target_name" "$(id -u)" "$active_stage_temp_child_pid" <<'PY'
 import os
 import re
 import stat
@@ -249,8 +270,10 @@ manifest_path = Path(sys.argv[1])
 expected_manifest_inode = sys.argv[2]
 temp_parent = Path(sys.argv[3])
 expected_temp_name = sys.argv[4]
-expected_uid = int(sys.argv[5])
-expected_child_pid = sys.argv[6]
+expected_temp_identity = sys.argv[5]
+expected_target_name = sys.argv[6]
+expected_uid = int(sys.argv[7])
+expected_child_pid = sys.argv[8]
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 
@@ -264,8 +287,105 @@ def fail(message: str) -> None:
     raise SystemExit(125)
 
 
+def parse_identity(value: str) -> tuple[int, int]:
+    if not re.fullmatch(r"[0-9]+:[0-9]+", value):
+        fail("temp identity is invalid")
+    device, inode = value.split(":", 1)
+    return int(device), int(inode)
+
+
+def unlink_exact_temp(
+    parent_fd: int,
+    entry_name: str,
+    allowed_modes: set[int],
+    expected_identity: str,
+    expected_nlink: int,
+) -> None:
+    temp_fd = -1
+    try:
+        temp_fd = os.open(
+            entry_name,
+            os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent_fd,
+        )
+        temp_stat = os.fstat(temp_fd)
+        temp_path_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+        current_mode = stat.S_IMODE(temp_stat.st_mode)
+        if (
+            not stat.S_ISREG(temp_stat.st_mode)
+            or temp_stat.st_uid != expected_uid
+            or temp_stat.st_nlink != expected_nlink
+            or temp_path_stat.st_nlink != expected_nlink
+            or current_mode not in allowed_modes
+            or (temp_stat.st_dev, temp_stat.st_ino) != tuple(parse_identity(expected_identity))
+            or (temp_path_stat.st_dev, temp_path_stat.st_ino) != tuple(parse_identity(expected_identity))
+        ):
+            fail("temp identity/owner/mode/nlink changed")
+        os.unlink(entry_name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        if temp_fd >= 0:
+            os.close(temp_fd)
+
+
+def remove_unique_internal_capture(
+    parent_fd: int,
+    expected_identity: str,
+    expected_mode: int,
+    expected_nlink: int,
+) -> bool:
+    capture_pattern = re.compile(
+        rf"\.{re.escape(expected_temp_name)}\.atomic\.[0-9]+\.[0-9a-f]{{16}}"
+    )
+    candidates = sorted(
+        entry
+        for entry in os.listdir(parent_fd)
+        if capture_pattern.fullmatch(entry)
+    )
+    if len(candidates) > 1:
+        fail("multiple internal capture candidates exist")
+    if not candidates:
+        return False
+    unlink_exact_temp(
+        parent_fd,
+        candidates[0],
+        {expected_mode},
+        expected_identity,
+        expected_nlink,
+    )
+    return True
+
+
+def target_has_published_identity(parent_fd: int, expected_identity: str, expected_mode: int, expected_nlink: int) -> bool:
+    target_fd = -1
+    try:
+        target_fd = os.open(
+            expected_target_name,
+            os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent_fd,
+        )
+        target_stat = os.fstat(target_fd)
+        target_path_stat = os.stat(expected_target_name, dir_fd=parent_fd, follow_symlinks=False)
+        return (
+            stat.S_ISREG(target_stat.st_mode)
+            and target_stat.st_uid == expected_uid
+            and stat.S_IMODE(target_stat.st_mode) == expected_mode
+            and target_stat.st_nlink == expected_nlink
+            and identity(target_stat) == expected_identity
+            and identity(target_path_stat) == expected_identity
+            and target_path_stat.st_nlink == expected_nlink
+        )
+    except FileNotFoundError:
+        return False
+    finally:
+        if target_fd >= 0:
+            os.close(target_fd)
+
+
 if not re.fullmatch(r"[A-Za-z0-9._-]+", expected_temp_name):
     fail("temp basename is invalid")
+if not expected_target_name or expected_target_name in {".", ".."} or "/" in expected_target_name:
+    fail("target basename is invalid")
 manifest_parent = manifest_path.parent
 manifest_name = manifest_path.name
 if not re.fullmatch(r"[A-Za-z0-9._-]+", manifest_name):
@@ -301,49 +421,83 @@ try:
         fail("manifest record count changed")
     record = fields[0].split("\t")
     if record[0] == "PENDING":
-        if len(record) != 2 or record[1] != expected_temp_name:
+        if len(record) != 6 or record[1] != expected_temp_name or record[2] != expected_temp_identity:
             fail("pending manifest record changed")
+        expected_pending_identity = record[2]
+        try:
+            expected_pending_uid = int(record[3])
+            expected_pending_mode = int(record[4], 8)
+            expected_pending_nlink = int(record[5])
+        except ValueError:
+            fail("pending temp metadata is invalid")
+        if (
+            expected_pending_uid != expected_uid
+            or expected_pending_mode != 0o600
+            or expected_pending_nlink != 1
+        ):
+            fail("pending temp owner/mode/nlink is invalid")
         temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
         try:
             try:
                 pending_stat = os.stat(expected_temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
             except FileNotFoundError:
-                pending_stat = None
-            if pending_stat is not None:
-                fail("pending temp identity is not recorded")
+                fail("pending temp is missing")
+            pending_mode = stat.S_IMODE(pending_stat.st_mode)
+            if pending_mode & 0o022:
+                fail("pending temp became writable")
+            unlink_exact_temp(
+                temp_parent_fd,
+                expected_temp_name,
+                {expected_pending_mode, pending_mode},
+                expected_pending_identity,
+                expected_pending_nlink,
+            )
         finally:
             os.close(temp_parent_fd)
             temp_parent_fd = -1
     elif record[0] == "READY":
-        if len(record) != 6 or record[1] != expected_temp_name or record[5] != expected_child_pid:
+        if len(record) != 7 or record[1] != expected_temp_name or record[6] != expected_child_pid:
             fail("ready manifest record changed")
         expected_temp_inode = record[2]
-        if not re.fullmatch(r"[0-9]+:[0-9]+", expected_temp_inode):
-            fail("ready temp identity is invalid")
         try:
             expected_temp_uid = int(record[3])
             expected_temp_mode = int(record[4], 8)
-            int(record[5])
+            expected_temp_nlink = int(record[5])
+            int(record[6])
         except ValueError:
             fail("ready temp metadata is invalid")
-        if expected_temp_uid != expected_uid or expected_temp_mode & 0o022:
-            fail("ready temp owner/mode is invalid")
+        if (
+            expected_temp_uid != expected_uid
+            or expected_temp_mode & 0o022
+            or expected_temp_nlink != 1
+            or expected_temp_inode != expected_temp_identity
+        ):
+            fail("ready temp owner/mode/nlink is invalid")
         temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
         try:
             try:
-                temp_stat = os.stat(expected_temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
+                os.stat(expected_temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
             except FileNotFoundError:
-                temp_stat = None
-            if temp_stat is not None:
-                if (
-                    not stat.S_ISREG(temp_stat.st_mode)
-                    or temp_stat.st_uid != expected_uid
-                    or stat.S_IMODE(temp_stat.st_mode) != expected_temp_mode
-                    or identity(temp_stat) != expected_temp_inode
+                if not remove_unique_internal_capture(
+                    temp_parent_fd,
+                    expected_temp_inode,
+                    expected_temp_mode,
+                    expected_temp_nlink,
+                ) and not target_has_published_identity(
+                    temp_parent_fd,
+                    expected_temp_inode,
+                    expected_temp_mode,
+                    expected_temp_nlink,
                 ):
-                    fail("temp identity/owner/mode changed")
-                os.unlink(expected_temp_name, dir_fd=temp_parent_fd)
-                os.fsync(temp_parent_fd)
+                    fail("ready temp basename is absent without a published target or exact capture")
+            else:
+                unlink_exact_temp(
+                    temp_parent_fd,
+                    expected_temp_name,
+                    {expected_temp_mode},
+                    expected_temp_inode,
+                    expected_temp_nlink,
+            )
         finally:
             os.close(temp_parent_fd)
             temp_parent_fd = -1
@@ -365,6 +519,8 @@ finally:
 PY
 	active_stage_temp_name=""
 	active_stage_temp_parent=""
+	active_stage_temp_inode=""
+	active_stage_temp_target_name=""
 	active_stage_temp_manifest=""
 	active_stage_temp_manifest_inode=""
 	active_stage_temp_child_pid=""
@@ -374,6 +530,8 @@ prepare_stage_temp_manifest() {
 	local manifest_parent manifest_base
 	active_stage_temp_parent="$(dirname "$2")"
 	active_stage_temp_name=".u04_same_state_stage.$$.$RANDOM"
+	active_stage_temp_target_name="$(basename "$2")"
+	[[ -n "$active_stage_temp_target_name" && "$active_stage_temp_target_name" != "." && "$active_stage_temp_target_name" != ".." && "$active_stage_temp_target_name" != *"/"* ]] || return 125
 	while [[ -e "$active_stage_temp_parent/$active_stage_temp_name" || -L "$active_stage_temp_parent/$active_stage_temp_name" ]]; do
 		active_stage_temp_name=".u04_same_state_stage.$$.$RANDOM"
 	done
@@ -389,32 +547,131 @@ prepare_stage_temp_manifest() {
 		[[ "$manifest_parent" == "$capture_root" ]] || return 125
 	fi
 	[[ ! -e "$active_stage_temp_manifest" && ! -L "$active_stage_temp_manifest" ]] || return 125
-	python3 - "$active_stage_temp_manifest" "$active_stage_temp_name" <<'PY'
+	active_stage_temp_inode=""
+	local precreate_output
+	precreate_output="$(python3 - "$active_stage_temp_manifest" "$active_stage_temp_parent" "$active_stage_temp_name" <<'PY'
 import os
+import re
+import stat
 import sys
 from pathlib import Path
 
 manifest = Path(sys.argv[1])
-name = sys.argv[2]
-fd = os.open(
-    manifest,
-    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-    0o600,
-)
+temp_parent = Path(sys.argv[2])
+temp_name = sys.argv[3]
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+manifest_parent = manifest.parent
+manifest_name = manifest.name
+if not re.fullmatch(r"[A-Za-z0-9._-]+", temp_name) or not re.fullmatch(r"[A-Za-z0-9._-]+", manifest_name):
+    raise SystemExit(125)
+temp_parent_fd = -1
+manifest_parent_fd = -1
+temp_fd = -1
+manifest_fd = -1
+temp_identity = None
+manifest_identity = None
+success = False
+
+
+def identity(value: os.stat_result) -> str:
+    return f"{value.st_dev}:{value.st_ino}"
+
+
+def unlink_if_owned(fd: int, name: str, expected: str, parent_fd: int) -> None:
+    if fd < 0:
+        return
+    current = os.fstat(fd)
+    current_path = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if (
+        stat.S_ISREG(current.st_mode)
+        and current.st_uid == os.getuid()
+        and current.st_nlink == 1
+        and identity(current) == expected
+        and identity(current_path) == expected
+    ):
+        os.unlink(name, dir_fd=parent_fd)
+
+
 try:
-    os.write(fd, f"PENDING\t{name}\n".encode("ascii"))
-    os.fsync(fd)
+    temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
+    manifest_parent_fd = os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
+    temp_fd = os.open(
+        temp_name,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+        0o600,
+        dir_fd=temp_parent_fd,
+    )
+    temp_stat = os.fstat(temp_fd)
+    temp_identity = identity(temp_stat)
+    if (
+        not stat.S_ISREG(temp_stat.st_mode)
+        or temp_stat.st_uid != os.getuid()
+        or stat.S_IMODE(temp_stat.st_mode) != 0o600
+        or temp_stat.st_nlink != 1
+    ):
+        raise RuntimeError("same-state precreated temp identity is invalid")
+    manifest_fd = os.open(
+        manifest_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+        0o600,
+        dir_fd=manifest_parent_fd,
+    )
+    manifest_stat = os.fstat(manifest_fd)
+    manifest_identity = identity(manifest_stat)
+    if (
+        not stat.S_ISREG(manifest_stat.st_mode)
+        or manifest_stat.st_uid != os.getuid()
+        or stat.S_IMODE(manifest_stat.st_mode) != 0o600
+        or manifest_stat.st_nlink != 1
+    ):
+        raise RuntimeError("same-state temp manifest identity is invalid")
+    payload = (
+        f"PENDING{chr(9)}{temp_name}{chr(9)}{temp_identity}{chr(9)}"
+        f"{os.getuid()}{chr(9)}0600{chr(9)}1{chr(10)}"
+    ).encode("ascii")
+    written = 0
+    while written < len(payload):
+        written += os.write(manifest_fd, payload[written:])
+    os.fsync(manifest_fd)
+    os.fsync(temp_parent_fd)
+    os.fsync(manifest_parent_fd)
+    print(f"{temp_identity}\t{manifest_identity}")
+    success = True
 finally:
-    os.close(fd)
+    if not success:
+        try:
+            if manifest_fd >= 0 and manifest_identity is not None:
+                unlink_if_owned(manifest_fd, manifest_name, manifest_identity, manifest_parent_fd)
+                os.fsync(manifest_parent_fd)
+        except OSError:
+            pass
+        try:
+            if temp_fd >= 0 and temp_identity is not None:
+                unlink_if_owned(temp_fd, temp_name, temp_identity, temp_parent_fd)
+                os.fsync(temp_parent_fd)
+        except OSError:
+            pass
+    if manifest_fd >= 0:
+        os.close(manifest_fd)
+    if temp_fd >= 0:
+        os.close(temp_fd)
+    if manifest_parent_fd >= 0:
+        os.close(manifest_parent_fd)
+    if temp_parent_fd >= 0:
+        os.close(temp_parent_fd)
 PY
-	active_stage_temp_manifest_inode="$(stat -f '%d:%i' "$active_stage_temp_manifest" 2>/dev/null || true)"
-	[[ -n "$active_stage_temp_manifest_inode" ]] || return 125
+)"
+	IFS=$'\t' read -r active_stage_temp_inode active_stage_temp_manifest_inode <<<"$precreate_output"
+	[[ "$active_stage_temp_inode" =~ ^[0-9]+:[0-9]+$ && "$active_stage_temp_manifest_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 }
 
 register_stage_child() {
 	local pid="$1" current_start current_parent current_pgid current_command previous_start="" previous_parent="" previous_pgid=""
 	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
-	active_stage_pid="$pid"
+	active_stage_launch_pid="$pid"
+	active_stage_pid=""
 	active_stage_start=""
 	active_stage_parent=""
 	active_stage_pgid=""
@@ -425,11 +682,12 @@ register_stage_child() {
 			current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
 			current_pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
 			current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
-			active_stage_start="$current_start"
-			active_stage_parent="$current_parent"
-			active_stage_pgid="$current_pgid"
-			active_stage_command="$current_command"
 			if [[ -n "$current_start" && "$current_parent" == "$$" && -n "$current_pgid" && -n "$current_command" && "$current_start" == "$previous_start" && "$current_parent" == "$previous_parent" && "$current_pgid" == "$previous_pgid" ]]; then
+				active_stage_pid="$pid"
+				active_stage_start="$current_start"
+				active_stage_parent="$current_parent"
+				active_stage_pgid="$current_pgid"
+				active_stage_command="$current_command"
 				return 0
 			fi
 			previous_start="$current_start"
@@ -439,6 +697,52 @@ register_stage_child() {
 		sleep 0.01
 	done
 	return 125
+}
+
+cleanup_launch_pending_stage_child() {
+	local pid="$active_stage_launch_pid" current_parent current_state
+	[[ -n "$pid" ]] || return 0
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
+	if ! kill -0 "$pid" 2>/dev/null; then
+		wait "$pid" 2>/dev/null || true
+		clear_stage_child
+		return 0
+	fi
+	current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+	current_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')"
+	[[ "$current_parent" == "$$" && -n "$current_state" ]] || return 125
+	if [[ "$current_state" == *Z* ]]; then
+		wait "$pid" 2>/dev/null || true
+		clear_stage_child
+		return 0
+	fi
+	kill -TERM "$pid" 2>/dev/null || true
+	for _wait in $(seq 1 100); do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid" 2>/dev/null || true
+			clear_stage_child
+			return 0
+		fi
+		current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+		current_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')"
+		[[ "$current_parent" == "$$" && -n "$current_state" ]] || return 125
+		if [[ "$current_state" == *Z* ]]; then
+			wait "$pid" 2>/dev/null || true
+			clear_stage_child
+			return 0
+		fi
+		sleep 0.02
+	done
+	current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+	current_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')"
+	[[ "$current_parent" == "$$" && "$current_state" != *Z* && -n "$current_state" ]] || return 125
+	kill -KILL "$pid" 2>/dev/null || true
+	wait "$pid" 2>/dev/null || true
+	if kill -0 "$pid" 2>/dev/null; then
+		echo "same-state launch-pending child remained live; preserving diagnostics: pid=$pid" >&2
+		return 125
+	fi
+	clear_stage_child
 }
 
 stage_child_identity_matches() {
@@ -472,6 +776,7 @@ stage_child_zombie_identity_matches() {
 
 clear_stage_child() {
 	active_stage_pid=""
+	active_stage_launch_pid=""
 	active_stage_start=""
 	active_stage_parent=""
 	active_stage_pgid=""
@@ -480,6 +785,10 @@ clear_stage_child() {
 
 cleanup_active_stage_child() {
 	local pid="$active_stage_pid" current_command
+	if [[ -z "$pid" && -n "$active_stage_launch_pid" ]]; then
+		cleanup_launch_pending_stage_child
+		return $?
+	fi
 	[[ -n "$pid" ]] || return 0
 	if ! kill -0 "$pid" 2>/dev/null; then
 		wait "$pid" 2>/dev/null || true
@@ -561,10 +870,8 @@ stage_and_atomic_replace_locked() {
 	fi
 	prepare_stage_temp_manifest "$source_path" "$target_path" || return 125
 	deferred_stage_signal=""
+	stage_signal_delivery=0
 	stage_spawn_registering=1
-	trap 'defer_stage_signal 129' HUP
-	trap 'defer_stage_signal 130' INT
-	trap 'defer_stage_signal 143' TERM
 	python3 - \
 		"$source_path" "$target_path" "$gate_path" \
 		"$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
@@ -576,6 +883,7 @@ stage_and_atomic_replace_locked() {
 		"$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" \
 		"$helper" \
 		"$active_stage_temp_name" \
+		"$active_stage_temp_inode" \
 		"$active_stage_temp_manifest" \
 		"$active_stage_temp_manifest_inode" <<'PY' &
 import importlib.util
@@ -656,6 +964,7 @@ def _write_stage_manifest(
     temp_name: str,
     temp_identity: tuple[int, int],
     temp_mode: int,
+    temp_nlink: int,
 ) -> None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -674,7 +983,7 @@ def _write_stage_manifest(
             raise RuntimeError("same-state stage manifest identity changed")
         payload = (
             f"READY\t{temp_name}\t{temp_identity[0]}:{temp_identity[1]}\t"
-            f"{os.getuid()}\t{temp_mode:o}\t{os.getpid()}\n"
+            f"{os.getuid()}\t{temp_mode:o}\t{temp_nlink}\t{os.getpid()}\n"
         ).encode("ascii")
         os.ftruncate(fd, 0)
         written = 0
@@ -782,8 +1091,13 @@ def main() -> int:
     expected_token_inode = sys.argv[10]
     helper_path = Path(sys.argv[11])
     stage_temp_name = sys.argv[12]
-    stage_temp_manifest = Path(sys.argv[13])
-    stage_temp_manifest_inode = sys.argv[14]
+    stage_temp_identity = sys.argv[13]
+    stage_temp_manifest = Path(sys.argv[14])
+    stage_temp_manifest_inode = sys.argv[15]
+    after_capture_gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_GATE", "")
+    after_capture_ready_name = os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_MARKER", "")
+    after_capture_gate = Path(after_capture_gate_name) if after_capture_gate_name else None
+    after_capture_ready = Path(after_capture_ready_name) if after_capture_ready_name else None
     module = _load_helper(helper_path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -794,6 +1108,7 @@ def main() -> int:
     temp_name = ""
     temp_identity: tuple[int, int] | None = None
     pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None = None
+    precreate_pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None = None
     manifest_pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None = None
     post_pause_info: tuple[Path, os.stat_result, int, Path, int, os.stat_result] | None = None
     published = False
@@ -828,30 +1143,33 @@ def main() -> int:
 
         if not re.fullmatch(r"[A-Za-z0-9._-]+", stage_temp_name):
             raise RuntimeError("same-state evidence staging temp name is invalid")
+        if not re.fullmatch(r"[0-9]+:[0-9]+", stage_temp_identity):
+            raise RuntimeError("same-state evidence staging temp identity is invalid")
         temp_fd = os.open(
             stage_temp_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
-            0o600,
+            os.O_WRONLY | nofollow | cloexec,
             dir_fd=evidence_fd,
         )
         temp_name = stage_temp_name
 
         temp_stat = os.fstat(temp_fd)
+        temp_path_stat = os.stat(stage_temp_name, dir_fd=evidence_fd, follow_symlinks=False)
         temp_identity = (temp_stat.st_dev, temp_stat.st_ino)
-        os.fchmod(temp_fd, source_mode)
-        temp_stat = os.fstat(temp_fd)
-        _write_stage_manifest(
-            stage_temp_manifest,
-            stage_temp_manifest_inode,
-            temp_name,
-            temp_identity,
-            stat.S_IMODE(temp_stat.st_mode),
+        if (
+            not stat.S_ISREG(temp_stat.st_mode)
+            or temp_stat.st_uid != os.getuid()
+            or stat.S_IMODE(temp_stat.st_mode) != 0o600
+            or temp_stat.st_nlink != 1
+            or (temp_stat.st_dev, temp_stat.st_ino) != tuple(int(part) for part in stage_temp_identity.split(":"))
+            or (temp_path_stat.st_dev, temp_path_stat.st_ino) != temp_identity
+            or temp_path_stat.st_nlink != 1
+        ):
+            raise RuntimeError("same-state precreated temp identity/owner/mode/nlink changed")
+        precreate_pause_info = _create_stage_pause(
+            "TSURI_TITLE_EXTERIOR_STAGE_AFTER_PRECREATE_MARKER",
+            "TSURI_TITLE_EXTERIOR_STAGE_AFTER_PRECREATE_GATE",
         )
-        manifest_pause_info = _create_stage_pause(
-            "TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_MARKER",
-            "TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_GATE",
-        )
-        _wait_stage_pause(manifest_pause_info)
+        _wait_stage_pause(precreate_pause_info)
         copied_size = 0
         with os.fdopen(temp_fd, "wb") as destination:
             temp_fd = -1
@@ -865,7 +1183,22 @@ def main() -> int:
                     _checkpoint()
             destination.flush()
             os.fsync(destination.fileno())
+            os.fchmod(destination.fileno(), source_mode)
+            os.fsync(destination.fileno())
         temp_stat = os.stat(temp_name, dir_fd=evidence_fd, follow_symlinks=False)
+        _write_stage_manifest(
+            stage_temp_manifest,
+            stage_temp_manifest_inode,
+            temp_name,
+            temp_identity,
+            stat.S_IMODE(temp_stat.st_mode),
+            temp_stat.st_nlink,
+        )
+        manifest_pause_info = _create_stage_pause(
+            "TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_MARKER",
+            "TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_GATE",
+        )
+        _wait_stage_pause(manifest_pause_info)
         current_source_stat = os.fstat(source_fd)
         current_source_path_stat = os.stat(source_path.name, dir_fd=source_parent_fd, follow_symlinks=False)
         if (
@@ -913,6 +1246,8 @@ def main() -> int:
             target_dir_path=target_path.parent,
             expected_target_dir_inode=target_chain[-1][1],
             expected_target_dir_chain=target_chain,
+            after_capture_gate=after_capture_gate,
+            after_capture_ready=after_capture_ready,
         )
         # atomic_replace's return is the publication linearization point:
         # pending signals after this assignment are commit-wins and cannot turn
@@ -928,7 +1263,7 @@ def main() -> int:
     finally:
         cleanup_errors: list[Exception] = []
         try:
-            for current_pause in (pause_info, manifest_pause_info, post_pause_info):
+            for current_pause in (pause_info, precreate_pause_info, manifest_pause_info, post_pause_info):
                 if current_pause is not None:
                     try:
                         module.safe_remove_marker(
@@ -939,20 +1274,6 @@ def main() -> int:
                         )
                     except Exception as error:
                         cleanup_errors.append(error)
-            if not published and temp_name and temp_identity is not None and evidence_fd >= 0:
-                try:
-                    current = os.stat(temp_name, dir_fd=evidence_fd, follow_symlinks=False)
-                    if (
-                        stat.S_ISREG(current.st_mode)
-                        and current.st_uid == os.getuid()
-                        and (current.st_dev, current.st_ino) == temp_identity
-                    ):
-                        os.unlink(temp_name, dir_fd=evidence_fd)
-                        os.fsync(evidence_fd)
-                except FileNotFoundError:
-                    pass
-                except Exception as error:
-                    cleanup_errors.append(error)
             if cleanup_errors:
                 raise RuntimeError("same-state staging cleanup failed") from cleanup_errors[0]
         finally:
@@ -964,7 +1285,7 @@ def main() -> int:
                 os.close(source_parent_fd)
             if evidence_fd >= 0:
                 os.close(evidence_fd)
-            for current_pause in (pause_info, manifest_pause_info, post_pause_info):
+            for current_pause in (pause_info, precreate_pause_info, manifest_pause_info, post_pause_info):
                 if current_pause is not None:
                     os.close(current_pause[4])
                     os.close(current_pause[2])
@@ -984,6 +1305,7 @@ except Exception as error:
 PY
 	stage_pid=$!
 	active_stage_temp_child_pid="$stage_pid"
+	active_stage_launch_pid="$stage_pid"
 	if ! prepare_stage_spawn_hook; then
 		stage_spawn_registering=0
 		install_full_stage_signal_traps
@@ -1008,11 +1330,13 @@ PY
 			return 125
 		}
 	fi
-	stage_spawn_registering=0
-	install_full_stage_signal_traps
 	if [[ -n "$deferred_stage_signal" ]]; then
+		stage_signal_delivery=1
+		stage_spawn_registering=0
 		cleanup_capture "$deferred_stage_signal"
 	fi
+	stage_spawn_registering=0
+	install_full_stage_signal_traps
 	wait "$stage_pid" || stage_status=$?
 	clear_stage_child
 	if [[ -n "$stage_child_pid_file" ]]; then
@@ -1142,11 +1466,12 @@ cleanup_capture() {
 	trap - HUP INT TERM
 	exit "$exit_status"
 }
+stage_cleanup_ready=1
 trap cleanup_capture EXIT
 trap 'exit 1' ERR
-trap 'cleanup_capture 129' HUP
-trap 'cleanup_capture 130' INT
-trap 'cleanup_capture 143' TERM
+trap 'handle_stage_signal 129' HUP
+trap 'handle_stage_signal 130' INT
+trap 'handle_stage_signal 143' TERM
 acquire_title_exterior_evidence_lock
 snapshot_title_exterior_evidence_lock || {
 	echo "same-state capture could not snapshot evidence lock identity" >&2
