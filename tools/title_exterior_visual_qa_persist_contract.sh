@@ -1196,7 +1196,7 @@ def ps_row(pid):
     if not str(pid).isdigit():
         return None
     result = subprocess.run(
-        ["ps", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command=", "-p", str(pid)],
+        ["ps", "-o", "pid=,ppid=,pgid=,stat=", "-p", str(pid)],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -1205,20 +1205,28 @@ def ps_row(pid):
     line = result.stdout.strip()
     if not line:
         return None
-    fields = line.split(None, 4)
-    if len(fields) != 5:
-        return {"raw": line}
-    start_and_command = fields[4].split(None, 5)
-    if len(start_and_command) != 6:
+    fields = line.split()
+    if len(fields) != 4:
         return {"raw": line}
     return {
         "pid": fields[0],
         "ppid": fields[1],
         "pgid": fields[2],
         "stat": fields[3],
-        "start": " ".join(start_and_command[:5]),
-        "command": start_and_command[5],
+        "start": ps_scalar(pid, "lstart"),
+        "command": ps_scalar(pid, "command"),
     }
+
+def ps_scalar(pid, field):
+    result = subprocess.run(
+        ["ps", "-o", f"{field}=", "-p", str(pid)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    value = result.stdout.strip()
+    return value or None
 
 def parent_chain(pid):
     chain = []
@@ -1297,7 +1305,7 @@ destination, root_pid, wrapper_pid = sys.argv[1:]
 if not root_pid.isdigit():
     raise SystemExit(0)
 result = subprocess.run(
-    ["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart=,command="],
+    ["ps", "-axo", "pid=,ppid=,pgid=,stat="],
     stdout=subprocess.PIPE,
     stderr=subprocess.DEVNULL,
     text=True,
@@ -1306,22 +1314,29 @@ result = subprocess.run(
 rows = {}
 children = {}
 for line in result.stdout.splitlines():
-    fields = line.strip().split(None, 4)
-    if len(fields) != 5 or not fields[0].isdigit() or not fields[1].isdigit():
-        continue
-    start_and_command = fields[4].split(None, 5)
-    if len(start_and_command) != 6:
+    fields = line.split()
+    if len(fields) != 4 or not fields[0].isdigit() or not fields[1].isdigit():
         continue
     row = {
         "pid": fields[0],
         "ppid": fields[1],
         "pgid": fields[2],
         "stat": fields[3],
-        "start": " ".join(start_and_command[:5]),
-        "command": start_and_command[5],
     }
     rows[row["pid"]] = row
     children.setdefault(row["ppid"], []).append(row["pid"])
+
+def ps_scalar(pid, field):
+    result = subprocess.run(
+        ["ps", "-o", f"{field}=", "-p", str(pid)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    value = result.stdout.strip()
+    return value or None
+
 queue = [root_pid]
 seen = set()
 with open(destination, "a", encoding="utf-8") as stream:
@@ -1332,9 +1347,12 @@ with open(destination, "a", encoding="utf-8") as stream:
         seen.add(pid)
         row = rows.get(pid)
         if row:
+            row = dict(row)
+            row["start"] = ps_scalar(pid, "lstart")
+            row["command"] = ps_scalar(pid, "command")
             if pid == wrapper_pid:
                 label = "wrapper"
-            elif "export_command_runner.py" in row["command"]:
+            elif "export_command_runner.py" in (row.get("command") or ""):
                 label = "runner"
             elif pid == root_pid:
                 label = "launcher"
@@ -1365,9 +1383,10 @@ record_real_timeline() {
   printf 'timeline elapsed_ns=%s marker=%s pid=%s status=%s\n' "$((now - real_diagnostic_started_ns))" "$marker_state" "$pid_state" "$status_state" >>"$real_diagnostic"
 }
 record_real_diagnostic_snapshot() {
+  local include_logs="${1:-0}"
   record_real_handoff_roots "$real_diagnostic" "${real_persist_pid:-}" "$real_handoff_roots_before" monitor || true
   record_real_process_tree "$real_diagnostic" "${real_launcher_pid:-}" "${real_persist_pid:-}" || true
-  record_real_child_logs
+  [[ "$include_logs" == "1" ]] && record_real_child_logs
 }
 snapshot_real_process_tree() {
   local root_pid="$1" output="$2" parent child start command seen_pid
@@ -1484,7 +1503,7 @@ for real_iteration in 1 2 3; do
     cat "$fixture_root/real_wrapper_${real_iteration}.log" >&2
     if [[ "$real_iteration" == "1" ]]; then
       record_real_timeline
-      record_real_diagnostic_snapshot
+      record_real_diagnostic_snapshot 1
       echo "real same-state diagnostic: $real_diagnostic" >&2
       cat "$real_diagnostic" >&2 || true
       echo "real same-state transaction pause was not reached on iteration $real_iteration (rc125)" >&2
@@ -1493,6 +1512,10 @@ for real_iteration in 1 2 3; do
     echo "real same-state transaction pause was not reached on iteration $real_iteration" >&2
     exit 1
   }
+  if [[ "$real_iteration" == "1" ]]; then
+    record_real_timeline
+    record_real_diagnostic_snapshot 1
+  fi
   real_persist_pid="$(<"$real_pid_file")"
   register_owned_pid "$real_persist_pid"
   [[ "$real_persist_pid" =~ ^[0-9]+$ ]] || { echo "real launcher did not report a wrapper PID" >&2; exit 1; }
