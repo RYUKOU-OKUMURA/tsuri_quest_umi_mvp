@@ -562,6 +562,7 @@ def safe_remove_marker(
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
     quarantine_name = f".{name}.owned.{os.getpid()}.{secrets.token_hex(8)}"
+    recovery_name = f".{name}.recovery.{os.getpid()}.{secrets.token_hex(8)}"
 
     def read_marker(fd: int) -> tuple[os.stat_result, bytes]:
         result = os.fstat(fd)
@@ -611,9 +612,55 @@ def safe_remove_marker(
             # The original name is already restored. Keep the quarantine copy
             # for diagnosis if this final unlink cannot be proven complete.
             raise LockBoundaryError("barrier marker quarantine copy could not be retired") from error
+
+    def restore_recovery_marker(parent_fd: int) -> None:
+        """Restore the exact inode held by the post-quarantine recovery link."""
+
+        recovery_fd = -1
+        try:
+            recovery_fd = os.open(recovery_name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            recovery_stat, recovery_content = read_marker(recovery_fd)
+            if not matches(recovery_stat, recovery_content):
+                raise LockBoundaryError("barrier marker recovery identity/content changed")
+        except (OSError, LockBoundaryError, UnicodeError) as error:
+            raise LockBoundaryError("barrier marker recovery link could not be proven restorable") from error
+        finally:
+            if recovery_fd >= 0:
+                os.close(recovery_fd)
+        try:
+            os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise LockBoundaryError("barrier marker replacement occupied original name")
+        try:
+            os.link(recovery_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+            os.unlink(recovery_name, dir_fd=parent_fd)
+        except (FileExistsError, OSError) as error:
+            raise LockBoundaryError("barrier marker recovery could not restore without overwrite") from error
+
+    def retire_quarantined_marker(quarantine_fd: int) -> None:
+        marker_fd = -1
+        try:
+            marker_fd = os.open("marker", os.O_RDONLY | nofollow, dir_fd=quarantine_fd)
+            marker_stat, marker_content = read_marker(marker_fd)
+            if not matches(marker_stat, marker_content):
+                raise LockBoundaryError("barrier marker quarantine identity/content changed")
+        except FileNotFoundError:
+            return
+        except (OSError, LockBoundaryError, UnicodeError) as error:
+            raise LockBoundaryError("barrier marker quarantine copy could not be proven removable") from error
+        finally:
+            if marker_fd >= 0:
+                os.close(marker_fd)
+        try:
+            os.unlink("marker", dir_fd=quarantine_fd)
+        except OSError as error:
+            raise LockBoundaryError("barrier marker quarantine copy could not be retired") from error
     quarantine_fd = -1
     quarantine_created = False
     moved = False
+    recovery_created = False
     try:
         os.mkdir(quarantine_name, 0o700, dir_fd=parent_fd)
         quarantine_created = True
@@ -650,10 +697,22 @@ def safe_remove_marker(
                         raise LockBoundaryError("barrier marker quarantine identity/content changed")
                 finally:
                     os.close(moved_fd)
+                os.link(
+                    "marker",
+                    recovery_name,
+                    src_dir_fd=quarantine_fd,
+                    dst_dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+                recovery_created = True
                 os.unlink("marker", dir_fd=quarantine_fd)
             except (OSError, LockBoundaryError, UnicodeError) as error:
                 try:
-                    restore_quarantined_marker(parent_fd, quarantine_fd)
+                    if recovery_created:
+                        restore_recovery_marker(parent_fd)
+                        retire_quarantined_marker(quarantine_fd)
+                    else:
+                        restore_quarantined_marker(parent_fd, quarantine_fd)
                 except LockBoundaryError as restore_error:
                     raise LockBoundaryError(
                         "barrier marker cleanup failed; quarantine retained for recovery"
@@ -675,7 +734,31 @@ def safe_remove_marker(
                     os.rmdir(quarantine_name, dir_fd=parent_fd)
                 except OSError:
                     pass
-        os.rmdir(quarantine_name, dir_fd=parent_fd)
+        try:
+            os.rmdir(quarantine_name, dir_fd=parent_fd)
+        except OSError as error:
+            try:
+                if recovery_created:
+                    restore_recovery_marker(parent_fd)
+            except LockBoundaryError as restore_error:
+                raise LockBoundaryError(
+                    "barrier marker quarantine retirement failed; recovery link retained"
+                ) from restore_error
+            raise LockBoundaryError(
+                "barrier marker quarantine retirement failed; original marker restored"
+            ) from error
+        try:
+            os.unlink(recovery_name, dir_fd=parent_fd)
+        except OSError as error:
+            try:
+                restore_recovery_marker(parent_fd)
+            except LockBoundaryError as restore_error:
+                raise LockBoundaryError(
+                    "barrier marker recovery-link cleanup failed; recovery link retained"
+                ) from restore_error
+            raise LockBoundaryError(
+                "barrier marker recovery-link cleanup failed; original marker restored"
+            ) from error
     except (OSError, LockBoundaryError):
         # Keep the quarantined inode for diagnosis. Never unlink a replacement
         # now occupying the original name.
