@@ -503,12 +503,12 @@ terminate_test_pids() {
   for index in "${!ACTIVE_TEST_PIDS[@]}"; do
     process_id="${ACTIVE_TEST_PIDS[$index]}"
     if kill -0 "$process_id" 2>/dev/null; then
+      if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
+        continue
+      fi
       if ! test_pid_matches "$index"; then
         echo "contract childのidentity照合に失敗したためsignalを拒否しました: $process_id" >&2
         status=125
-        continue
-      fi
-      if [[ "$(process_state "$process_id" 2>/dev/null || true)" == Z* ]]; then
         continue
       fi
       local process_group="${ACTIVE_TEST_PROCESS_GROUPS[$index]}"
@@ -1888,6 +1888,7 @@ run_pending_wait_focus_case() {
   if ! register_test_pid "$guard_pid"; then exit 125; fi
   for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
   if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then cat "$log_path" >&2 || true; exit 1; fi
+  if ! refresh_test_pid_command 0 || ! test_pid_matches 0; then terminate_test_pids || true; exit 125; fi
   for _attempt in {1..150}; do
     runner_pid="$(ps -ww -Ao pid=,ppid=,command= | awk -v parent="$guard_pid" '$2 == parent && $0 ~ /export_command_runner.py run/ {first=$1} END {if (first != "") print first}')"
     [[ -n "$runner_pid" ]] && break
@@ -1899,7 +1900,16 @@ run_pending_wait_focus_case() {
   if [[ ! -f "$marker" ]] || ! create_hook_entry "$hook_dir" wait.release; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
   if wait "$guard_pid"; then status=0; else status=$?; fi
   if [[ "$status" -ne "$expected_status" ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
-  if ! terminate_test_pids; then exit 125; fi
+  local registry_status=0
+  registry_has_live_processes || registry_status=$?
+  if [[ "$registry_status" -eq 0 ]]; then
+    if ! terminate_test_pids; then exit 125; fi
+  elif [[ "$registry_status" -eq 1 ]]; then
+    clear_test_pids
+  else
+    terminate_test_pids || true
+    exit 125
+  fi
   assert_no_run_paths "$prefix"
   assert_no_generated_pngs
 }
@@ -2223,7 +2233,7 @@ run_pending_signal_case() {
     TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2
     TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1
   )
-  if [[ "$boundary" == "spawn" ]]; then
+  if [[ "$boundary" == "spawn" || "$boundary" == "wait" ]]; then
     launch_env+=(
       TSURI_TITLE_GUARD_FAKE_HANG=1
       TSURI_TITLE_GUARD_FAKE_READY="$ready"
@@ -2251,7 +2261,7 @@ run_pending_signal_case() {
     echo "${boundary}境界のlauncher exec後identity再照合に失敗しました。" >&2
     exit 125
   fi
-  if [[ "$boundary" == "spawn" ]]; then
+  if [[ "$boundary" == "spawn" || "$boundary" == "wait" ]]; then
     for _attempt in {1..200}; do
       runner_pid="$(ps -ww -Ao pid=,ppid=,command= | awk -v parent="$guard_pid" '$2 == parent && $0 ~ /export_command_runner.py run/ && first == "" {first=$1} END {if (first != "") print first}')"
       if [[ -n "$runner_pid" ]]; then
@@ -2301,7 +2311,7 @@ run_pending_signal_case() {
     exit 1
   fi
   create_hook_entry "$hook_dir" "$boundary.release"
-  if [[ "$boundary" == "spawn" ]]; then
+  if [[ "$boundary" == "spawn" || "$boundary" == "wait" ]]; then
     for _attempt in {1..300}; do
       if [[ -f "$CONTRACT_ROOT/$prefix.ready" && -s "$pid_path" ]]; then
         break
