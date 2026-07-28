@@ -1568,34 +1568,11 @@ PY
 		managed_keep_state=1
 	fi
 	if [[ "$managed_keep_state" == "0" ]]; then
-		managed_child_pid=""
-		managed_child_start=""
-		managed_child_group=""
-		managed_child_command=""
-		managed_snapshot_pids=()
-		managed_snapshot_ppids=()
-		managed_snapshot_pgids=()
-		managed_snapshot_starts=()
-		managed_snapshot_commands=()
-		managed_snapshot_lease_derived=()
-		if [[ -n "$managed_child_log" && -e "$managed_child_log" ]]; then
-			unlink "$managed_child_log"
+		if ! clear_managed_child_state; then
+			managed_cleanup_required=1
+			managed_keep_state=1
+			child_status=125
 		fi
-		managed_child_log=""
-		if [[ -n "$managed_handoff_record" && -e "$managed_handoff_record" ]]; then
-			unlink "$managed_handoff_record"
-		fi
-		managed_handoff_record=""
-		if [[ -n "$managed_lease_path" && -e "$managed_lease_path" && ! -L "$managed_lease_path" ]]; then
-			unlink "$managed_lease_path"
-		fi
-		managed_lease_path=""
-		managed_lease_identity=""
-		managed_lease_holder_pids=""
-		if [[ -n "$managed_handoff_root" && -d "$managed_handoff_root" ]]; then
-			find "$managed_handoff_root" -depth -delete
-		fi
-		managed_handoff_root=""
 	fi
 	if [[ "$pending_signal" != "0" ]]; then
 		return "$pending_signal"
@@ -1606,20 +1583,109 @@ PY
 if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	outer_identity_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_outer_runner_identity_focus.XXXXXX)"
 	validate_owned_fixture_root "$outer_identity_focus_root" || exit 125
-	focus_signal_recorded_identity() {
-		local identity_file="$1" pid start parent group current_start current_group state
-		[[ -s "$identity_file" ]] || return 0
-		IFS='|' read -r pid start parent group <"$identity_file"
-		[[ "$pid" =~ ^[0-9]+$ && -n "$start" && "$group" =~ ^[0-9]+$ ]] || return 1
-		kill -0 "$pid" 2>/dev/null || return 0
-		current_start="$(process_start_identity "$pid")"
-		current_group="$(process_group_id "$pid")"
-		if [[ -z "$current_start" || -z "$current_group" ]]; then
+	focus_pair_state=""
+	focus_wrapper_state=""
+	focus_classify_recorded_pair() {
+		local pid_file="$1" identity_file="$2" pid identity_value saved_pid start parent group current_start current_group process_state
+		focus_pair_state="unknown"
+		if [[ ! -e "$pid_file" && ! -L "$pid_file" && ! -e "$identity_file" && ! -L "$identity_file" ]]; then
+			focus_pair_state="none"
+			return 0
+		fi
+		if [[ ! -f "$pid_file" || -L "$pid_file" || ! -f "$identity_file" || -L "$identity_file" || ! -s "$pid_file" || ! -s "$identity_file" ]]; then
+			focus_pair_state="invalid"
 			return 1
 		fi
-		# A live numeric PID with a different saved start/PGID is a reuse, not an
-		# owned survivor. Do not signal it and do not let it block root cleanup.
-		[[ "$current_start" == "$start" && "$current_group" == "$group" ]] || return 0
+		pid="$(<"$pid_file")"
+		identity_value="$(<"$identity_file")"
+		if [[ "$identity_value" == "pending" ]]; then
+			if kill -0 "$pid" 2>/dev/null; then
+				focus_pair_state="pending-live"
+				return 1
+			fi
+			[[ "$pid" =~ ^[0-9]+$ ]] || { focus_pair_state="invalid"; return 1; }
+			focus_pair_state="pending-gone"
+			return 0
+		fi
+		IFS='|' read -r saved_pid start parent group <<<"$identity_value"
+		[[ "$pid" =~ ^[0-9]+$ && "$saved_pid" == "$pid" && -n "$start" && "$parent" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ ]] || {
+			focus_pair_state="invalid"
+			return 1
+		}
+		if ! kill -0 "$pid" 2>/dev/null; then
+			focus_pair_state="gone"
+			return 0
+		fi
+		current_start="$(process_start_identity "$pid")"
+		current_group="$(process_group_id "$pid")"
+		process_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+		if [[ -z "$current_start" || -z "$current_group" || -z "$process_state" ]]; then
+			focus_pair_state="unknown"
+			return 1
+		fi
+		if [[ "$current_start" != "$start" || "$current_group" != "$group" ]]; then
+			focus_pair_state="reused"
+		elif [[ "$process_state" == Z* ]]; then
+			focus_pair_state="zombie"
+		else
+			focus_pair_state="owned"
+		fi
+		return 0
+	}
+	focus_classify_wrapper_identity() {
+		local pid="$1" saved_start="$2" saved_parent="$3" saved_group="$4" current_start current_parent current_group process_state
+		focus_wrapper_state="unknown"
+		[[ "$pid" =~ ^[0-9]+$ && -n "$saved_start" && "$saved_parent" =~ ^[0-9]+$ && "$saved_group" =~ ^[0-9]+$ ]] || {
+			focus_wrapper_state="invalid"
+			return 1
+		}
+		if ! kill -0 "$pid" 2>/dev/null; then
+			focus_wrapper_state="gone"
+			return 0
+		fi
+		current_start="$(process_start_identity "$pid")"
+		current_parent="$(process_parent_id "$pid")"
+		current_group="$(process_group_id "$pid")"
+		process_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+		if [[ -z "$current_start" || -z "$current_parent" || -z "$current_group" || -z "$process_state" ]]; then
+			focus_wrapper_state="unknown"
+			return 1
+		fi
+		if [[ "$current_start" != "$saved_start" || "$current_group" != "$saved_group" ]]; then
+			focus_wrapper_state="reused"
+		elif [[ "$current_parent" != "$saved_parent" ]]; then
+			focus_wrapper_state="unknown"
+		elif [[ "$process_state" == Z* ]]; then
+			focus_wrapper_state="zombie"
+		else
+			focus_wrapper_state="owned"
+		fi
+		return 0
+	}
+	focus_signal_recorded_identity() {
+		local identity_file="$1" pid start parent group current_start current_group state
+		focus_classify_recorded_pair "${identity_file%.identity}.pid" "$identity_file" || return 1
+		case "$focus_pair_state" in
+			none|gone|reused|pending-gone) return 0;;
+			zombie)
+				for _focus_zombie_attempt in $(seq 1 120); do
+					kill -0 "$pid" 2>/dev/null || return 0
+					sleep 0.05
+				done
+				return 1
+				;;
+			owned) ;;
+			*) return 1;;
+		esac
+		IFS='|' read -r pid start parent group <"$identity_file"
+		current_start="$(process_start_identity "$pid")"
+		current_group="$(process_group_id "$pid")"
+		[[ -n "$current_start" && -n "$current_group" ]] || return 1
+		[[ "$current_start" == "$start" && "$current_group" == "$group" ]] || {
+			focus_classify_recorded_pair "${identity_file%.identity}.pid" "$identity_file" || true
+			[[ "$focus_pair_state" == "reused" || "$focus_pair_state" == "gone" ]] && return 0
+			return 1
+		}
 		kill -TERM "$pid" 2>/dev/null || true
 		for _focus_term_attempt in $(seq 1 40); do
 			kill -0 "$pid" 2>/dev/null || return 0
@@ -1642,12 +1708,12 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		local pid="$1" saved_start="$2" saved_parent="$3" saved_group="$4" reaped="${5:-0}"
 		local current_start current_parent current_group state
 		[[ "$reaped" == "1" ]] && return 0
-		[[ "$pid" =~ ^[0-9]+$ ]] || return 1
-		kill -0 "$pid" 2>/dev/null || return 0
-		current_start="$(process_start_identity "$pid")"
-		current_parent="$(process_parent_id "$pid")"
-		current_group="$(process_group_id "$pid")"
-		[[ -n "$current_start" && "$current_start" == "$saved_start" && "$current_parent" == "$saved_parent" && "$current_group" == "$saved_group" ]] || return 1
+		focus_classify_wrapper_identity "$pid" "$saved_start" "$saved_parent" "$saved_group" || return 1
+		case "$focus_wrapper_state" in
+			gone|reused|zombie) return 0;;
+			owned) ;;
+			*) return 1;;
+		esac
 		kill -TERM "$pid" 2>/dev/null || true
 		for _focus_wrapper_term_attempt in $(seq 1 40); do
 			kill -0 "$pid" 2>/dev/null || return 0
@@ -1658,10 +1724,12 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		if kill -0 "$pid" 2>/dev/null; then
 			state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
 			[[ "$state" == Z* ]] && return 0
-			current_start="$(process_start_identity "$pid")"
-			current_parent="$(process_parent_id "$pid")"
-			current_group="$(process_group_id "$pid")"
-			[[ -n "$current_start" && "$current_start" == "$saved_start" && "$current_parent" == "$saved_parent" && "$current_group" == "$saved_group" ]] || return 1
+			focus_classify_wrapper_identity "$pid" "$saved_start" "$saved_parent" "$saved_group" || return 1
+			case "$focus_wrapper_state" in
+				gone|reused|zombie) return 0;;
+				owned) ;;
+				*) return 1;;
+			esac
 			kill -KILL "$pid" 2>/dev/null || true
 		fi
 		for _focus_wrapper_kill_attempt in $(seq 1 120); do
@@ -1673,31 +1741,45 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return 1
 	}
 	focus_cleanup_case_recorded_processes() {
-		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid saved_pid cleanup_status=0
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file cleanup_status=0 pair_status
 		for role in holder target runner; do
 			pid_file="$case_dir/$role.pid"
 			identity_file="$case_dir/$role.identity"
-			if [[ -s "$pid_file" ]]; then
-				[[ -f "$pid_file" && ! -L "$pid_file" ]] || { cleanup_status=1; continue; }
-				pid="$(<"$pid_file")"
-				[[ "$pid" =~ ^[0-9]+$ ]] || { cleanup_status=1; continue; }
-				if [[ -f "$identity_file" && ! -L "$identity_file" && -s "$identity_file" && "$(<"$identity_file")" != "pending" ]]; then
-					IFS='|' read -r saved_pid _saved_start _saved_parent _saved_group <"$identity_file"
-					[[ "$saved_pid" == "$pid" ]] || { cleanup_status=1; continue; }
-					focus_signal_recorded_identity "$identity_file" || cleanup_status=1
-				elif [[ "$(<"$identity_file" 2>/dev/null || true)" == "pending" ]]; then
-					if kill -0 "$pid" 2>/dev/null; then
-						cleanup_status=1
+			focus_classify_recorded_pair "$pid_file" "$identity_file"
+			pair_status=$?
+			if [[ "$focus_pair_state" == "none" ]]; then
+				continue
+			fi
+			if [[ "$pair_status" != "0" ]]; then
+				cleanup_status=1
+				continue
+			fi
+			case "$focus_pair_state" in
+				owned)
+					if focus_signal_recorded_identity "$identity_file"; then
+						focus_classify_recorded_pair "$pid_file" "$identity_file"
+						pair_status=$?
+						if [[ "$pair_status" == "0" && ( "$focus_pair_state" == "gone" || "$focus_pair_state" == "reused" || "$focus_pair_state" == "pending-gone" ) ]]; then
+							unlink "$pid_file" || cleanup_status=1
+							unlink "$identity_file" || cleanup_status=1
+						else
+							cleanup_status=1
+						fi
 					else
+						cleanup_status=1
+					fi
+					;;
+				gone|reused|pending-gone|zombie)
+					if [[ "$focus_pair_state" == "zombie" ]]; then
+						focus_signal_recorded_identity "$identity_file" || cleanup_status=1
+					fi
+					if [[ "$cleanup_status" == "0" ]]; then
 						unlink "$pid_file" || cleanup_status=1
 						unlink "$identity_file" || cleanup_status=1
 					fi
-				elif kill -0 "$pid" 2>/dev/null; then
-					# A live PID without a saved identity is never signalable. Preserve
-					# the exact owned root for diagnosis instead of guessing ownership.
-					cleanup_status=1
-				fi
-			fi
+					;;
+				*) cleanup_status=1;;
+			esac
 		done
 		return "$cleanup_status"
 	}
@@ -1752,45 +1834,35 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		return "$cleanup_status"
 	}
 	focus_assert_case_processes_gone() {
-		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid saved_pid saved_start saved_group current_start current_group
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pair_status
 		for role in runner target holder; do
 			pid_file="$case_dir/$role.pid"
 			identity_file="$case_dir/$role.identity"
-			[[ -s "$pid_file" ]] || continue
-			[[ -f "$pid_file" && ! -L "$pid_file" ]] || return 1
-			pid="$(<"$pid_file")"
-			[[ "$pid" =~ ^[0-9]+$ ]] || return 1
-			[[ -f "$identity_file" && ! -L "$identity_file" && -s "$identity_file" ]] || return 1
-			if [[ "$(<"$identity_file")" == "pending" ]]; then
-				kill -0 "$pid" 2>/dev/null && return 1
-				continue
-			fi
-			IFS='|' read -r saved_pid saved_start _saved_parent saved_group <"$identity_file"
-			[[ "$saved_pid" == "$pid" ]] || return 1
-			if kill -0 "$pid" 2>/dev/null; then
-				current_start="$(process_start_identity "$pid")"
-				current_group="$(process_group_id "$pid")"
-				[[ -n "$current_start" && -n "$current_group" ]] || return 1
-				[[ "$current_start" == "$saved_start" && "$current_group" == "$saved_group" ]] || return 1
-				return 1
-			fi
+			focus_classify_recorded_pair "$pid_file" "$identity_file"
+			pair_status=$?
+			[[ "$pair_status" == "0" ]] || return 1
+			case "$focus_pair_state" in
+				none|gone|reused|pending-gone|zombie) ;;
+				*) return 1;;
+			esac
 		done
 	}
 	focus_assert_case_wrapper_gone() {
 		local case_key="$1" pid_file="$outer_identity_focus_root/$1.wrapper.pid" identity_file="$outer_identity_focus_root/$1.wrapper.identity"
-		local pid saved_pid saved_start saved_parent saved_group current_start current_parent current_group
+		local pid saved_start saved_parent saved_group
+		if [[ ! -e "$pid_file" && ! -L "$pid_file" && ! -e "$identity_file" && ! -L "$identity_file" ]]; then
+			return 0
+		fi
 		[[ -f "$pid_file" && ! -L "$pid_file" && -s "$pid_file" ]] || return 1
 		[[ -f "$identity_file" && ! -L "$identity_file" && -s "$identity_file" ]] || return 1
 		pid="$(<"$pid_file")"
-		IFS='|' read -r saved_pid saved_start saved_parent saved_group <"$identity_file"
-		[[ "$pid" =~ ^[0-9]+$ && "$saved_pid" == "$pid" && -n "$saved_start" && "$saved_parent" =~ ^[0-9]+$ && "$saved_group" =~ ^[0-9]+$ ]] || return 1
-		if kill -0 "$pid" 2>/dev/null; then
-			current_start="$(process_start_identity "$pid")"
-			current_parent="$(process_parent_id "$pid")"
-			current_group="$(process_group_id "$pid")"
-			[[ -n "$current_start" && -n "$current_parent" && -n "$current_group" ]] || return 1
-			return 1
-		fi
+		IFS='|' read -r _saved_pid saved_start saved_parent saved_group <"$identity_file"
+		[[ "$pid" == "$_saved_pid" ]] || return 1
+		focus_classify_wrapper_identity "$pid" "$saved_start" "$saved_parent" "$saved_group"
+		case "$focus_wrapper_state" in
+			gone|reused|zombie|pending-gone) return 0;;
+			*) return 1;;
+		esac
 	}
 	focus_reap_known_direct_wrapper() {
 		local pid="$1" parent
@@ -1838,7 +1910,7 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	run_outer_identity_case_bounded() {
 		local case_name="$1" case_key case_record case_identity case_log expected_status case_attempts=240
 		local case_pid case_start case_parent case_group case_state current_start current_parent current_group current_sample previous_sample="" case_status=125 finish_status bookkeeping_status=0
-		local stable_samples=0 wrapper_identity_status=1 cleanup_status=0 mismatch_status=0 negative_status=0 saved_group
+		local stable_samples=0 wrapper_identity_status=1 cleanup_status=0 mismatch_status=0 negative_status=0 saved_group bookkeeping_marker_value correct_marker_value
 		case "$case_name" in
 			--outer-runner-identity-exec-case) case_key=exec; expected_status=143;;
 			--outer-runner-empty-snapshot-case) case_key=empty; expected_status=143;;
@@ -1926,10 +1998,20 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 			# wrong, so cleanup must refuse to signal it. The owner then restores the
 			# verified PGID and performs the exact cleanup.
 			saved_group="$case_group"
-			case_group="__pgid-mismatch__"
+			case_group="$((saved_group + 1))"
+			for _bookkeeping_marker_attempt in $(seq 1 120); do
+				[[ -f "$outer_identity_focus_root/bookkeeping.term.count" ]] && break
+				sleep 0.01
+			done
 			focus_cleanup_case_resources bookkeeping "$case_pid" "$case_start" "$case_parent" "$case_group" 0
 			mismatch_status=$?
-			if [[ "$mismatch_status" == "0" ]] || ! kill -0 "$case_pid" 2>/dev/null; then
+			bookkeeping_marker_value="$(cat "$outer_identity_focus_root/bookkeeping.term.count" 2>/dev/null || true)"
+			case_state="$(ps -o stat= -p "$case_pid" 2>/dev/null | tr -d ' ' || true)"
+			current_start="$(process_start_identity "$case_pid")"
+			current_parent="$(process_parent_id "$case_pid")"
+			current_group="$(process_group_id "$case_pid")"
+			create_owned_fixture_file "$outer_identity_focus_root/bookkeeping.pgid-mismatch.observation" "$mismatch_status|$bookkeeping_marker_value|$case_state|$current_start|$current_parent|$current_group|$case_start|$case_parent|$saved_group" || bookkeeping_status=1
+			if [[ "$bookkeeping_marker_value" != "0" || "$case_state" == Z* || -z "$current_start" || "$current_start" != "$case_start" || "$current_parent" != "$case_parent" || "$current_group" != "$saved_group" ]] || ! kill -0 "$case_pid" 2>/dev/null; then
 				bookkeeping_status=1
 			else
 				create_owned_fixture_file "$outer_identity_focus_root/bookkeeping.pgid-mismatch.refused" "refused" || bookkeeping_status=1
@@ -1937,8 +2019,10 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 			case_group="$saved_group"
 			focus_cleanup_case_resources bookkeeping "$case_pid" "$case_start" "$case_parent" "$case_group" 0
 			cleanup_status=$?
-			if [[ "$cleanup_status" == "0" ]] && ! kill -0 "$case_pid" 2>/dev/null; then
-					create_owned_fixture_file "$outer_identity_focus_root/bookkeeping.cleanup.success" "cleanup-complete" || cleanup_status=1
+			correct_marker_value="$(cat "$outer_identity_focus_root/bookkeeping.term.count" 2>/dev/null || true)"
+			if [[ "$cleanup_status" == "0" ]] && [[ "$correct_marker_value" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$case_pid" 2>/dev/null; then
+				create_owned_fixture_file "$outer_identity_focus_root/bookkeeping.pgid-mismatch.signal-observed" "$correct_marker_value" || cleanup_status=1
+				create_owned_fixture_file "$outer_identity_focus_root/bookkeeping.cleanup.success" "cleanup-complete" || cleanup_status=1
 			else
 				cleanup_status=1
 			fi
@@ -2026,6 +2110,7 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 			if [[ "$case_name" == "bookkeeping" ]]; then
 				[[ -f "$outer_identity_focus_root/bookkeeping.pid-identity-mismatch.refused" && ! -L "$outer_identity_focus_root/bookkeeping.pid-identity-mismatch.refused" && "$(<"$outer_identity_focus_root/bookkeeping.pid-identity-mismatch.refused")" == "refused" ]] || return 1
 				[[ -f "$outer_identity_focus_root/bookkeeping.pgid-mismatch.refused" && ! -L "$outer_identity_focus_root/bookkeeping.pgid-mismatch.refused" && "$(<"$outer_identity_focus_root/bookkeeping.pgid-mismatch.refused")" == "refused" ]] || return 1
+				[[ -f "$outer_identity_focus_root/bookkeeping.pgid-mismatch.signal-observed" && ! -L "$outer_identity_focus_root/bookkeeping.pgid-mismatch.signal-observed" && "$(<"$outer_identity_focus_root/bookkeeping.pgid-mismatch.signal-observed")" =~ ^[1-9][0-9]*$ ]] || return 1
 			fi
 			handoff_record="$outer_identity_focus_root/$case_name/handoff.root"
 			if [[ -e "$handoff_record" ]]; then
@@ -2036,6 +2121,145 @@ if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 		residue_path="$(find "$outer_identity_focus_root" -type f \( -name 'owner.lease' -o -name 'handoff.json' -o -name 'tsuri_title_exterior_visual_qa_persist_child.*' \) -print -quit)" || return 1
 		[[ -z "$residue_path" ]]
 	}
+	focus_reserve_target_process() {
+		local pid="$1" previous_sample="" current_sample current_start current_parent current_group stable_samples=0
+		focus_test_start=""
+		focus_test_parent=""
+		focus_test_group=""
+		for _focus_target_reserve_attempt in $(seq 1 120); do
+			current_start="$(process_start_identity "$pid")"
+			current_parent="$(process_parent_id "$pid")"
+			current_group="$(process_group_id "$pid")"
+			if [[ -n "$current_start" && "$current_parent" == "$$" && "$current_group" =~ ^[0-9]+$ ]]; then
+				current_sample="$current_start|$current_parent|$current_group"
+				if [[ "$current_sample" == "$previous_sample" ]]; then
+					stable_samples=$((stable_samples + 1))
+				else
+					previous_sample="$current_sample"
+					stable_samples=1
+				fi
+				if [[ "$stable_samples" -ge 2 ]]; then
+					focus_test_start="$current_start"
+					focus_test_parent="$current_parent"
+					focus_test_group="$current_group"
+					return 0
+				fi
+			else
+				previous_sample=""
+				stable_samples=0
+			fi
+			sleep 0.01
+		done
+		return 1
+	}
+	focus_targeted_record_pair_case() {
+		local case_dir="$outer_identity_focus_root/record-pair" pid_file identity_file pid current_start current_parent current_group state pair_status
+		mkdir -m 700 "$case_dir"
+		pid_file="$case_dir/runner.pid"
+		identity_file="$case_dir/runner.identity"
+		sleep 30 &
+		pid=$!
+		focus_reserve_target_process "$pid" || { kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; return 1; }
+		create_owned_fixture_file "$pid_file" "$pid" || return 1
+		focus_cleanup_case_recorded_processes record-pair
+		pair_status=$?
+		[[ "$pair_status" != "0" && ! -e "$case_dir/success" && ! -L "$case_dir/success" ]] || return 1
+		current_start="$(process_start_identity "$pid")"
+		current_parent="$(process_parent_id "$pid")"
+		current_group="$(process_group_id "$pid")"
+		state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+		[[ "$current_start" == "$focus_test_start" && "$current_parent" == "$focus_test_parent" && "$current_group" == "$focus_test_group" && "$state" != Z* ]] || return 1
+		kill -TERM "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+		unlink "$pid_file" || return 1
+		[[ ! -e "$identity_file" && ! -L "$identity_file" ]] && ! kill -0 "$pid" 2>/dev/null
+	}
+	focus_targeted_pgid_case() {
+		local case_dir="$outer_identity_focus_root/pgid" marker pid wrong_group mismatch_status cleanup_status marker_value state current_start current_parent current_group
+		mkdir -m 700 "$case_dir"
+		marker="$case_dir/term.count"
+		create_owned_fixture_file "$marker" "0"
+		(
+			trap 'focus_test_marker_value="$(<"$marker")"; write_owned_fixture_file "$marker" "$((focus_test_marker_value + 1))"' HUP INT TERM
+			while :; do :; done
+		) &
+		pid=$!
+		focus_reserve_target_process "$pid" || { kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; return 1; }
+		wrong_group=$((focus_test_group + 1))
+		focus_stop_case_wrapper "$pid" "$focus_test_start" "$focus_test_parent" "$wrong_group" 0
+		mismatch_status=$?
+		marker_value="$(<"$marker")"
+		state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+		current_start="$(process_start_identity "$pid")"
+		current_parent="$(process_parent_id "$pid")"
+		current_group="$(process_group_id "$pid")"
+		create_owned_fixture_file "$case_dir/observation" "$mismatch_status|$marker_value|$state|$current_start|$current_parent|$current_group|$focus_test_start|$focus_test_parent|$focus_test_group" || return 1
+		if ! [[ "$mismatch_status" == "0" && "$marker_value" == "0" && "$state" != Z* && "$current_start" == "$focus_test_start" && "$current_parent" == "$focus_test_parent" && "$current_group" == "$focus_test_group" ]] || ! kill -0 "$pid" 2>/dev/null; then
+			kill -KILL "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
+			return 1
+		fi
+		focus_stop_case_wrapper "$pid" "$focus_test_start" "$focus_test_parent" "$focus_test_group" 0
+		cleanup_status=$?
+		wait "$pid" 2>/dev/null || true
+		marker_value="$(<"$marker")"
+		[[ "$cleanup_status" == "0" && "$marker_value" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$pid" 2>/dev/null
+	}
+	focus_targeted_tristate_case() {
+		local case_dir="$outer_identity_focus_root/tristate" pid_file identity_file pid bogus_group pair_status current_start current_group
+		mkdir -m 700 "$case_dir"
+		pid_file="$case_dir/runner.pid"
+		identity_file="$case_dir/runner.identity"
+		sleep 30 &
+		pid=$!
+		focus_reserve_target_process "$pid" || { kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; return 1; }
+		create_owned_fixture_file "$pid_file" "$pid" || return 1
+		create_owned_fixture_file "$identity_file" "$pid|$focus_test_start|$focus_test_parent|$focus_test_group"
+		bogus_group=$((focus_test_group + 1))
+		write_owned_fixture_file "$identity_file" "$pid|reused-start|$focus_test_parent|$bogus_group" || return 1
+		focus_cleanup_case_recorded_processes tristate
+		pair_status=$?
+		current_start="$(process_start_identity "$pid")"
+		current_group="$(process_group_id "$pid")"
+		if ! [[ "$pair_status" == "0" && "$current_start" == "$focus_test_start" && "$current_group" == "$focus_test_group" && ! -e "$case_dir/success" && ! -L "$case_dir/success" ]] || ! kill -0 "$pid" 2>/dev/null; then
+			kill -KILL "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
+			return 1
+		fi
+		kill -TERM "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+		! kill -0 "$pid" 2>/dev/null
+	}
+	focus_targeted_normal_clear_case() {
+		local case_status
+		TSURI_TITLE_EXTERIOR_FOCUS_ROOT="$outer_identity_focus_root" bash "$0" --outer-runner-normal-success-clear-delete-failure-case
+		case_status=$?
+		[[ "$case_status" == "0" ]]
+	}
+	if [[ -n "${TSURI_TITLE_EXTERIOR_FOCUS_TARGET:-}" ]]; then
+		set +e
+		case "${TSURI_TITLE_EXTERIOR_FOCUS_TARGET}" in
+			record-pair) focus_targeted_record_pair_case;;
+			pgid) focus_targeted_pgid_case;;
+			tristate) focus_targeted_tristate_case;;
+		normal-clear) focus_targeted_normal_clear_case;;
+			*) return 125 2>/dev/null || exit 125;;
+		esac
+		outer_identity_target_status=$?
+		set -e
+		if [[ "$outer_identity_target_status" == "0" ]]; then
+			outer_identity_target_residue="$(find "$outer_identity_focus_root" -type f \( -name 'owner.lease' -o -name 'handoff.json' -o -name 'tsuri_title_exterior_visual_qa_persist_child.*' \) -print -quit)"
+			[[ -z "$outer_identity_target_residue" ]] || outer_identity_target_status=125
+		fi
+		if [[ "$outer_identity_target_status" == "0" ]]; then
+			find "$outer_identity_focus_root" -depth -delete || exit 125
+			[[ ! -e "$outer_identity_focus_root" ]] || exit 125
+		else
+			echo "B1e targeted focus preserved owned root: $outer_identity_focus_root" >&2
+		fi
+		echo "B1e target=${TSURI_TITLE_EXTERIOR_FOCUS_TARGET} rc=$outer_identity_target_status"
+		exit "$outer_identity_target_status"
+	fi
 	outer_identity_focus_status=0
 	set +e
 	run_outer_identity_case_bounded --outer-runner-identity-exec-case
@@ -2455,7 +2679,9 @@ fi
 if [[ "${1:-}" == "--outer-runner-bookkeeping-failure-case" && "$#" -eq 1 ]]; then
 	outer_bookkeeping_case_root="${TSURI_TITLE_EXTERIOR_FOCUS_ROOT:-}"
 	validate_owned_fixture_root "$outer_bookkeeping_case_root" || exit 125
-	trap ':' HUP INT TERM
+	outer_bookkeeping_case_marker="$outer_bookkeeping_case_root/bookkeeping.term.count"
+	create_owned_fixture_file "$outer_bookkeeping_case_marker" "0"
+	trap 'outer_bookkeeping_case_count="$(<"$outer_bookkeeping_case_marker")"; write_owned_fixture_file "$outer_bookkeeping_case_marker" "$((outer_bookkeeping_case_count + 1))"' HUP INT TERM
 	while :; do
 		:
 	done
@@ -2494,6 +2720,38 @@ if [[ "${1:-}" == "--outer-runner-cleanup-delete-failure-case" && "$#" -eq 1 ]];
 	managed_cleanup_required=0
 	managed_spawn_in_progress=0
 	[[ -z "$managed_child_pid" && -z "$managed_lease_path" ]] || exit 125
+	exit 0
+fi
+
+if [[ "${1:-}" == "--outer-runner-normal-success-clear-delete-failure-case" && "$#" -eq 1 ]]; then
+	outer_normal_clear_root="${TSURI_TITLE_EXTERIOR_FOCUS_ROOT:-}"
+	validate_owned_fixture_root "$outer_normal_clear_root" || exit 125
+	outer_normal_clear_dir="$outer_normal_clear_root/normal-success"
+	mkdir -m 700 "$outer_normal_clear_dir"
+	outer_normal_clear_observed="$outer_normal_clear_dir/normal-clear-delete-failure.observed"
+	create_owned_fixture_file "$outer_normal_clear_observed" "pending"
+	managed_test_force_reservation_failure=0
+	managed_test_clear_delete_failure=1
+	managed_test_clear_delete_observed="$outer_normal_clear_observed"
+	managed_test_runner_pid_record=""
+	managed_test_runner_identity_record=""
+	managed_test_handoff_root_record=""
+	set +e
+	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$outer_normal_clear_dir" \
+	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=4 \
+	run_managed python3 -c 'import time; time.sleep(0.2)'
+	outer_normal_clear_status=$?
+	set -e
+	[[ "$outer_normal_clear_status" == "125" ]] || exit 125
+	[[ "$(<"$outer_normal_clear_observed")" == "injected-delete-failure" ]] || exit 125
+	[[ -n "$managed_child_pid" && -n "$managed_lease_path" && -n "$managed_handoff_root" ]] || exit 125
+	managed_test_clear_delete_failure=0
+	clear_managed_child_state || exit 125
+	managed_cleanup_required=0
+	managed_spawn_in_progress=0
+	managed_clear_in_progress=0
+	[[ -z "$managed_child_pid" && -z "$managed_lease_path" && -z "$managed_handoff_root" ]] || exit 125
+	echo "normal-success clear delete-failure focus pass rc=$outer_normal_clear_status"
 	exit 0
 fi
 
