@@ -363,13 +363,86 @@ contract_wait_for_gate() {
     return 125
 }
 
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=wait_classifier$'; then
+    source "$ROOT/tools/title_exterior_evidence_lock.sh"
+    run_wait_unknown_then_gone() {
+        local case_root="$fixture_root/wait-unknown" release_path="$fixture_root/wait-unknown/release"
+        local empty_marker="$fixture_root/wait-unknown/empty-ps" child expected
+        mkdir -p "$case_root"
+        python3 - "$release_path" <<'PY' &
+import sys
+import time
+from pathlib import Path
+
+release = Path(sys.argv[1])
+while not release.exists():
+    time.sleep(0.01)
+time.sleep(0.05)
+PY
+        child=$!
+        old_pid="$child"
+        title_exterior_capture_process_identity_into expected "$child" || return 125
+        : >"$empty_marker"
+        ps() {
+            if [[ -e "$empty_marker" ]]; then
+                unlink "$empty_marker"
+                : >"$release_path"
+                return 0
+            fi
+            command ps "$@"
+        }
+        title_exterior_wait_bounded "$child" "$expected"
+        unset -f ps
+        [[ "$TITLE_EXTERIOR_WAIT_STATUS" == "0" && ! -e "$empty_marker" ]] || return 125
+        old_pid=""
+        unlink "$release_path"
+        [[ ! -e "$release_path" && ! -e "$empty_marker" ]] || return 125
+        rmdir "$case_root"
+        printf 'wait-classifier-unknown-gone: rc=0 wait=0 unknown=1 process=0 residue=0\n'
+    }
+
+    run_wait_mismatch_no_signal() {
+        local case_root="$fixture_root/wait-mismatch" empty_marker="$fixture_root/wait-mismatch/empty-ps"
+        local child expected observed_class
+        mkdir -p "$case_root"
+        sleep 30 &
+        child=$!
+        old_pid="$child"
+        title_exterior_capture_process_identity_into expected "$child" || return 125
+        : >"$empty_marker"
+        ps() {
+            if [[ -e "$empty_marker" ]]; then
+                unlink "$empty_marker"
+                printf '%s S 99999 Mon Jan 1 00:00:00 2000
+' "$child"
+                return 0
+            fi
+            command ps "$@"
+        }
+        title_exterior_classify_process "$child" "$expected"
+        observed_class="$TITLE_EXTERIOR_PROCESS_CLASS"
+        unset -f ps
+        [[ "$observed_class" == "mismatch" && ! -e "$empty_marker" ]] || return 125
+        kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+        old_pid=""
+        rmdir "$case_root"
+        printf 'wait-classifier-mismatch: rc=125 signal=0 child-cleaned=1 process=0 residue=0\n'
+    }
+
+    run_wait_unknown_then_gone
+    run_wait_mismatch_no_signal
+    harness_cleanup_allowed=1
+    exit 0
+fi
+
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; then
     source "$ROOT/tools/title_exterior_evidence_lock.sh"
     run_new_root_replacement() {
         local case_root gate child helper_rc root="" candidate
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_root.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_root.
-        gate="$case_root/new-root.gate"; : >"$gate"
+        gate="$case_root/new-root.gate"; : >"$gate"; chmod 600 "$gate"
         assert_new_case_gate_layout "$gate" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" \
             TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" \
@@ -377,7 +450,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
             TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR=/private/tmp/tsuri_title_exterior_evidence_publish.lock \
             bash "$ROOT/tools/title_exterior_same_state_capture.sh" >"$case_root/out" 2>"$case_root/err" &
         child=$!
-        for _wait in $(seq 1 600); do [[ -s "$gate" ]] && break; sleep .02; done
+        for _wait in $(seq 1 3000); do [[ -s "$gate" ]] && break; sleep .02; done
         helper_rc="$(<"$gate")"; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
         for candidate in "$case_root"/tsuri_title_exterior_probe.*; do [[ -d "$candidate" ]] && root="$candidate"; done
         [[ -n "$root" ]] || return 125
@@ -427,11 +500,27 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         printf 'ack-forged-sigusr1: rc=125 sidecar=0 residue=0\n'
     }
 
+    run_new_stale_gate_pid() {
+        local case_root="$fixture_root/stale-gate-pid" child expected stale_rc
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_stale-gate.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_stale-gate.
+        sleep 30 >"$case_root/out" 2>"$case_root/err" &
+        child=$!
+        title_exterior_capture_process_identity_into expected "$child" || return 125
+        set +e; title_exterior_signal_owned "$child" "${child}|stale-start" TERM; stale_rc=$?; set -e
+        [[ "$stale_rc" == 125 ]] || return 125
+        kill -0 "$child" 2>/dev/null || return 125
+        title_exterior_signal_owned "$child" "$expected" TERM
+        wait "$child" 2>/dev/null || true
+        unlink "$case_root/out"; unlink "$case_root/err"; rmdir "$case_root"
+        printf 'stale-gate-pid: rc=125 signal=0 process=0 residue=0\n'
+    }
+
     run_new_barrier_replacement() {
         local case_root marker temp anchor gate gate_file child helper_rc anchor_inode nonce replacement_inode cleanup_rc temp_inode temp_content anchor_record
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_barrier.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_barrier.
-        marker="$case_root/marker"; temp="$case_root/temp"; anchor="$temp.anchor"; gate="$case_root/gate"; gate_file="$case_root/gate-file"; : >"$gate"; : >"$gate_file"
+        marker="$case_root/marker"; temp="$case_root/temp"; anchor="$temp.anchor"; gate="$case_root/gate"; gate_file="$case_root/gate-file"; : >"$gate"; : >"$gate_file"; chmod 600 "$gate" "$gate_file"
         assert_new_case_gate_layout "$gate" "$case_root"
         assert_new_case_gate_layout "$gate_file" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$gate" \
@@ -457,7 +546,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_barrier-extra.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_barrier-extra.
         marker="$case_root/marker"; temp="$case_root/temp"; anchor="$temp.anchor"; gate="$case_root/gate"; gate_file="$case_root/gate-file"; extra="$case_root/extra"
-        : >"$gate"; : >"$gate_file"; assert_new_case_gate_layout "$gate" "$case_root"; assert_new_case_gate_layout "$gate_file" "$case_root"
+        : >"$gate"; : >"$gate_file"; chmod 600 "$gate" "$gate_file"; assert_new_case_gate_layout "$gate" "$case_root"; assert_new_case_gate_layout "$gate_file" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$gate" \
             bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$gate_file" >"$case_root/out" 2>"$case_root/err" &
         child=$!
@@ -469,11 +558,40 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         printf 'new-barrier-extra-hardlink: rc=125 temp=retained anchor=retained extra=retained residue=0\n'
     }
 
+    run_new_barrier_post_link_kill() {
+        local case_root marker temp anchor gate gate_file child helper_pid child_rc cleanup_rc
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_barrier-post-link.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_barrier-post-link.
+        marker="$case_root/marker"; temp="$case_root/temp"; anchor="$temp.anchor"; gate="$case_root/gate"; gate_file="$case_root/gate-file"
+        : >"$gate"; : >"$gate_file"; chmod 600 "$gate" "$gate_file"
+        assert_new_case_gate_layout "$gate" "$case_root"; assert_new_case_gate_layout "$gate_file" "$case_root"
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" \
+            TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" \
+            TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_BEFORE_LINKED_GATE="$gate" \
+            bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' \
+            bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$gate_file" >"$case_root/out" 2>"$case_root/err" &
+        child=$!
+        contract_wait_for_gate barrier-post-link "$child" "$gate" "$case_root" || return 125
+        helper_pid="$CONTRACT_GATE_VALUE"
+        kill -KILL "$helper_pid"; unlink "$gate"
+        set +e; wait "$child"; child_rc=$?; set -e
+        [[ "$child_rc" == 125 && -e "$marker" && -e "$temp" && -e "$anchor" ]] || return 125
+        [[ "$(stat -f '%l' "$marker")" == 2 && "$(stat -f '%l' "$temp")" == 2 ]] || return 125
+        set +e
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" \
+            bash -c 'source "$1"; title_exterior_barrier_marker_pending=1; title_exterior_barrier_marker_path="$2"; title_exterior_barrier_marker_tmp="$3"; title_exterior_barrier_marker_anchor="$4"; title_exterior_barrier_marker_anchor_inode="$5"; title_exterior_barrier_marker_nonce="$6"; title_exterior_cleanup_pending_barrier_marker' \
+            bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$temp" "$anchor" "$(stat -f '%d:%i' "$anchor")" "$(awk -F '\t' '{print $2}' "$anchor")" >/dev/null 2>"$case_root/cleanup.err"
+        cleanup_rc=$?; set -e
+        [[ "$cleanup_rc" == 0 && ! -e "$marker" && ! -e "$temp" && ! -e "$anchor" ]] || return 125
+        unlink "$gate_file"; unlink "$case_root/out"; unlink "$case_root/err"; unlink "$case_root/cleanup.err"; rmdir "$case_root"
+        printf 'new-barrier-post-link-kill: producer-rc=125 cleanup-rc=0 nlink2-to-1=1 residue=0\n'
+    }
+
     run_new_barrier_retire_signal() {
         local case_root marker temp anchor temp_gate gate gate_file child helper_pid wait_rc
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_barrier-retire.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_barrier-retire.
-        marker="$case_root/marker"; temp="$case_root/temp"; anchor="$temp.anchor"; temp_gate="$case_root/temp-gate"; gate="$case_root/retire-gate"; gate_file="$case_root/gate-file"; : >"$temp_gate"; : >"$gate"; : >"$gate_file"
+        marker="$case_root/marker"; temp="$case_root/temp"; anchor="$temp.anchor"; temp_gate="$case_root/temp-gate"; gate="$case_root/retire-gate"; gate_file="$case_root/gate-file"; : >"$temp_gate"; : >"$gate"; : >"$gate_file"; chmod 600 "$temp_gate" "$gate" "$gate_file"
         assert_new_case_gate_layout "$temp_gate" "$case_root"; assert_new_case_gate_layout "$gate" "$case_root"; assert_new_case_gate_layout "$gate_file" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$temp_gate" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_RETIRE_GATE="$gate" \
             bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$gate_file" >"$case_root/out" 2>"$case_root/err" &
@@ -524,7 +642,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         local old_parent_inode new_parent_inode old_residue
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_root-rename.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_root-rename.
-        gate="$case_root/transfer.gate"; : >"$gate"; assert_new_case_gate_layout "$gate" "$case_root"
+        gate="$case_root/transfer.gate"; : >"$gate"; chmod 600 "$gate"; assert_new_case_gate_layout "$gate" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" \
             TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" \
             TSURI_TITLE_EXTERIOR_ROOT_BEFORE_TRANSFER_GATE="$gate" TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=reserve-root \
@@ -571,7 +689,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         local case_root lock gate child helper_pid anchor="" candidate staging nonce anchor_inode replacement_inode rollback_rc
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_lock.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_lock.
-        lock="$case_root/tsuri_title_exterior_evidence_publish.lock"; gate="$case_root/gate"; : >"$gate"
+        lock="$case_root/tsuri_title_exterior_evidence_publish.lock"; gate="$case_root/gate"; : >"$gate"; chmod 600 "$gate"
         assert_new_case_gate_layout "$gate" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock" TSURI_TITLE_EXTERIOR_LOCK_AFTER_STAGING_CREATE_GATE="$gate" bash -c 'source "$1"; acquire_title_exterior_evidence_lock' bash "$ROOT/tools/title_exterior_evidence_lock.sh" >"$case_root/out" 2>"$case_root/err" &
         child=$!; for _wait in $(seq 1 600); do [[ -s "$gate" ]] && break; sleep .02; done; helper_pid="$(<"$gate")"; [[ "$helper_pid" =~ ^[0-9]+$ ]] || return 125; kill -KILL "$helper_pid"; sleep .05; kill -KILL "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; unlink "$gate"
@@ -604,6 +722,58 @@ finally:
 PY
     }
 
+    run_new_lock_success() {
+        local case_root lock mutex token nonce staging anchor record anchor_inode output rc pid returned_token lock_inode token_inode
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_lock-success.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_lock-success.
+        lock="$case_root/tsuri_title_exterior_evidence_publish.lock"; mutex="$lock.mutex"; token="$lock.owner_token"
+        nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"; staging="$case_root/.${token##*/}.$nonce.pending"; anchor="$staging.anchor"
+        printf -v record 'PENDING\t%s\t%s' "$nonce" "$(basename "$staging")"
+        title_exterior_create_durable_anchor_into anchor_inode "$anchor" "$record"
+        set +e
+        output="$(python3 "$ROOT/tools/title_exterior_atomic_publish.py" try-acquire \
+            --lock-path "$lock" --token-path "$token" --mutex-path "$mutex" \
+            --owner-pid "$$" --owner-nonce "$nonce" \
+            --staging-anchor "$anchor" --staging-anchor-identity "$anchor_inode")"
+        rc=$?
+        set -e
+        IFS=$'\t' read -r pid returned_token lock_inode token_inode extra <<<"$output"
+        [[ "$rc" == 0 && "$pid" == "$$" && "$returned_token" == "$nonce" && -z "${extra:-}" ]] || return 125
+        [[ "$lock_inode" == "$(stat -f '%d:%i' "$lock")" && "$token_inode" == "$(stat -f '%d:%i' "$token")" ]] || return 125
+        [[ -e "$lock" && -e "$token" && ! -e "$staging" && ! -e "$anchor" ]] || return 125
+        assert_mutex_unlocked "$mutex"
+        python3 "$ROOT/tools/title_exterior_atomic_publish.py" release \
+            --lock-path "$lock" --token-path "$token" --mutex-path "$mutex" \
+            --expected-pid "$pid" --expected-token "$returned_token" \
+            --expected-inode "$lock_inode" --expected-token-inode "$token_inode"
+        [[ ! -e "$lock" && ! -e "$token" && -e "$mutex" ]] || return 125
+        unlink "$mutex"; rmdir "$case_root"
+        printf 'new-lock-success: rc=0 published=retained release=0 residue=0\n'
+    }
+
+    run_new_lock_rollback_idempotent() {
+        local case_root lock mutex token anchor nonce rc
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_lock-idempotent.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_lock-idempotent.
+        lock="$case_root/tsuri_title_exterior_evidence_publish.lock"
+        mutex="$lock.mutex"
+        token="$lock.owner_token"
+        anchor="$case_root/staging.anchor"
+        nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+        set +e
+        python3 "$ROOT/tools/title_exterior_atomic_publish.py" rollback-acquire \
+            --lock-path "$lock" --token-path "$token" --mutex-path "$mutex" \
+            --owner-pid "$$" --owner-nonce "$nonce" \
+            --staging-anchor "$anchor" --staging-anchor-identity 1:1
+        rc=$?
+        set -e
+        [[ "$rc" == 0 && ! -e "$lock" && ! -e "$token" && ! -e "$anchor" && -e "$mutex" ]] || return 125
+        assert_mutex_unlocked "$mutex"
+        unlink "$mutex"
+        rmdir "$case_root"
+        printf 'new-lock-rollback-idempotent: rc=0 all-absent=1 mutex-unlocked=1 residue=0 process=0\n'
+    }
+
     run_new_lock_return75() {
         local case_root lock mutex token staging anchor nonce anchor_inode record rc
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_lock-75.XXXXXX)"
@@ -612,6 +782,7 @@ PY
         title_exterior_create_durable_anchor_into anchor_inode "$anchor" "$record"
         /usr/bin/shlock -p "$$" -f "$lock"
         set +e; python3 "$ROOT/tools/title_exterior_atomic_publish.py" try-acquire --lock-path "$lock" --token-path "$token" --mutex-path "$mutex" --owner-pid "$$" --owner-nonce "$nonce" --staging-anchor "$anchor" --staging-anchor-identity "$anchor_inode" >/dev/null 2>"$case_root/err"; rc=$?; set -e
+        title_exterior_remove_durable_anchor "$anchor" "$anchor_inode" "$record"
         assert_mutex_unlocked "$mutex"
         [[ "$rc" == 75 && -e "$lock" && ! -e "$token" && ! -e "$anchor" ]] || return 125
         unlink "$lock"; unlink "$mutex"; unlink "$case_root/err"; rmdir "$case_root"
@@ -650,10 +821,12 @@ PY
         local case_root source_path target_path manifest anchor gate child helper_rc anchor_inode nonce temp_name temp temp_identity replacement_anchor_inode replacement_temp_inode cleanup_rc
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_precreate.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_precreate.
-        source_path="$case_root/source.txt"; target_path="$case_root/target.txt"; manifest="$case_root/precreate.manifest"; anchor="$manifest.identity.anchor"; gate="$case_root/gate"; printf 'source\n' >"$source_path"; printf 'target\n' >"$target_path"; : >"$gate"
+        source_path="$case_root/source.txt"; target_path="$case_root/target.txt"; manifest="$case_root/precreate.manifest"; anchor="$manifest.identity.anchor"; gate="$case_root/gate"; printf 'source\n' >"$source_path"; printf 'target\n' >"$target_path"; : >"$gate"; chmod 600 "$gate"
         assert_new_case_gate_layout "$gate" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST="$manifest" TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE="$gate" TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=precreate TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR=/private/tmp/tsuri_title_exterior_evidence_publish.lock bash "$ROOT/tools/title_exterior_same_state_capture.sh" "$source_path" "$target_path" >"$case_root/out" 2>"$case_root/err" &
-        child=$!; for _wait in $(seq 1 200); do [[ -s "$gate" ]] && break; sleep .02; done; helper_rc="$(<"$gate")"; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
+        child=$!; for _wait in $(seq 1 600); do [[ -s "$gate" ]] && break; sleep .02; done
+        [[ -s "$gate" ]] || return 125
+        helper_rc="$(<"$gate")"; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
         anchor_inode="$(stat -f '%d:%i' "$anchor")"; nonce="$(awk -F '\t' 'NR==1 {print $2}' "$anchor")"; temp_name="$(awk -F '\t' 'NR==1 {print $3}' "$anchor")"; temp="$case_root/$temp_name"; temp_identity="$(awk -F '\t' 'NR==1 {print $4}' "$anchor")"; unlink "$anchor"; unlink "$temp"; : >"$anchor"; chmod 600 "$anchor"; : >"$temp"; chmod 600 "$temp"; replacement_anchor_inode="$(stat -f '%d:%i' "$anchor")"; replacement_temp_inode="$(stat -f '%d:%i' "$temp")"
         set +e
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=cleanup-precreate TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR=/private/tmp/tsuri_title_exterior_evidence_publish.lock bash "$ROOT/tools/title_exterior_same_state_capture.sh" "$temp_name" "$case_root" "$temp_identity" "$manifest" "" "$manifest.identity" "$anchor" "$anchor_inode" "$nonce" >/dev/null 2>"$case_root/cleanup.err"
@@ -667,7 +840,7 @@ PY
         local case_root source_path target_path manifest anchor gate child helper_rc nonce temp_name temp temp_identity cleanup_rc
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_precreate-fifo.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_precreate-fifo.
-        source_path="$case_root/source.txt"; target_path="$case_root/target.txt"; manifest="$case_root/precreate.manifest"; anchor="$manifest.identity.anchor"; gate="$case_root/gate"; printf 'source\n' >"$source_path"; printf 'target\n' >"$target_path"; : >"$gate"; assert_new_case_gate_layout "$gate" "$case_root"
+        source_path="$case_root/source.txt"; target_path="$case_root/target.txt"; manifest="$case_root/precreate.manifest"; anchor="$manifest.identity.anchor"; gate="$case_root/gate"; printf 'source\n' >"$source_path"; printf 'target\n' >"$target_path"; : >"$gate"; chmod 600 "$gate"; assert_new_case_gate_layout "$gate" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST="$manifest" TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE="$gate" TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=precreate bash "$ROOT/tools/title_exterior_same_state_capture.sh" "$source_path" "$target_path" >"$case_root/out" 2>"$case_root/err" &
         child=$!; for _wait in $(seq 1 600); do [[ -s "$gate" ]] && break; sleep .02; done; helper_rc="$(<"$gate")"; [[ "$helper_rc" =~ ^[0-9]+$ ]] || return 125; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
         temp_name="$(awk -F '\t' 'NR==1 {print $3}' "$anchor")"; temp="$case_root/$temp_name"; temp_identity="$(awk -F '\t' 'NR==1 {print $4}' "$anchor")"; unlink "$temp"; mkfifo "$temp"
@@ -681,7 +854,7 @@ PY
         local case_root source_path target_path manifest anchor gate child temp_name temp temp_identity identity_name identity_path identity_inode main_name main_path main_inode cleanup_rc
         case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_precreate-extra.XXXXXX)"
         assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_precreate-extra.
-        source_path="$case_root/source.txt"; target_path="$case_root/target.txt"; manifest="$case_root/precreate.manifest"; anchor="$manifest.identity.anchor"; gate="$case_root/gate"; printf 'source\n' >"$source_path"; printf 'target\n' >"$target_path"; : >"$gate"; assert_new_case_gate_layout "$gate" "$case_root"
+        source_path="$case_root/source.txt"; target_path="$case_root/target.txt"; manifest="$case_root/precreate.manifest"; anchor="$manifest.identity.anchor"; gate="$case_root/gate"; printf 'source\n' >"$source_path"; printf 'target\n' >"$target_path"; : >"$gate"; chmod 600 "$gate"; assert_new_case_gate_layout "$gate" "$case_root"
         env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST="$manifest" TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE="$gate" TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=precreate bash "$ROOT/tools/title_exterior_same_state_capture.sh" "$source_path" "$target_path" >"$case_root/out" 2>"$case_root/err" &
         child=$!; for _wait in $(seq 1 600); do [[ -s "$gate" ]] && break; sleep .02; done; [[ -s "$gate" && -f "$anchor" ]] || return 125; temp_name="$(awk -F '\t' 'NR==1 {print $3}' "$anchor")"; temp="$case_root/$temp_name"; temp_identity="$(awk -F '\t' 'NR==1 {print $4}' "$anchor")"; ln "$temp" "$case_root/extra"; unlink "$gate"; wait "$child" 2>/dev/null || return 125
         identity_name="$(awk -F '\t' 'NR==1 {print $8}' "$anchor")"; identity_path="$case_root/$identity_name"; identity_inode="$(awk -F '\t' 'NR==1 {print $9}' "$anchor")"; main_name="$(awk -F '\t' 'NR==1 {print $12}' "$anchor")"; main_path="$case_root/$main_name"; main_inode="$(awk -F '\t' 'NR==1 {print $13}' "$anchor")"
@@ -689,6 +862,34 @@ PY
         [[ "$cleanup_rc" == 125 && -e "$temp" && -e "$case_root/extra" && -e "$anchor" && -e "$manifest" ]] || return 125
         unlink "$case_root/extra"; unlink "$temp"; unlink "$anchor"; unlink "$main_path"; unlink "$identity_path"; unlink "$case_root/out"; unlink "$case_root/err"; unlink "$case_root/cleanup.err"; unlink "$source_path"; unlink "$target_path"; rmdir "$case_root"
         printf 'new-precreate-extra-hardlink: rc=125 temp=retained extra=retained anchor=retained residue=0\n'
+    }
+
+    run_new_precreate_complete_kill() {
+        local case_root source_path target_path manifest anchor gate child helper_pid child_rc
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_precreate-complete.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_precreate-complete.
+        source_path="$case_root/source.txt"; target_path="$case_root/target.txt"
+        manifest="$case_root/precreate.manifest"; anchor="$manifest.identity.anchor"; gate="$case_root/gate"
+        printf 'source\n' >"$source_path"; printf 'target\n' >"$target_path"; : >"$gate"; chmod 600 "$gate"
+        assert_new_case_gate_layout "$gate" "$case_root"
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" \
+            TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" \
+            TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST="$manifest" \
+            TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_COMPLETE_GATE="$gate" \
+            TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=precreate \
+            bash "$ROOT/tools/title_exterior_same_state_capture.sh" "$source_path" "$target_path" >"$case_root/out" 2>"$case_root/err" &
+        child=$!
+        for _wait in $(seq 1 3000); do [[ -s "$gate" ]] && break; sleep .02; done
+        [[ -s "$gate" ]] || return 125
+        helper_pid="$(<"$gate")"; [[ "$helper_pid" =~ ^[0-9]+$ ]] || return 125
+        kill -KILL "$helper_pid"; unlink "$gate"
+        set +e; wait "$child"; child_rc=$?; set -e
+        [[ "$child_rc" == 125 ]] || return 125
+        [[ "$(<"$target_path")" == target* ]] || return 125
+        [[ ! -e "$manifest" && ! -L "$manifest" && ! -e "$manifest.identity" && ! -L "$manifest.identity" && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
+        [[ -z "$(find "$case_root" -maxdepth 1 \( -name '.u04_same_state_stage.*' -o -name '..u04_same_state_stage.*.atomic.*' \) -print -quit)" ]] || return 125
+        unlink "$source_path"; unlink "$target_path"; unlink "$case_root/out"; unlink "$case_root/err"; rmdir "$case_root"
+        printf 'new-precreate-complete-kill: rc=125 target=unchanged complete-after-fsync=1 residue=0 process=0\n'
     }
 
     run_new_unknown_namespace() {
@@ -732,22 +933,43 @@ PY
         root-reservation-kill) run_new_root_partial_kill reservation; harness_cleanup_allowed=1; exit 0 ;;
         root-rename-after-ack) run_new_root_rename_after_ack; harness_cleanup_allowed=1; exit 0 ;;
         ack-forged-sigusr1) run_new_forged_ack_signal; harness_cleanup_allowed=1; exit 0 ;;
+        stale-gate-pid) run_new_stale_gate_pid; harness_cleanup_allowed=1; exit 0 ;;
         root-mkdir-kill) run_new_root_partial_kill mkdir; harness_cleanup_allowed=1; exit 0 ;;
         barrier-extra-hardlink) run_new_barrier_extra_hardlink; harness_cleanup_allowed=1; exit 0 ;;
+        barrier-post-link-kill) run_new_barrier_post_link_kill; harness_cleanup_allowed=1; exit 0 ;;
         barrier-replacement) run_new_barrier_replacement; harness_cleanup_allowed=1; exit 0 ;;
         barrier-retire-signal) run_new_barrier_retire_signal; harness_cleanup_allowed=1; exit 0 ;;
+        lock-success) run_new_lock_success; harness_cleanup_allowed=1; exit 0 ;;
         lock-return75) run_new_lock_return75; harness_cleanup_allowed=1; exit 0 ;;
         lock-token-existing) run_new_lock_token_existing; harness_cleanup_allowed=1; exit 0 ;;
+        lock-rollback-idempotent) run_new_lock_rollback_idempotent; harness_cleanup_allowed=1; exit 0 ;;
         lock-fifo) run_new_lock_fifo; harness_cleanup_allowed=1; exit 0 ;;
+        lock-replacement) run_new_lock_replacement; harness_cleanup_allowed=1; exit 0 ;;
         precreate-fifo) run_new_precreate_fifo; harness_cleanup_allowed=1; exit 0 ;;
         precreate-extra-hardlink) run_new_precreate_extra_hardlink; harness_cleanup_allowed=1; exit 0 ;;
+        precreate-replacement) run_new_precreate_replacement; harness_cleanup_allowed=1; exit 0 ;;
+        precreate-complete-kill) run_new_precreate_complete_kill; harness_cleanup_allowed=1; exit 0 ;;
         live-group) run_new_live_group; harness_cleanup_allowed=1; exit 0 ;;
     esac
+    run_new_forged_ack_signal
+    run_new_stale_gate_pid
+    run_new_root_partial_kill reservation
+    run_new_root_partial_kill mkdir
     run_new_root_replacement
     run_new_root_rename_after_ack
     run_new_barrier_replacement
+    run_new_barrier_extra_hardlink
+    run_new_barrier_post_link_kill
+    run_new_barrier_retire_signal
+    run_new_lock_success
+    run_new_lock_return75
+    run_new_lock_token_existing
+    run_new_lock_fifo
     run_new_lock_replacement
+    run_new_precreate_fifo
+    run_new_precreate_extra_hardlink
     run_new_precreate_replacement
+    run_new_precreate_complete_kill
     run_new_unknown_namespace
     run_new_live_group
     harness_cleanup_allowed=1
@@ -1147,6 +1369,11 @@ PY
         fi
     }
 
+	if [[ "${TSURI_ATOMIC_MUTEX_CONTRACT_ONLY:-}" == "same-state-hup" ]]; then
+		run_same_state_case same-state-hup pre HUP 129 || exit 1
+		harness_cleanup_allowed=1
+		exit 0
+	fi
 	run_same_state_case same-state-happy happy || exit 1
 	run_same_state_case same-state-hup pre HUP 129 || exit 1
 	run_same_state_case same-state-int pre INT 130 || exit 1
@@ -1865,9 +2092,26 @@ def acquire(case_root: Path) -> tuple[Path, Path, Path, tuple[str, str, str, str
     token_path = Path(f"{lock_path}.owner_token")
     mutex_path = Path(f"{lock_path}.mutex")
     owner_nonce = "0123456789abcdef0123456789abcdef"
+    staging = case_root / f".{token_path.name}.{owner_nonce}.pending"
+    anchor = Path(f"{staging}.anchor")
+    anchor_fd = os.open(anchor, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(anchor_fd, f"PENDING\t{owner_nonce}\t{staging.name}\n".encode("ascii"))
+        os.fsync(anchor_fd)
+    finally:
+        os.close(anchor_fd)
+    anchor_identity = f"{anchor.stat().st_dev}:{anchor.stat().st_ino}"
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        assert module.acquire_lock_once(lock_path, token_path, mutex_path, str(os.getppid()), owner_nonce) == 0
+        assert module.acquire_lock_once(
+            lock_path,
+            token_path,
+            mutex_path,
+            str(os.getppid()),
+            owner_nonce,
+            anchor,
+            anchor_identity,
+        ) == 0
     fields = output.getvalue().strip().split("\t")
     assert len(fields) == 4
     return lock_path, token_path, mutex_path, tuple(fields)
@@ -2127,6 +2371,15 @@ token_path = Path(f"{lock_path}.owner_token")
 mutex_path = Path(f"{lock_path}.mutex")
 owner_pid = str(os.getppid())
 owner_nonce = "0123456789abcdef0123456789abcdef"
+staging = root / f".{token_path.name}.{owner_nonce}.pending"
+anchor = Path(f"{staging}.anchor")
+anchor_fd = os.open(anchor, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+try:
+    os.write(anchor_fd, f"PENDING\t{owner_nonce}\t{staging.name}\n".encode("ascii"))
+    os.fsync(anchor_fd)
+finally:
+    os.close(anchor_fd)
+anchor_identity = f"{anchor.stat().st_dev}:{anchor.stat().st_ino}"
 original_open = module.os.open
 observed_name = "shlock-observed.lock"
 fired = False
@@ -2152,7 +2405,7 @@ def swap_before_open(path, flags, mode=0o777, *, dir_fd=None):
 module.os.open = swap_before_open
 try:
     try:
-        module.acquire_lock_once(lock_path, token_path, mutex_path, owner_pid, owner_nonce)
+        module.acquire_lock_once(lock_path, token_path, mutex_path, owner_pid, owner_nonce, anchor, anchor_identity)
     except module.LockBoundaryError:
         rc = 125
     else:
@@ -2167,6 +2420,7 @@ assert (lock_path.stat().st_dev, lock_path.stat().st_ino) != (
     (root / observed_name).stat().st_ino,
 )
 assert not token_path.exists() and not token_path.is_symlink()
+assert not anchor.exists() and not staging.exists()
 print("shlock-stat-open-swap: rc=125 replacement=retained token=absent")
 shutil.rmtree(root)
 PY

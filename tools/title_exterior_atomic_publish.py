@@ -50,7 +50,11 @@ def _valid_owner_nonce(owner_nonce: str) -> bool:
     )
 
 
-def _token_entry_from_dir(parent_fd: int, token_name: str) -> tuple[os.stat_result, str]:
+def _token_entry_from_dir(
+    parent_fd: int,
+    token_name: str,
+    expected_nlink: int = 1,
+) -> tuple[os.stat_result, str]:
     """Read and re-stat one token through the already validated parent FD."""
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -60,6 +64,7 @@ def _token_entry_from_dir(parent_fd: int, token_name: str) -> tuple[os.stat_resu
         not stat.S_ISREG(token_entry.st_mode)
         or token_entry.st_uid != os.getuid()
         or stat.S_IMODE(token_entry.st_mode) != 0o600
+        or token_entry.st_nlink != expected_nlink
     ):
         raise LockBoundaryError("evidence lock token is not an owned 0600 regular file")
     token_fd = os.open(token_name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec, dir_fd=parent_fd)
@@ -70,6 +75,8 @@ def _token_entry_from_dir(parent_fd: int, token_name: str) -> tuple[os.stat_resu
             not stat.S_ISREG(token_stat.st_mode)
             or token_stat.st_uid != os.getuid()
             or stat.S_IMODE(token_stat.st_mode) != 0o600
+            or token_stat.st_nlink != expected_nlink
+            or path_stat.st_nlink != expected_nlink
             or (token_stat.st_dev, token_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
             or (token_stat.st_dev, token_stat.st_ino) != (token_entry.st_dev, token_entry.st_ino)
         ):
@@ -334,7 +341,12 @@ def _open_stable_mutex(mutex_path: Path) -> int:
     parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
     parent_stat = os.fstat(parent_fd)
     try:
-        fd = os.open(mutex_path.name, os.O_RDWR | os.O_CREAT | nofollow | cloexec, 0o600, dir_fd=parent_fd)
+        fd = os.open(
+            mutex_path.name,
+            os.O_RDWR | os.O_CREAT | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec,
+            0o600,
+            dir_fd=parent_fd,
+        )
     except OSError as error:
         os.close(parent_fd)
         raise LockBoundaryError("evidence companion mutex could not be opened") from error
@@ -346,8 +358,10 @@ def _open_stable_mutex(mutex_path: Path) -> int:
             not stat.S_ISREG(result.st_mode)
             or result.st_uid != os.getuid()
             or stat.S_IMODE(result.st_mode) != 0o600
+            or result.st_nlink != 1
             or (current_parent.st_dev, current_parent.st_ino) != (parent_stat.st_dev, parent_stat.st_ino)
             or (path_result.st_dev, path_result.st_ino) != (result.st_dev, result.st_ino)
+            or path_result.st_nlink != 1
         ):
             raise LockBoundaryError("evidence companion mutex is not an owned regular file")
         _MUTEX_PARENT_FDS[fd] = parent_fd
@@ -473,7 +487,13 @@ def _write_staging_anchor(
     os.fsync(anchor_fd)
 
 
-def _remove_exact_entry(parent_fd: int, name: str, expected_identity: tuple[int, int], expected_uid: int | None = None) -> bool:
+def _remove_exact_entry(
+    parent_fd: int,
+    name: str,
+    expected_identity: tuple[int, int],
+    expected_uid: int | None = None,
+    expected_nlink: int | None = None,
+) -> bool:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = -1
     try:
@@ -481,9 +501,12 @@ def _remove_exact_entry(parent_fd: int, name: str, expected_identity: tuple[int,
         current = os.fstat(fd)
         path_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if (
+            not stat.S_ISREG(current.st_mode)
+            or
             (current.st_dev, current.st_ino) != expected_identity
             or (path_stat.st_dev, path_stat.st_ino) != expected_identity
             or (expected_uid is not None and current.st_uid != expected_uid)
+            or (expected_nlink is not None and (current.st_nlink != expected_nlink or path_stat.st_nlink != expected_nlink))
         ):
             return False
         os.unlink(name, dir_fd=parent_fd)
@@ -503,6 +526,7 @@ def _remove_owned_token_staging_temp(
     staging_identity: tuple[int, int] | None = None,
     staging_anchor: Path | None = None,
     anchor_identity: tuple[int, int] | None = None,
+    preserve_published_token: bool = False,
 ) -> bool:
     """Remove only the staging inode bound to its pre-created lease."""
 
@@ -569,14 +593,21 @@ def _remove_owned_token_staging_temp(
                             or os.pread(token_fd, 4096, 0).decode("utf-8").strip() != owner_nonce
                         ):
                             return False
-                        os.unlink(token_path.name, dir_fd=parent_fd)
-                        os.fsync(parent_fd)
+                        if not preserve_published_token and not _remove_exact_entry(
+                            parent_fd,
+                            token_path.name,
+                            (token_stat.st_dev, token_stat.st_ino),
+                            os.getuid(),
+                            2,
+                        ):
+                            return False
                     finally:
                         if token_fd >= 0:
                             os.close(token_fd)
                     fd_stat = os.fstat(fd)
                     path_stat = os.stat(staging_name, dir_fd=parent_fd, follow_symlinks=False)
-                    if fd_stat.st_nlink != 1 or path_stat.st_nlink != 1:
+                    expected_staging_nlink = 2 if preserve_published_token else 1
+                    if fd_stat.st_nlink != expected_staging_nlink or path_stat.st_nlink != expected_staging_nlink:
                         return False
                 elif fd_stat.st_nlink != 1:
                     return False
@@ -584,7 +615,19 @@ def _remove_owned_token_staging_temp(
                 os.close(anchor_fd)
         elif fd_stat.st_nlink != 1:
             return False
-        return _remove_exact_entry(parent_fd, staging_name, (fd_stat.st_dev, fd_stat.st_ino), os.getuid())
+        if not _remove_exact_entry(
+            parent_fd,
+            staging_name,
+            (fd_stat.st_dev, fd_stat.st_ino),
+            os.getuid(),
+            2 if preserve_published_token else 1,
+        ):
+            return False
+        if preserve_published_token:
+            token_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISREG(token_stat.st_mode) or token_stat.st_nlink != 1:
+                return False
+        return True
     except (OSError, UnicodeError):
         return False
     finally:
@@ -638,6 +681,7 @@ def acquire_lock_once(
     anchor_identity: tuple[int, int] | None = None
     lock_fd = -1
     staging_fd = -1
+    outcome = "failed"
 
     def rollback_owned_lock(lock_identity: tuple[int, int] | None) -> None:
         if not lock_created or lock_identity is None or preserve_existing_pair:
@@ -648,7 +692,17 @@ def acquire_lock_once(
             try:
                 current = os.fstat(lock_fd)
                 current_pid = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
-                if (current.st_dev, current.st_ino) != lock_identity or current_pid != owner_pid:
+                current_path = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(current.st_mode)
+                    or current.st_uid != os.getuid()
+                    or stat.S_IMODE(current.st_mode) & 0o022
+                    or current.st_nlink != 1
+                    or current_path.st_nlink != 1
+                    or (current.st_dev, current.st_ino) != lock_identity
+                    or (current_path.st_dev, current_path.st_ino) != lock_identity
+                    or current_pid != owner_pid
+                ):
                     return
             finally:
                 os.close(lock_fd)
@@ -657,19 +711,29 @@ def acquire_lock_once(
                     token_fd = os.open(token_path.name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
                     try:
                         token_stat = os.fstat(token_fd)
+                        token_path_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
                         token_value = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
                         token_is_ours = (
-                            (token_stat.st_dev, token_stat.st_ino) == token_identity
+                            stat.S_ISREG(token_stat.st_mode)
+                            and token_stat.st_uid == os.getuid()
+                            and stat.S_IMODE(token_stat.st_mode) == 0o600
+                            and token_stat.st_nlink == 1
+                            and token_path_stat.st_nlink == 1
+                            and (token_stat.st_dev, token_stat.st_ino) == token_identity
+                            and (token_path_stat.st_dev, token_path_stat.st_ino) == token_identity
                             and token_value == owner_token
                         )
                     finally:
                         os.close(token_fd)
-                    if token_is_ours:
-                        os.unlink(token_path.name, dir_fd=parent_fd)
+                    if token_is_ours and not _remove_exact_entry(
+                        parent_fd, token_path.name, token_identity, os.getuid(), 1
+                    ):
+                        return
                 except (FileNotFoundError, OSError, UnicodeError):
                     # Keep an entry whose identity can no longer be proven.
-                    pass
-            os.unlink(lock_path.name, dir_fd=parent_fd)
+                    return
+            if not _remove_exact_entry(parent_fd, lock_path.name, lock_identity, os.getuid(), 1):
+                return
         except (OSError, UnicodeError):
             # Do not unlink an identity that can no longer be proven ours.
             return
@@ -701,8 +765,16 @@ def acquire_lock_once(
             stderr=subprocess.DEVNULL,
         )
         if result.returncode != 0:
+            outcome = "contended"
             return 75
         lock_path_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(lock_path_stat.st_mode)
+            or lock_path_stat.st_uid != os.getuid()
+            or stat.S_IMODE(lock_path_stat.st_mode) & 0o022
+            or lock_path_stat.st_nlink != 1
+        ):
+            raise LockBoundaryError("evidence lock path is not an owned regular file")
         lock_identity = (lock_path_stat.st_dev, lock_path_stat.st_ino)
         lock_created = lock_before != lock_identity
         lock_fd = os.open(
@@ -717,10 +789,13 @@ def acquire_lock_once(
             if (
                 not stat.S_ISREG(lock_fd_stat.st_mode)
                 or lock_fd_stat.st_uid != os.getuid()
+                or stat.S_IMODE(lock_fd_stat.st_mode) & 0o022
+                or lock_fd_stat.st_nlink != 1
                 or (lock_fd_stat.st_dev, lock_fd_stat.st_ino) != lock_identity
                 or (lock_fd_stat.st_dev, lock_fd_stat.st_ino)
                 != (lock_path_stat_after_open.st_dev, lock_path_stat_after_open.st_ino)
                 or (lock_path_stat_after_open.st_dev, lock_path_stat_after_open.st_ino) != lock_identity
+                or lock_path_stat_after_open.st_nlink != 1
                 or lock_owner != owner_pid
             ):
                 raise LockBoundaryError("evidence lock path identity changed after shlock")
@@ -800,30 +875,41 @@ def acquire_lock_once(
             f"{token_identity[0]}:{token_identity[1]}",
         )
         os.fsync(parent_fd)
-        _token_entry_from_dir(parent_fd, token_path.name)
+        _token_entry_from_dir(parent_fd, token_path.name, expected_nlink=2)
         _wait_acquire_gate("TSURI_TITLE_EXTERIOR_LOCK_AFTER_TOKEN_GATE")
+        outcome = "linked_success"
         print(f"{owner_pid}\t{owner_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_stat.st_dev}:{token_stat.st_ino}")
         return 0
     except (OSError, subprocess.SubprocessError) as error:
+        outcome = "failed"
         rollback_owned_lock(lock_identity if lock_created else None)
         raise LockBoundaryError(f"evidence lock acquisition failed: {error}") from error
     except LockBoundaryError:
+        outcome = "failed"
         rollback_owned_lock(lock_identity if lock_created else None)
         raise
     finally:
         primary_active = sys.exc_info()[0] is not None
         cleanup_error: Exception | None = None
         try:
-            if parent_fd >= 0 and temp_name and not _remove_owned_token_staging_temp(
-                parent_fd, token_path, owner_nonce, staging_identity, staging_anchor, anchor_identity
-            ):
-                cleanup_error = LockBoundaryError("staging cleanup identity is no longer provable")
-            if cleanup_error is None and parent_fd >= 0 and staging_anchor is not None and anchor_identity is not None and not _remove_exact_entry(
-                parent_fd, staging_anchor.name, anchor_identity, os.getuid()
-            ):
-                cleanup_error = LockBoundaryError("staging lease cleanup identity is no longer provable")
-        except Exception as error:
-            cleanup_error = error
+            if outcome in {"failed", "linked_success"}:
+                try:
+                    if parent_fd >= 0 and temp_name and not _remove_owned_token_staging_temp(
+                        parent_fd,
+                        token_path,
+                        owner_nonce,
+                        staging_identity,
+                        staging_anchor,
+                        anchor_identity,
+                        preserve_published_token=outcome == "linked_success",
+                    ):
+                        cleanup_error = LockBoundaryError("staging cleanup identity is no longer provable")
+                    if cleanup_error is None and parent_fd >= 0 and staging_anchor is not None and anchor_identity is not None and not _remove_exact_entry(
+                        parent_fd, staging_anchor.name, anchor_identity, os.getuid(), 1
+                    ):
+                        cleanup_error = LockBoundaryError("staging lease cleanup identity is no longer provable")
+                except Exception as error:
+                    cleanup_error = error
         finally:
             if parent_fd >= 0:
                 os.close(parent_fd)
@@ -875,6 +961,21 @@ def rollback_acquired_lock(
                 anchor_identity = tuple(int(part) for part in staging_anchor_identity.split(":", 1))
             except (ValueError, TypeError):
                 return False
+        staging_name = f".{token_path.name}.{owner_nonce}.pending"
+        missing = True
+        for entry_name in (lock_path.name, token_path.name, staging_name, staging_anchor.name):
+            try:
+                os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                missing = False
+                break
+            else:
+                missing = False
+                break
+        if missing:
+            return True
         if not _remove_owned_token_staging_temp(parent_fd, token_path, owner_nonce, None, staging_anchor, anchor_identity):
             return False
         try:
@@ -892,10 +993,20 @@ def rollback_acquired_lock(
                 return False
             if (
                 token_value != owner_nonce
+                or not stat.S_ISREG(token_path_stat.st_mode)
+                or token_path_stat.st_uid != os.getuid()
+                or stat.S_IMODE(token_path_stat.st_mode) != 0o600
                 or token_path_stat.st_nlink != 1
             ):
                 return False
-            os.unlink(token_path.name, dir_fd=parent_fd)
+            if not _remove_exact_entry(
+                parent_fd,
+                token_path.name,
+                (token_path_stat.st_dev, token_path_stat.st_ino),
+                os.getuid(),
+                1,
+            ):
+                return False
             os.fsync(parent_fd)
             if staging_anchor is not None and anchor_identity is not None and not _remove_exact_entry(
                 parent_fd, staging_anchor.name, anchor_identity, os.getuid()
@@ -913,6 +1024,8 @@ def rollback_acquired_lock(
         if (
             not stat.S_ISREG(lock_fd_stat.st_mode)
             or lock_fd_stat.st_uid != os.getuid()
+            or stat.S_IMODE(lock_fd_stat.st_mode) & 0o022
+            or lock_fd_stat.st_nlink != 1
             or (lock_fd_stat.st_dev, lock_fd_stat.st_ino) != (lock_path_stat.st_dev, lock_path_stat.st_ino)
         ):
             return False
@@ -955,7 +1068,14 @@ def rollback_acquired_lock(
                 return False
 
         if token_path_stat is not None:
-            os.unlink(token_path.name, dir_fd=parent_fd)
+            if not _remove_exact_entry(
+                parent_fd,
+                token_path.name,
+                (token_path_stat.st_dev, token_path_stat.st_ino),
+                os.getuid(),
+                1,
+            ):
+                return False
         final_lock_path_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
         final_lock_owner = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
         if (final_lock_path_stat.st_dev, final_lock_path_stat.st_ino) != (
@@ -963,7 +1083,14 @@ def rollback_acquired_lock(
             lock_fd_stat.st_ino,
         ) or final_lock_owner != owner_pid:
             return False
-        os.unlink(lock_path.name, dir_fd=parent_fd)
+        if not _remove_exact_entry(
+            parent_fd,
+            lock_path.name,
+            (lock_fd_stat.st_dev, lock_fd_stat.st_ino),
+            os.getuid(),
+            1,
+        ):
+            return False
         if staging_anchor is not None and anchor_identity is not None and not _remove_exact_entry(
             parent_fd, staging_anchor.name, anchor_identity, os.getuid()
         ):

@@ -60,6 +60,7 @@ stage_precreate_assignment_marker="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ASSIGN
 stage_precreate_assignment_gate="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ASSIGNMENT_GATE:-}"
 stage_precreate_temp_gate="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE:-}"
 stage_precreate_manifest_gate="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE:-}"
+stage_precreate_complete_gate="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_COMPLETE_GATE:-}"
 stage_after_capture_marker="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_MARKER:-}"
 stage_after_capture_gate="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_CAPTURE_GATE:-}"
 stage_manifest_marker="${TSURI_TITLE_EXTERIOR_STAGE_AFTER_MANIFEST_MARKER:-}"
@@ -605,6 +606,7 @@ validate_pause_path marker "$stage_precreate_assignment_marker"
 validate_pause_path gate "$stage_precreate_assignment_gate"
 validate_pause_path gate "$stage_precreate_temp_gate"
 validate_pause_path gate "$stage_precreate_manifest_gate"
+validate_pause_path gate "$stage_precreate_complete_gate"
 validate_pause_path marker "$stage_after_capture_marker"
 validate_pause_path gate "$stage_after_capture_gate"
 validate_pause_path marker "$stage_manifest_marker"
@@ -635,7 +637,9 @@ reserve_owned_directory() {
 	printf -v "${destination}_nonce" '%s' "$nonce"
 	local anchor_record
 	printf -v anchor_record 'PENDING\t%s\t%s' "$nonce" "$(basename "$candidate")"
-	title_exterior_create_durable_anchor_into anchor_inode "$anchor" "$anchor_record" "$candidate" "$reservation" "${destination}_inode" || return 125
+	if ! title_exterior_create_durable_anchor_into anchor_inode "$anchor" "$anchor_record" "$candidate" "$reservation" "${destination}_inode"; then
+		return 125
+	fi
 	printf -v "${destination}_anchor_inode" '%s' "$anchor_inode"
 	parent_destination="anchor_inode_parent_inode"
 	candidate_parent_inode="${!parent_destination}"
@@ -1852,6 +1856,7 @@ try:
     os.write(anchor_fd, f"COMPLETE\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1\t{identity_manifest_name}\t{identity(identity_stat)}\t0600\t1\t{manifest_name}\t{manifest_identity}\t0600\t1".encode("ascii"))
     os.fsync(anchor_fd)
     os.fsync(manifest_parent_fd)
+    wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_COMPLETE_GATE")
     print(f"{temp_identity}\t{manifest_identity}")
     success = True
 finally:
@@ -1893,6 +1898,7 @@ PY
 		if recover_stage_pending_identity "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path"; then
 			temp_identity="$pending_stage_temp_inode"
 			manifest_identity="$pending_stage_temp_manifest_inode"
+			cleanup_stage_temp_manifest || return 125
 		fi
 		echo "same-state precreate helper failed before parent identity assignment: rc=$precreate_status" >&2
 		return 125
@@ -2272,6 +2278,9 @@ def _assert_hook_entry(
         not stat.S_ISREG(fd_stat.st_mode)
         or fd_stat.st_uid != os.getuid()
         or stat.S_IMODE(fd_stat.st_mode) != expected_mode
+        or fd_stat.st_nlink != 1
+        or not stat.S_ISREG(path_stat.st_mode)
+        or path_stat.st_nlink != 1
         or (fd_stat.st_dev, fd_stat.st_ino) != (expected.st_dev, expected.st_ino)
         or (path_stat.st_dev, path_stat.st_ino) != (expected.st_dev, expected.st_ino)
         or stat.S_IMODE(path_stat.st_mode) != expected_mode
@@ -2288,16 +2297,20 @@ def _write_stage_manifest(
     temp_nlink: int,
 ) -> None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
     fd = -1
     try:
-        fd = os.open(path, os.O_WRONLY | nofollow | cloexec)
+        fd = os.open(path, os.O_WRONLY | nofollow | nonblock | cloexec)
         fd_stat = os.fstat(fd)
         path_stat = os.stat(path, follow_symlinks=False)
         if (
             not stat.S_ISREG(fd_stat.st_mode)
             or fd_stat.st_uid != os.getuid()
             or stat.S_IMODE(fd_stat.st_mode) != 0o600
+            or fd_stat.st_nlink != 1
+            or not stat.S_ISREG(path_stat.st_mode)
+            or path_stat.st_nlink != 1
             or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
             or f"{fd_stat.st_dev}:{fd_stat.st_ino}" != expected_identity
         ):
@@ -2421,6 +2434,7 @@ def main() -> int:
     after_capture_ready = Path(after_capture_ready_name) if after_capture_ready_name else None
     module = _load_helper(helper_path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
     source_parent_fd = -1
     source_fd = -1
@@ -2444,6 +2458,8 @@ def main() -> int:
             not stat.S_ISREG(source_stat.st_mode)
             or source_stat.st_uid != os.getuid()
             or source_mode & 0o022
+            or source_stat.st_nlink != 1
+            or source_path_stat.st_nlink != 1
             or (source_stat.st_dev, source_stat.st_ino)
             != (source_path_stat.st_dev, source_path_stat.st_ino)
         ):
@@ -2468,7 +2484,7 @@ def main() -> int:
             raise RuntimeError("same-state evidence staging temp identity is invalid")
         temp_fd = os.open(
             stage_temp_name,
-            os.O_WRONLY | nofollow | cloexec,
+            os.O_WRONLY | nofollow | nonblock | cloexec,
             dir_fd=evidence_fd,
         )
         temp_name = stage_temp_name

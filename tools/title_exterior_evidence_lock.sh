@@ -55,7 +55,7 @@ title_exterior_is_owned_fixture_worktree() {
 
 title_exterior_create_durable_anchor_into() {
 	local destination="$1" anchor="$2" record="$3" root_path="${4:-}" root_reservation="${5:-}" root_destination="${6:-}" uid supervisor_pid ready_path ack_path ack_nonce ack_inode parent_inode
-	local ready_inode supervisor_status wait_try root_binding=""
+	local ready_inode verified_anchor_inode supervisor_status wait_try root_binding=""
 	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
 	[[ -n "$anchor" && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
 	uid="$(id -u)" || return 125
@@ -534,7 +534,55 @@ PY
 		fi
 		root_binding="$root_value"
 	fi
-	printf -v "$destination" '%s' "$ready_inode"
+	verified_anchor_inode="$(python3 - "$anchor" "$(id -u)" "$record" "$root_path" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+uid = int(sys.argv[2])
+expected_record = sys.argv[3]
+root_name = Path(sys.argv[4]).name if sys.argv[4] else ""
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+parent_fd = os.open(path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+fd = -1
+try:
+    fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    value = os.fstat(fd)
+    path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(value.st_mode) or value.st_uid != uid
+            or stat.S_IMODE(value.st_mode) != 0o600 or value.st_nlink != 1
+            or path_value.st_nlink != 1
+            or (value.st_dev, value.st_ino) != (path_value.st_dev, path_value.st_ino)):
+        raise SystemExit(125)
+    content = os.pread(fd, 4096, 0).decode("ascii").rstrip("\n")
+    if root_name:
+        fields = content.split("\t")
+        expected_fields = expected_record.split("\t")
+        if (len(fields) < 3 or fields[1] != expected_fields[1]
+                or fields[2] != root_name
+                or fields[0] not in {"RESERVED", "ROOT", "READY", "TRANSFERRED"}):
+            raise SystemExit(125)
+    elif content != expected_record:
+        raise SystemExit(125)
+    print(f"{value.st_dev}:{value.st_ino}")
+finally:
+    if fd >= 0:
+        os.close(fd)
+    os.close(parent_fd)
+PY
+	)" || {
+		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
+		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
+		return 125
+	}
+	[[ "$verified_anchor_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	printf -v "$destination" '%s' "$verified_anchor_inode"
 	local ack_gate="${TSURI_TITLE_EXTERIOR_ACK_BEFORE_CREATE_GATE:-}"
 	if [[ -n "$ack_gate" ]]; then
 		if [[ ! -f "$ack_gate" || -L "$ack_gate" ]]; then
@@ -548,7 +596,7 @@ PY
 			sleep 0.01
 		done
 	fi
-	title_exterior_create_ack_sidecar_into ack_inode "$ack_path" "$ack_nonce" "$ready_inode" "$root_binding" || {
+	title_exterior_create_ack_sidecar_into ack_inode "$ack_path" "$ack_nonce" "$verified_anchor_inode" "$root_binding" || {
 		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
 		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
@@ -557,14 +605,14 @@ PY
 	title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" USR1 || {
 		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
 		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
-			title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$ready_inode" "$root_binding" || true
+			title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$verified_anchor_inode" "$root_binding" || true
 			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
 	}
 	title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 	supervisor_status="$TITLE_EXTERIOR_WAIT_STATUS"
 	if [[ "$supervisor_status" != "0" ]]; then
-			title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$ready_inode" "$root_binding" || true
+			title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$verified_anchor_inode" "$root_binding" || true
 			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
 	fi
@@ -581,6 +629,7 @@ import os
 import re
 import stat
 import sys
+import time
 from pathlib import Path
 
 path = Path(sys.argv[1])
@@ -638,31 +687,87 @@ title_exterior_capture_process_identity_into() {
 	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
 	output="$(ps -o ppid= -o lstart= -p "$pid" 2>/dev/null | awk '{$1=$1; print}')" || return 125
 	[[ -n "$output" && "$output" != *$'\n'* ]] || return 125
+	[[ "$output" =~ ^[0-9]+[[:space:]][^[:space:]].*$ ]] || return 125
 	printf -v "$destination" '%s|%s' "$pid" "$output"
+}
+
+title_exterior_parse_expected_process_identity() {
+	local pid="$1" expected="$2"
+	[[ "$expected" =~ ^([0-9]+)\|([0-9]+)[[:space:]]([^[:space:]].*)$ ]] || return 1
+	[[ "${BASH_REMATCH[1]}" == "$pid" ]] || return 1
+	TITLE_EXTERIOR_EXPECTED_PPID="${BASH_REMATCH[2]}"
+	TITLE_EXTERIOR_EXPECTED_START="${BASH_REMATCH[3]}"
+}
+
+title_exterior_capture_process_snapshot_into() {
+	local destination="$1" pid="$2" output
+	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
+	output="$(ps -o pid= -o stat= -o ppid= -o lstart= -p "$pid" 2>/dev/null | awk '
+		NF {
+			pid=$1
+			state=$2
+			ppid=$3
+			$1=""
+			$2=""
+			$3=""
+			sub(/^[[:space:]]+/, "", $0)
+			gsub(/[[:space:]]+/, " ", $0)
+			print pid "|" state "|" ppid " " $0
+			exit
+		}
+	')" || return 125
+	[[ -n "$output" && "$output" != *$'\n'* ]] || return 125
+	printf -v "$destination" '%s' "$output"
+}
+
+title_exterior_parse_process_snapshot() {
+	local snapshot="$1"
+	[[ "$snapshot" =~ ^([0-9]+)\|([^|[:space:]]+)\|([0-9]+)[[:space:]]([^[:space:]].*)$ ]] || return 1
+	TITLE_EXTERIOR_OBSERVED_PID="${BASH_REMATCH[1]}"
+	TITLE_EXTERIOR_OBSERVED_STATE="${BASH_REMATCH[2]}"
+	TITLE_EXTERIOR_OBSERVED_PPID="${BASH_REMATCH[3]}"
+	TITLE_EXTERIOR_OBSERVED_START="${BASH_REMATCH[4]}"
 }
 
 title_exterior_process_identity_matches() {
 	local pid="$1" expected="$2" observed
+	title_exterior_parse_expected_process_identity "$pid" "$expected" || return 1
 	[[ "$expected" == "$pid|"* ]] || return 1
 	title_exterior_capture_process_identity_into observed "$pid" || return 1
 	[[ "$observed" == "$expected" ]]
 }
 
 title_exterior_classify_process() {
-	local pid="$1" expected="$2" process_state
-	TITLE_EXTERIOR_PROCESS_CLASS="mismatch"
+	local pid="$1" expected="$2" first_kill0=1 snapshot=""
+	TITLE_EXTERIOR_PROCESS_CLASS="unknown"
+	if ! title_exterior_parse_expected_process_identity "$pid" "$expected"; then
+		TITLE_EXTERIOR_PROCESS_CLASS="mismatch"
+		return 0
+	fi
 	if ! kill -0 "$pid" 2>/dev/null; then
+		first_kill0=0
+	fi
+	if title_exterior_capture_process_snapshot_into snapshot "$pid"; then
+		if ! title_exterior_parse_process_snapshot "$snapshot"; then
+			TITLE_EXTERIOR_PROCESS_CLASS="mismatch"
+			return 0
+		fi
+		if [[ "$TITLE_EXTERIOR_OBSERVED_PID" != "$pid" \
+			|| "$TITLE_EXTERIOR_OBSERVED_PPID" != "$TITLE_EXTERIOR_EXPECTED_PPID" \
+			|| "$TITLE_EXTERIOR_OBSERVED_START" != "$TITLE_EXTERIOR_EXPECTED_START" ]]; then
+			TITLE_EXTERIOR_PROCESS_CLASS="mismatch"
+			return 0
+		fi
+		if [[ "$TITLE_EXTERIOR_OBSERVED_STATE" == Z* ]]; then
+			TITLE_EXTERIOR_PROCESS_CLASS="zombie"
+		elif [[ "$first_kill0" == "1" ]] && kill -0 "$pid" 2>/dev/null; then
+			TITLE_EXTERIOR_PROCESS_CLASS="live"
+		fi
+		return 0
+	fi
+	if [[ "$first_kill0" == "0" ]] && ! kill -0 "$pid" 2>/dev/null; then
 		TITLE_EXTERIOR_PROCESS_CLASS="gone"
-		return 0
-	fi
-	if ! title_exterior_process_identity_matches "$pid" "$expected"; then
-		return 0
-	fi
-	process_state="$(ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print $1; exit}' || true)"
-	if [[ "$process_state" == Z* ]]; then
-		TITLE_EXTERIOR_PROCESS_CLASS="zombie"
-	else
-		TITLE_EXTERIOR_PROCESS_CLASS="live"
 	fi
 }
 
@@ -688,9 +793,11 @@ title_exterior_wait_bounded() {
 				return 0
 				;;
 			mismatch) return 0 ;;
+			unknown) ;;
 		esac
 		sleep 0.01
 	done
+	[[ "$TITLE_EXTERIOR_PROCESS_CLASS" == "live" ]] || return 0
 	if ! title_exterior_signal_owned "$pid" "$expected" TERM; then
 		return 0
 	fi
@@ -706,9 +813,11 @@ title_exterior_wait_bounded() {
 				return 0
 				;;
 			mismatch) return 0 ;;
+			unknown) ;;
 		esac
 		sleep 0.01
 	done
+	[[ "$TITLE_EXTERIOR_PROCESS_CLASS" == "live" ]] || return 0
 	if ! title_exterior_signal_owned "$pid" "$expected" KILL; then
 		return 0
 	fi
@@ -724,6 +833,7 @@ title_exterior_wait_bounded() {
 				return 0
 				;;
 			mismatch) return 0 ;;
+			unknown) ;;
 		esac
 		sleep 0.01
 	done
@@ -813,6 +923,7 @@ title_exterior_remove_ack_sidecar() {
 	[[ ! -e "$ack_path" && ! -L "$ack_path" ]] && return 0
 python3 - "$ack_path" "$expected_inode" "$nonce" "$binding_inode" "$(id -u)" "$root_binding" <<'PY'
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -1092,7 +1203,7 @@ try:
                     raise SystemExit(125)
                 temp_stat = os.fstat(temp_fd)
                 temp_path = os.stat(Path(temp).name, dir_fd=parent_fd, follow_symlinks=False)
-                content = os.pread(temp_fd, 4096).decode("ascii").rstrip("\n")
+                content = os.pread(temp_fd, 4096, 0).decode("ascii").rstrip("\n")
                 if (not stat.S_ISREG(temp_stat.st_mode) or temp_stat.st_uid != uid
                         or stat.S_IMODE(temp_stat.st_mode) != 0o600 or temp_stat.st_nlink != 1
                         or temp_path.st_nlink != 1
@@ -1121,6 +1232,20 @@ try:
     expected_content = fields[4]
     if fields[5] != str(uid) or fields[6] not in {"1", "2"}:
         raise SystemExit(125)
+    marker_present = False
+    if marker:
+        try:
+            os.stat(Path(marker).name, dir_fd=parent_fd, follow_symlinks=False)
+            marker_present = True
+        except FileNotFoundError:
+            marker_present = False
+    if fields[0] == "LINKED" and not marker:
+        # Normal retirement deliberately omits the published marker path: the
+        # marker is retained, while this FD-bound pass retires only temp (nlink2)
+        # and the lease.  Recovery paths pass marker and must verify it exactly.
+        marker_present = True
+    elif fields[0] == "LINKED" and not marker_present:
+        raise SystemExit(125)
     entries = (temp, marker) if fields[0] == "LINKED" else (marker, temp)
     removed = 0
     for entry in entries:
@@ -1132,9 +1257,12 @@ try:
             fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
             value = os.fstat(fd)
             path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-            expected_nlink = int(fields[6]) - removed
-            if fields[0] == "READY" and temp and removed == 0:
-                expected_nlink = 2
+            if fields[0] == "LINKED":
+                expected_nlink = 2 if removed == 0 else 1
+            elif marker_present:
+                expected_nlink = 2 if removed == 0 else 1
+            else:
+                expected_nlink = 1
             if ((value.st_dev, value.st_ino) != expected_entry or (path_value.st_dev, path_value.st_ino) != expected_entry
                     or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or value.st_nlink != expected_nlink
                     or path_value.st_nlink != expected_nlink):
@@ -1145,10 +1273,17 @@ try:
             os.unlink(path.name, dir_fd=parent_fd)
             removed += 1
         except FileNotFoundError:
-            pass
+            if fields[0] == "LINKED":
+                raise SystemExit(125)
         finally:
             if fd >= 0:
                 os.close(fd)
+    anchor_now = os.fstat(anchor_fd)
+    anchor_path_now = os.stat(anchor_path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if ((anchor_now.st_dev, anchor_now.st_ino) != expected_anchor
+            or (anchor_path_now.st_dev, anchor_path_now.st_ino) != expected_anchor
+            or anchor_now.st_nlink != 1 or anchor_path_now.st_nlink != 1):
+        raise SystemExit(125)
     os.unlink(anchor_path.name, dir_fd=parent_fd)
     os.fsync(parent_fd)
 finally:
@@ -1272,8 +1407,10 @@ title_exterior_bind_barrier_linked() {
 	local anchor="$1" anchor_inode="$2" nonce="$3" temp="$4" marker="$5" output
 	output="$(python3 - "$anchor" "$anchor_inode" "$nonce" "$temp" "$marker" "$(id -u)" <<'PY'
 import os
+import re
 import stat
 import sys
+import time
 from pathlib import Path
 
 anchor, expected_anchor, nonce, temp, marker, uid_text = sys.argv[1:]
@@ -1317,6 +1454,27 @@ try:
             or temp_stat.st_nlink != 2 or marker_stat.st_nlink != 2
             or temp_path.st_nlink != 2 or marker_path.st_nlink != 2):
         raise SystemExit(125)
+    gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_BEFORE_LINKED_GATE", "")
+    if gate_name:
+        gate = Path(gate_name)
+        if gate.parent != parent or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name):
+            raise SystemExit(125)
+        gate_fd = os.open(gate.name, os.O_RDWR | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        try:
+            gate_stat = os.fstat(gate_fd)
+            gate_path = os.stat(gate.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(gate_stat.st_mode) or gate_stat.st_uid != uid
+                    or stat.S_IMODE(gate_stat.st_mode) != 0o600 or gate_stat.st_nlink != 1
+                    or gate_path.st_nlink != 1
+                    or (gate_stat.st_dev, gate_stat.st_ino) != (gate_path.st_dev, gate_path.st_ino)):
+                raise SystemExit(125)
+            os.ftruncate(gate_fd, 0)
+            os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
+            os.fsync(gate_fd)
+        finally:
+            os.close(gate_fd)
+        while gate.exists() or gate.is_symlink():
+            time.sleep(0.05)
     os.ftruncate(anchor_fd, 0)
     os.lseek(anchor_fd, 0, os.SEEK_SET)
     os.write(anchor_fd, f"LINKED\t{nonce}\t{Path(temp).name}\t{identity[0]}:{identity[1]}\t{fields[4]}\t{uid}\t2".encode("ascii"))
