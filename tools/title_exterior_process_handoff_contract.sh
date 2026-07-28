@@ -53,7 +53,7 @@ run_runner() {
         TSURI_HANDOFF_EXPECTED="$handoff_expected" \
         python3 "$ROOT/tools/export_command_runner.py" run \
         --timeout-seconds 3 --term-grace-seconds 0.5 --log "$log_path" -- \
-        python3 -c 'import json, os, pathlib, subprocess, time; pid=os.getpid(); expected={"pid":pid,"pgid":os.getpgid(pid),"start":subprocess.check_output(["ps","-o","lstart=","-p",str(pid)],text=True).strip(),"command":subprocess.check_output(["ps","-o","command=","-p",str(pid)],text=True).strip()}; pathlib.Path(os.environ["TSURI_HANDOFF_EXPECTED"]).write_text(json.dumps(expected, sort_keys=True)+chr(10)); time.sleep(0.5)'
+        python3 -c 'import json, os, pathlib, subprocess; pid=os.getpid(); expected={"pid":pid,"pgid":os.getpgid(pid),"start":subprocess.check_output(["ps","-o","lstart=","-p",str(pid)],text=True).strip(),"command":subprocess.check_output(["ps","-o","command=","-p",str(pid)],text=True).strip()}; pathlib.Path(os.environ["TSURI_HANDOFF_EXPECTED"]).write_text(json.dumps(expected, sort_keys=True)+chr(10))'
     runner_status=$?
     set -e
     return "$runner_status"
