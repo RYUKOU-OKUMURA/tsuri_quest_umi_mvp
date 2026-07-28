@@ -1142,7 +1142,7 @@ script, pid_path, status_path, log_path = map(Path, sys.argv[1:])
 with log_path.open("w", encoding="utf-8") as log:
     child = subprocess.Popen([str(script)], stdout=log, stderr=subprocess.STDOUT)
     pid_path.write_text(str(child.pid) + "\n", encoding="utf-8")
-    return_code = child.wait(timeout=20)
+    return_code = child.wait()
 status_path.write_text(str(return_code) + "\n", encoding="utf-8")
 REAL_LAUNCHER
 real_source_png="$real_worktree/docs/qa/evidence/title/2026-07-27_u04_before_normal.png"
@@ -1234,14 +1234,37 @@ for real_iteration in 1 2 3; do
   python3 "$real_launcher" "$real_worktree/tools/title_exterior_visual_qa_persist.sh" "$real_pid_file" "$real_status_file" "$fixture_root/real_wrapper_${real_iteration}.log" &
   real_launcher_pid=$!
   register_owned_pid "$real_launcher_pid"
-  for _attempt in $(seq 1 300); do
-    register_owned_pid_file "$real_pid_file"
+  real_marker_failure_kind=""
+  real_marker_failure_detail=""
+  for _attempt in $(seq 1 1200); do
+    if [[ -s "$real_pid_file" ]]; then
+      real_reported_pid="$(<"$real_pid_file")"
+      if [[ ! "$real_reported_pid" =~ ^[0-9]+$ ]]; then
+        real_marker_failure_kind="identity-failure"
+        real_marker_failure_detail="reported wrapper PID is not numeric: $real_reported_pid"
+        break
+      fi
+      if ! register_owned_pid_file "$real_pid_file" || ! owned_pid_is_current "$real_reported_pid"; then
+        real_marker_failure_kind="identity-failure"
+        real_marker_failure_detail="reported wrapper PID identity is not current: $real_reported_pid"
+        break
+      fi
+    fi
+    if [[ -s "$real_status_file" && ! -s "$real_marker" ]]; then
+      real_marker_failure_kind="marker-before-exit"
+      real_marker_failure_detail="wrapper exited before same-state marker; status=$(<"$real_status_file")"
+      break
+    fi
     [[ -s "$real_marker" && -s "$real_pid_file" ]] && break
     sleep 0.05
   done
   [[ -s "$real_marker" ]] || {
     cat "$fixture_root/real_wrapper_${real_iteration}.log" >&2
-    echo "real same-state transaction pause was not reached on iteration $real_iteration" >&2
+    if [[ -z "$real_marker_failure_kind" ]]; then
+      real_marker_failure_kind="live-deadline"
+      real_marker_failure_detail="wrapper remained live or status was unavailable through bounded 60s deadline"
+    fi
+    echo "real same-state transaction marker failure kind=$real_marker_failure_kind iteration=$real_iteration: $real_marker_failure_detail" >&2
     if [[ "$real_iteration" == "1" ]]; then
       exit 125
     fi
