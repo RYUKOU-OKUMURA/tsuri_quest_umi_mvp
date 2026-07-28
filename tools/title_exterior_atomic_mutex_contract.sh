@@ -742,7 +742,7 @@ import sys
 
 path = sys.argv[1]
 nofollow = getattr(os, "O_NOFOLLOW", 0)
-fd = os.open(path, os.O_RDONLY | nofollow)
+fd = os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
 try:
     fd_stat = os.fstat(fd)
     path_stat = os.stat(path, follow_symlinks=False)

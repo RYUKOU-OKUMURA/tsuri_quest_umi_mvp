@@ -204,7 +204,7 @@ def _wait_acquire_gate(env_name: str) -> None:
     parent_fd = -1
     gate_fd = -1
     try:
-        parent_fd = os.open(fixture_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+        parent_fd = os.open(fixture_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
         gate_fd = os.open(gate.name, os.O_RDWR | nofollow, dir_fd=parent_fd)
         gate_stat = os.fstat(gate_fd)
         path_stat = os.stat(gate.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -329,7 +329,7 @@ def _open_stable_mutex(mutex_path: Path) -> int:
         raise LockBoundaryError("evidence mutex parent is not physical")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
-    parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec)
+    parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
     parent_stat = os.fstat(parent_fd)
     try:
         fd = os.open(mutex_path.name, os.O_RDWR | os.O_CREAT | nofollow | cloexec, 0o600, dir_fd=parent_fd)
@@ -509,7 +509,7 @@ def _remove_owned_token_staging_temp(
     fd = -1
     try:
         try:
-            fd = os.open(staging_name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
+            fd = os.open(staging_name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
         except FileNotFoundError:
             if staging_anchor is not None:
                 anchor_fd = _open_owned_staging_anchor(
@@ -608,7 +608,7 @@ def acquire_lock_once(
                 os.close(lock_fd)
             if token_created and token_identity is not None:
                 try:
-                    token_fd = os.open(token_path.name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
+                    token_fd = os.open(token_path.name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
                     try:
                         token_stat = os.fstat(token_fd)
                         token_value = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
@@ -969,7 +969,7 @@ def _same_identity(
     token_fd = -1
     try:
         lock_stat = os.fstat(lock_fd)
-        token_fd = os.open(token_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        token_fd = os.open(token_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         token_stat = os.fstat(token_fd)
         if (
             not stat.S_ISREG(token_stat.st_mode)
@@ -1110,7 +1110,7 @@ def atomic_replace(
         lock_fd = -1
         try:
             try:
-                lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
+                lock_fd = os.open(lock_path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
             except OSError as error:
                 raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -1517,7 +1517,7 @@ def release_lock(
     lock_fd = -1
     try:
         try:
-            lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
+            lock_fd = os.open(lock_path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         except OSError:
             return False
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -1531,7 +1531,7 @@ def release_lock(
             expected_token_inode,
         )
         parent = lock_path.parent
-        parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+        parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
             os.unlink(token_path.name, dir_fd=parent_fd)
             os.unlink(lock_path.name, dir_fd=parent_fd)

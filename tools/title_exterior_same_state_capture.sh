@@ -377,10 +377,10 @@ from pathlib import Path
 
 path = Path(sys.argv[1])
 uid = int(sys.argv[2])
-parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
 fd = -1
 try:
-    fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=parent_fd)
+    fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=parent_fd)
     fd_stat = os.fstat(fd)
     path_stat = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
     if (not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_uid != uid
@@ -597,6 +597,7 @@ validate_pause_path marker "$resource_root_marker"
 validate_pause_path gate "$resource_root_gate"
 reserve_owned_directory() {
 	local destination="$1" prefix="$2" candidate reservation anchor nonce anchor_inode candidate_inode
+	local root_ready_path root_helper_pid root_ready_state root_ready_inode root_helper_status wait_try
 	while :; do
 		candidate="$prefix.$$.$RANDOM"
 		[[ ! -e "$candidate" && ! -L "$candidate" ]] && break
@@ -613,10 +614,12 @@ reserve_owned_directory() {
 	printf -v anchor_record 'PENDING\t%s\t%s' "$nonce" "$(basename "$candidate")"
 	title_exterior_create_durable_anchor_into anchor_inode "$anchor" "$anchor_record" || return 125
 	printf -v "${destination}_anchor_inode" '%s' "$anchor_inode"
-	set +e
-	candidate_inode="$(TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="${TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE:-}" python3 - "$candidate" "$reservation" "$anchor" "$nonce" "$(id -u)" <<'PY'
+	root_ready_path="${candidate}.supervisor.$$.$RANDOM"
+	[[ ! -e "$root_ready_path" && ! -L "$root_ready_path" ]] || return 125
+	TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="${TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE:-}" python3 - "$candidate" "$reservation" "$anchor" "$nonce" "$(id -u)" "$root_ready_path" "$$" <<'PY' &
 import os
 import re
+import signal
 import stat
 import sys
 import time
@@ -627,19 +630,41 @@ reservation = Path(sys.argv[2])
 anchor = Path(sys.argv[3])
 nonce = sys.argv[4]
 uid = int(sys.argv[5])
+ready_path = Path(sys.argv[6])
+caller_pid = int(sys.argv[7])
 nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 nonblock = getattr(os, "O_NONBLOCK", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
 if (root.parent != reservation.parent or anchor.parent != root.parent
         or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name)
         or not re.fullmatch(r"[A-Za-z0-9._-]+", anchor.name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", reservation.name)
+        or ready_path.parent != root.parent
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", ready_path.name)
         or not re.fullmatch(r"[0-9a-f]{32}", nonce)):
     raise SystemExit(125)
-parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
+parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
 reservation_fd = -1
 root_fd = -1
 anchor_fd = -1
+ready_fd = -1
+acknowledged = False
+aborted = False
+
+def request_ack(_signum, _frame):
+    global acknowledged
+    acknowledged = True
+
+def request_abort(_signum, _frame):
+    global aborted
+    aborted = True
+
+signal.signal(signal.SIGUSR1, request_ack)
+for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(signum, request_abort)
 
 def ident(value):
     return f"{value.st_dev}:{value.st_ino}"
@@ -657,6 +682,50 @@ def write_anchor(state, root_identity="", reservation_identity=""):
     os.write(anchor_fd, ("\t".join(fields) + "\n").encode("ascii"))
     os.fsync(anchor_fd)
     os.fsync(parent_fd)
+
+def same_entry(fd, name, expected_identity, mode, nlink=None):
+    value = os.fstat(fd)
+    path_value = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    return (f"{value.st_dev}:{value.st_ino}" == expected_identity
+            and f"{path_value.st_dev}:{path_value.st_ino}" == expected_identity
+            and value.st_uid == uid and path_value.st_uid == uid
+            and stat.S_IMODE(value.st_mode) == mode and stat.S_IMODE(path_value.st_mode) == mode
+            and (nlink is None or value.st_nlink == nlink)
+            and (nlink is None or path_value.st_nlink == nlink))
+
+def cleanup_partial():
+    root_identity = ""
+    reservation_identity = ""
+    anchor_identity = ""
+    if root_fd >= 0:
+        value = os.fstat(root_fd)
+        root_identity = f"{value.st_dev}:{value.st_ino}"
+        if not same_entry(root_fd, root.name, root_identity, 0o700) or os.listdir(root_fd):
+            return False
+    if reservation_fd >= 0:
+        value = os.fstat(reservation_fd)
+        reservation_identity = f"{value.st_dev}:{value.st_ino}"
+        if not same_entry(reservation_fd, reservation.name, reservation_identity, 0o600, 1):
+            return False
+    if anchor_fd >= 0:
+        value = os.fstat(anchor_fd)
+        anchor_identity = f"{value.st_dev}:{value.st_ino}"
+        if not same_entry(anchor_fd, anchor.name, anchor_identity, 0o600, 1):
+            return False
+    if root_fd >= 0:
+        os.rmdir(root.name, dir_fd=parent_fd)
+    if reservation_fd >= 0:
+        os.unlink(reservation.name, dir_fd=parent_fd)
+    if anchor_fd >= 0:
+        os.unlink(anchor.name, dir_fd=parent_fd)
+    if ready_fd >= 0:
+        value = os.fstat(ready_fd)
+        ready_identity = f"{value.st_dev}:{value.st_ino}"
+        if not same_entry(ready_fd, ready_path.name, ready_identity, 0o600, 1):
+            return False
+        os.unlink(ready_path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+    return True
 
 def wait_gate(env_name):
     gate_name = os.environ.get(env_name, "")
@@ -691,7 +760,7 @@ try:
     write_anchor("RESERVED", reservation_identity=reservation_identity)
     wait_gate("TSURI_TITLE_EXTERIOR_ROOT_AFTER_RESERVATION_GATE")
     os.mkdir(root.name, 0o700, dir_fd=parent_fd)
-    root_fd = os.open(root.name, os.O_RDONLY | directory_flag | nofollow | cloexec, dir_fd=parent_fd)
+    root_fd = os.open(root.name, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     root_stat = os.fstat(root_fd)
     root_path_stat = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
     identity = f"{root_stat.st_dev}:{root_stat.st_ino}"
@@ -708,7 +777,7 @@ try:
         gate = Path(gate_name)
         if gate.parent != root.parent or gate.is_symlink() or not gate.is_file():
             raise SystemExit(125)
-        gate_fd = os.open(gate.name, os.O_WRONLY | nofollow | cloexec, dir_fd=parent_fd)
+        gate_fd = os.open(gate.name, os.O_WRONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
         try:
             os.ftruncate(gate_fd, 0)
             os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
@@ -722,7 +791,39 @@ try:
     os.write(reservation_fd, f"READY\t{root.name}\t{identity}\t{uid}\t0700\t{root_stat.st_nlink}\t1\n".encode("ascii"))
     os.fsync(reservation_fd)
     os.fsync(parent_fd)
-    print(identity)
+    ready_fd = os.open(ready_path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
+    ready_payload = f"READY\t{identity}\n".encode("ascii")
+    os.write(ready_fd, ready_payload)
+    ready_value = os.fstat(ready_fd)
+    ready_identity = f"{ready_value.st_dev}:{ready_value.st_ino}"
+    if not same_entry(ready_fd, ready_path.name, ready_identity, 0o600, 1):
+        raise SystemExit(125)
+    os.fsync(ready_fd)
+    os.fsync(parent_fd)
+    while True:
+        if os.getppid() != caller_pid or aborted:
+            if not cleanup_partial():
+                raise SystemExit(125)
+            raise SystemExit(125)
+        if acknowledged:
+            if not (same_entry(anchor_fd, anchor.name, f"{os.fstat(anchor_fd).st_dev}:{os.fstat(anchor_fd).st_ino}", 0o600, 1)
+                    and same_entry(reservation_fd, reservation.name, f"{os.fstat(reservation_fd).st_dev}:{os.fstat(reservation_fd).st_ino}", 0o600, 1)
+                    and same_entry(root_fd, root.name, identity, 0o700)):
+                raise SystemExit(125)
+            if not same_entry(ready_fd, ready_path.name, ready_identity, 0o600, 1):
+                raise SystemExit(125)
+            os.unlink(ready_path.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            raise SystemExit(0)
+        time.sleep(0.02)
+except SystemExit as exc:
+    status = int(exc.code or 0)
+    if status != 0:
+        try:
+            cleanup_partial()
+        except OSError:
+            pass
+    raise
 finally:
     if root_fd >= 0:
         os.close(root_fd)
@@ -730,14 +831,44 @@ finally:
         os.close(reservation_fd)
     if anchor_fd >= 0:
         os.close(anchor_fd)
+    if ready_fd >= 0:
+        os.close(ready_fd)
     os.close(parent_fd)
 PY
-)"
-	status=$?
+	root_helper_pid=$!
+	root_ready_inode=""
+	for wait_try in $(seq 1 600); do
+		if [[ -e "$root_ready_path" || -L "$root_ready_path" ]]; then
+			if ! title_exterior_read_ready_inode_into root_ready_inode "$root_ready_path"; then
+				kill -TERM "$root_helper_pid" 2>/dev/null || true
+				wait "$root_helper_pid" 2>/dev/null || true
+				return 125
+			fi
+			break
+		fi
+		if ! kill -0 "$root_helper_pid" 2>/dev/null; then
+			wait "$root_helper_pid" 2>/dev/null || true
+			return 125
+		fi
+		sleep 0.01
+	done
+	if [[ ! "$root_ready_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+		kill -TERM "$root_helper_pid" 2>/dev/null || true
+		wait "$root_helper_pid" 2>/dev/null || true
+		return 125
+	fi
+	candidate_inode="$root_ready_inode"
+	printf -v "${destination}_inode" '%s' "$candidate_inode"
+	kill -USR1 "$root_helper_pid" 2>/dev/null || {
+		kill -TERM "$root_helper_pid" 2>/dev/null || true
+		wait "$root_helper_pid" 2>/dev/null || true
+		return 125
+	}
+	set +e
+	wait "$root_helper_pid"
+	root_helper_status=$?
 	set -e
-	[[ "$status" == "0" ]] || return 125
-		printf -v "${destination}_inode" '%s' "$candidate_inode"
-		[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	[[ "$root_helper_status" == "0" ]] || return 125
 }
 
 if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "reserve-root" ]]; then
@@ -1024,7 +1155,7 @@ directory_flag = getattr(os, "O_DIRECTORY", 0)
 
 def inspect(path: str, parent_fd: int | None = None, name: str | None = None) -> str:
     try:
-        fd = os.open(name if parent_fd is not None else path, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+        fd = os.open(name if parent_fd is not None else path, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     except FileNotFoundError:
         return "-"
     try:
@@ -1047,7 +1178,7 @@ def inspect(path: str, parent_fd: int | None = None, name: str | None = None) ->
 identity_identity = inspect(identity_manifest_path)
 if identity_identity == "-":
     raise SystemExit(125)
-identity_fd = os.open(identity_manifest_path, os.O_RDONLY | nofollow)
+identity_fd = os.open(identity_manifest_path, os.O_RDONLY | nofollow | nonblock | cloexec)
 try:
     identity_record = os.read(identity_fd, 4096).decode("ascii").rstrip("\n").split("\t")
 finally:
@@ -1057,7 +1188,7 @@ if (len(identity_record) != 6 or identity_record[0] != "PENDING" or identity_rec
         or identity_record[4] != "0600" or identity_record[5] != "1"):
     raise SystemExit(125)
 manifest_identity = inspect(manifest_path)
-parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
+parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
 try:
     temp_identity = inspect(temp_parent, parent_fd, temp_name)
 finally:
@@ -1091,10 +1222,10 @@ from pathlib import Path
 identity_path, temp_name, temp_identity, uid_text = sys.argv[1:]
 uid = int(uid_text)
 path = Path(identity_path)
-parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
 fd = -1
 try:
-    fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
     fd_stat = os.fstat(fd)
     path_stat = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
     if (not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_uid != uid
@@ -1148,7 +1279,7 @@ try:
         raise SystemExit(125)
     if fields[0] == "PENDING":
         print("-")
-	elif fields[0] in {"READY", "IDENTITY", "COMPLETE"} and len(fields) in {7, 11, 15} and re.fullmatch(r"[0-9]+:[0-9]+", fields[3]):
+    elif fields[0] in {"READY", "IDENTITY", "COMPLETE"} and len(fields) in {7, 11, 15} and re.fullmatch(r"[0-9]+:[0-9]+", fields[3]):
         print(fields[3])
     else:
         raise SystemExit(125)
@@ -1181,7 +1312,7 @@ anchor_fd = -1
 temp_parent_fd = -1
 temp_fd = -1
 try:
-	anchor_fd = os.open(Path(anchor).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    anchor_fd = os.open(Path(anchor).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     value = os.fstat(anchor_fd)
     path_value = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
     if ((value.st_dev, value.st_ino) != expected_anchor or (path_value.st_dev, path_value.st_ino) != expected_anchor
@@ -1191,66 +1322,66 @@ try:
     fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
     if len(fields) < 3 or fields[1] != nonce or fields[2] != Path(temp_name).name:
         raise SystemExit(125)
-	if fields[0] == "PENDING":
-		try:
-			temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
-			os.stat(Path(temp_name).name, dir_fd=temp_parent_fd, follow_symlinks=False)
-		except FileNotFoundError:
-			current = os.fstat(anchor_fd)
-			current_path = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
-			if (current.st_dev, current.st_ino) != expected_anchor or (current_path.st_dev, current_path.st_ino) != expected_anchor:
-				raise SystemExit(125)
-			os.unlink(Path(anchor).name, dir_fd=parent_fd)
-			os.fsync(parent_fd)
-			raise SystemExit(0)
-		raise SystemExit(125)
-	if fields[0] not in {"READY", "IDENTITY", "COMPLETE"} or len(fields) not in {7, 11, 15}:
-		raise SystemExit(125)
-	if fields[4:7] != [str(uid), "0600", "1"]:
-		raise SystemExit(125)
-	if fields[0] == "IDENTITY" and len(fields) != 11:
-		raise SystemExit(125)
-	if fields[0] == "COMPLETE" and len(fields) != 15:
-		raise SystemExit(125)
-	if not expected_temp:
-		expected_temp = fields[3]
+    if fields[0] == "PENDING":
+        try:
+            temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+            os.stat(Path(temp_name).name, dir_fd=temp_parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            current = os.fstat(anchor_fd)
+            current_path = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != expected_anchor or (current_path.st_dev, current_path.st_ino) != expected_anchor:
+                raise SystemExit(125)
+            os.unlink(Path(anchor).name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            raise SystemExit(0)
+        raise SystemExit(125)
+    if fields[0] not in {"READY", "IDENTITY", "COMPLETE"} or len(fields) not in {7, 11, 15}:
+        raise SystemExit(125)
+    if fields[4:7] != [str(uid), "0600", "1"]:
+        raise SystemExit(125)
+    if fields[0] == "IDENTITY" and len(fields) != 11:
+        raise SystemExit(125)
+    if fields[0] == "COMPLETE" and len(fields) != 15:
+        raise SystemExit(125)
+    if not expected_temp:
+        expected_temp = fields[3]
     if fields[3] != expected_temp:
         raise SystemExit(125)
-	temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
-	try:
-		temp_fd = os.open(Path(temp_name).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=temp_parent_fd)
-	except FileNotFoundError:
-		current = os.fstat(anchor_fd)
-		current_path = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
-		if (current.st_dev, current.st_ino) != expected_anchor or (current_path.st_dev, current_path.st_ino) != expected_anchor:
-			raise SystemExit(125)
-		os.unlink(Path(anchor).name, dir_fd=parent_fd)
-		os.fsync(parent_fd)
-		raise SystemExit(0)
+    temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+    try:
+        temp_fd = os.open(Path(temp_name).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=temp_parent_fd)
+    except FileNotFoundError:
+        current = os.fstat(anchor_fd)
+        current_path = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != expected_anchor or (current_path.st_dev, current_path.st_ino) != expected_anchor:
+            raise SystemExit(125)
+        os.unlink(Path(anchor).name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        raise SystemExit(0)
     try:
         temp = os.fstat(temp_fd)
         temp_path = os.stat(temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
         expected_temp_tuple = tuple(int(part) for part in expected_temp.split(":", 1))
-		if ((temp.st_dev, temp.st_ino) != expected_temp_tuple or (temp_path.st_dev, temp_path.st_ino) != expected_temp_tuple
-				or temp.st_uid != uid or stat.S_IMODE(temp.st_mode) != 0o600 or temp.st_nlink != 1 or temp_path.st_nlink != 1):
+        if ((temp.st_dev, temp.st_ino) != expected_temp_tuple or (temp_path.st_dev, temp_path.st_ino) != expected_temp_tuple
+                or temp.st_uid != uid or stat.S_IMODE(temp.st_mode) != 0o600 or temp.st_nlink != 1 or temp_path.st_nlink != 1):
             raise SystemExit(125)
         os.unlink(temp_name, dir_fd=temp_parent_fd)
         os.fsync(temp_parent_fd)
-	finally:
-		if temp_fd >= 0:
-			os.close(temp_fd)
-		if temp_parent_fd >= 0:
-			os.close(temp_parent_fd)
+    finally:
+        if temp_fd >= 0:
+            os.close(temp_fd)
+        if temp_parent_fd >= 0:
+            os.close(temp_parent_fd)
     os.unlink(Path(anchor).name, dir_fd=parent_fd)
     os.fsync(parent_fd)
 finally:
-	if anchor_fd >= 0:
-		os.close(anchor_fd)
-	if temp_fd >= 0:
-		os.close(temp_fd)
-	if temp_parent_fd >= 0:
-		os.close(temp_parent_fd)
-	os.close(parent_fd)
+    if anchor_fd >= 0:
+        os.close(anchor_fd)
+    if temp_fd >= 0:
+        os.close(temp_fd)
+    if temp_parent_fd >= 0:
+        os.close(temp_parent_fd)
+    os.close(parent_fd)
 PY
 }
 
@@ -1316,10 +1447,10 @@ if not re.fullmatch(r"[0-9]+:[0-9]+", expected_identity):
 expected_dev, expected_ino = (int(part) for part in expected_identity.split(":", 1))
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
-parent_fd = os.open(parent_path, os.O_RDONLY | directory_flag | nofollow)
+parent_fd = os.open(parent_path, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
 entry_fd = -1
 try:
-    entry_fd = os.open(entry_name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+    entry_fd = os.open(entry_name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
     fd_stat = os.fstat(entry_fd)
     path_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
     if (
@@ -1505,8 +1636,8 @@ manifest_parent_fd = -1
 manifest_fd = -1
 temp_parent_fd = -1
 try:
-    manifest_parent_fd = os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow)
-    manifest_fd = os.open(manifest_name, os.O_RDONLY | nofollow, dir_fd=manifest_parent_fd)
+    manifest_parent_fd = os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    manifest_fd = os.open(manifest_name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=manifest_parent_fd)
     manifest_stat = os.fstat(manifest_fd)
     manifest_path_stat = os.stat(manifest_name, dir_fd=manifest_parent_fd, follow_symlinks=False)
     if (
@@ -1539,7 +1670,7 @@ try:
     ):
         record = ["PARTIAL"]
     if record[0] == "PARTIAL":
-        temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
+        temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
             try:
                 os.stat(expected_temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
@@ -1576,7 +1707,7 @@ try:
             or expected_pending_nlink != 1
         ):
             fail("pending temp owner/mode/nlink is invalid")
-        temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
+        temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
             try:
                 pending_stat = os.stat(expected_temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
@@ -1616,7 +1747,7 @@ try:
             fail("ready temp owner/mode/nlink is invalid")
         if not expected_temp_identity:
             expected_temp_identity = expected_temp_inode
-        temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow)
+        temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
             try:
                 os.stat(expected_temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
@@ -1803,8 +1934,8 @@ def unlink_if_owned(fd: int, name: str, expected: str, parent_fd: int) -> bool:
 
 
 try:
-    temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
-    manifest_parent_fd = os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
+    temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
+    manifest_parent_fd = os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
     anchor_fd = os.open(anchor.name, os.O_RDWR | nofollow | cloexec, dir_fd=manifest_parent_fd)
     anchor_stat = os.fstat(anchor_fd)
     anchor_path_stat = os.stat(anchor.name, dir_fd=manifest_parent_fd, follow_symlinks=False)
@@ -1829,7 +1960,7 @@ try:
         raise RuntimeError("same-state precreated temp identity is invalid")
     os.ftruncate(anchor_fd, 0)
     os.lseek(anchor_fd, 0, os.SEEK_SET)
-	os.write(anchor_fd, f"READY\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1".encode("ascii"))
+    os.write(anchor_fd, f"READY\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1".encode("ascii"))
     os.fsync(anchor_fd)
     os.fsync(manifest_parent_fd)
     wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE")
@@ -1855,14 +1986,14 @@ try:
         f"{os.getuid()}{chr(9)}0600{chr(9)}1{chr(10)}"
     ).encode("ascii")
     os.write(identity_fd, identity_payload)
-	os.fsync(identity_fd)
-	os.fsync(manifest_parent_fd)
-	os.ftruncate(anchor_fd, 0)
-	os.lseek(anchor_fd, 0, os.SEEK_SET)
-	os.write(anchor_fd, f"IDENTITY\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1\t{identity_manifest_name}\t{identity(identity_stat)}\t0600\t1".encode("ascii"))
-	os.fsync(anchor_fd)
-	os.fsync(manifest_parent_fd)
-	wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE")
+    os.fsync(identity_fd)
+    os.fsync(manifest_parent_fd)
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    os.write(anchor_fd, f"IDENTITY\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1\t{identity_manifest_name}\t{identity(identity_stat)}\t0600\t1".encode("ascii"))
+    os.fsync(anchor_fd)
+    os.fsync(manifest_parent_fd)
+    wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE")
     manifest_fd = os.open(
         manifest_name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
@@ -1907,15 +2038,15 @@ try:
         written = 0
         while written < len(payload) and partial_mode != "manifest-only":
             written += os.write(manifest_fd, payload[written:])
-	os.fsync(manifest_fd)
-	os.fsync(temp_parent_fd)
-	os.fsync(manifest_parent_fd)
-	os.ftruncate(anchor_fd, 0)
-	os.lseek(anchor_fd, 0, os.SEEK_SET)
-	os.write(anchor_fd, f"COMPLETE\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1\t{identity_manifest_name}\t{identity(identity_stat)}\t0600\t1\t{manifest_name}\t{manifest_identity}\t0600\t1".encode("ascii"))
-	os.fsync(anchor_fd)
-	os.fsync(manifest_parent_fd)
-	print(f"{temp_identity}\t{manifest_identity}")
+    os.fsync(manifest_fd)
+    os.fsync(temp_parent_fd)
+    os.fsync(manifest_parent_fd)
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    os.write(anchor_fd, f"COMPLETE\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1\t{identity_manifest_name}\t{identity(identity_stat)}\t0600\t1\t{manifest_name}\t{manifest_identity}\t0600\t1".encode("ascii"))
+    os.fsync(anchor_fd)
+    os.fsync(manifest_parent_fd)
+    print(f"{temp_identity}\t{manifest_identity}")
     success = True
 finally:
     if not success:
@@ -2499,7 +2630,7 @@ def main() -> int:
 
     try:
         source_parent_fd, source_chain = module._open_stable_directory_chain(source_path.parent)
-        source_fd = os.open(source_path.name, os.O_RDONLY | nofollow | cloexec, dir_fd=source_parent_fd)
+        source_fd = os.open(source_path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=source_parent_fd)
         source_stat = os.fstat(source_fd)
         source_path_stat = os.stat(source_path.name, dir_fd=source_parent_fd, follow_symlinks=False)
         source_mode = stat.S_IMODE(source_stat.st_mode)
