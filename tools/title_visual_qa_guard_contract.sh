@@ -2083,7 +2083,29 @@ run_term_late_focus_case() {
   late_pid="$(<"$late_pid_path")"
   if wait "$guard_pid"; then status=0; else status=$?; fi
   if [[ "$status" -ne 143 ]]; then cat "$log_path" >&2 || true; terminate_test_pids || true; exit 1; fi
-  if kill -0 "$late_pid" 2>/dev/null; then register_test_pid "$late_pid" || true; terminate_test_pids || true; echo "TERM late leafが残りました。" >&2; exit 1; fi
+  for _attempt in {1..100}; do
+    if ! kill -0 "$late_pid" 2>/dev/null; then
+      break
+    fi
+    if [[ "$(process_state "$late_pid" 2>/dev/null || true)" == Z* ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if kill -0 "$late_pid" 2>/dev/null && [[ "$(process_state "$late_pid" 2>/dev/null || true)" != Z* ]]; then
+    {
+      echo "TERM late leafが期限後もlive non-zombieで残りました。"
+      echo "late PID診断: pid=$late_pid state=$(process_state "$late_pid" 2>/dev/null || true) start=$(process_start_identity "$late_pid" 2>/dev/null || true) command=$(process_command "$late_pid" 2>/dev/null || true) ppid=$(process_parent_pid "$late_pid" 2>/dev/null || true) pgid=$(process_group_id "$late_pid" 2>/dev/null || true)"
+    } >>"$log_path"
+    local late_registry_status=0
+    register_test_pid "$late_pid" late || late_registry_status=$?
+    if [[ "$late_registry_status" -eq 0 ]]; then
+      terminate_test_pids || true
+    fi
+    cat "$log_path" >&2 || true
+    echo "TERM late leafが残りました。" >&2
+    exit 1
+  fi
   if ! terminate_test_pids; then exit 125; fi
   assert_no_run_paths "$prefix"; assert_no_generated_pngs
 }
