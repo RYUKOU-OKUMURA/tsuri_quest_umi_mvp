@@ -53,50 +53,180 @@ title_exterior_is_owned_fixture_worktree() {
 	esac
 }
 
-title_exterior_create_durable_anchor() {
-	local anchor="$1" record="$2" output
+title_exterior_create_durable_anchor_into() {
+	local destination="$1" anchor="$2" record="$3" uid supervisor_pid ready_path
+	local ready_state ready_inode ready_line supervisor_status wait_try
+	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
 	[[ -n "$anchor" && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
-	output="$(python3 - "$anchor" "$record" "$(id -u)" <<'PY'
+	uid="$(id -u)" || return 125
+	ready_path="${anchor}.supervisor.$$.$RANDOM"
+	[[ ! -e "$ready_path" && ! -L "$ready_path" ]] || return 125
+	# Bash 3 on macOS has no coproc.  The background Python watchdog therefore
+	# exposes READY through a caller-selected O_EXCL sidecar and receives the
+	# caller ACK via SIGUSR1.  It holds both directory/anchor FDs until ACK;
+	# parent death before ACK removes only those exact held identities.
+	python3 - "$anchor" "$record" "$uid" "$$" "$ready_path" <<'PY' &
+import errno
 import os
+import signal
 import stat
 import sys
+import time
 from pathlib import Path
 
-path = Path(sys.argv[1])
+anchor_path = Path(sys.argv[1])
 expected = sys.argv[2]
 uid = int(sys.argv[3])
+caller_pid = int(sys.argv[4])
+ready_path = Path(sys.argv[5])
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 nonblock = getattr(os, "O_NONBLOCK", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
-parent_fd = os.open(path.parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
-fd = -1
+if anchor_path.parent != ready_path.parent:
+    raise SystemExit(125)
+if not anchor_path.name or not ready_path.name:
+    raise SystemExit(125)
+
+parent_fd = -1
+anchor_fd = -1
+ready_fd = -1
+acknowledged = False
+aborted = False
+
+def request_ack(_signum, _frame):
+    global acknowledged
+    acknowledged = True
+
+def request_abort(_signum, _frame):
+    global aborted
+    aborted = True
+
+signal.signal(signal.SIGUSR1, request_ack)
+for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(signum, request_abort)
+
+def identity(value):
+    return (value.st_dev, value.st_ino)
+
+def exact_regular(fd, name, expected_identity, expected_content):
+    value = os.fstat(fd)
+    path_value = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if (identity(value) != expected_identity or identity(path_value) != expected_identity
+            or not stat.S_ISREG(value.st_mode) or value.st_uid != uid
+            or stat.S_IMODE(value.st_mode) != 0o600 or value.st_nlink != 1
+            or path_value.st_nlink != 1):
+        return False
+    try:
+        content = os.pread(fd, 4096, 0).decode("ascii").rstrip("\n")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return content == expected_content
+
+def exact_remove(fd, name, expected_identity, expected_content):
+    try:
+        if not exact_regular(fd, name, expected_identity, expected_content):
+            return False
+        os.unlink(name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        return True
+    except (FileNotFoundError, OSError):
+        return False
+
 try:
-    fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
+    parent_fd = os.open(anchor_path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+    anchor_fd = os.open(anchor_path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
     payload = (expected + "\n").encode("ascii")
     written = 0
     while written < len(payload):
-        written += os.write(fd, payload[written:])
-    value = os.fstat(fd)
-    path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-    if (not stat.S_ISREG(value.st_mode) or value.st_uid != uid or stat.S_IMODE(value.st_mode) != 0o600
-            or value.st_nlink != 1 or path_value.st_nlink != 1
-            or (value.st_dev, value.st_ino) != (path_value.st_dev, path_value.st_ino)):
+        written += os.write(anchor_fd, payload[written:])
+    anchor_value = os.fstat(anchor_fd)
+    anchor_identity = identity(anchor_value)
+    if not exact_regular(anchor_fd, anchor_path.name, anchor_identity, expected):
         raise SystemExit(125)
-    os.lseek(fd, 0, os.SEEK_SET)
-    if os.read(fd, len(payload)).decode("ascii").rstrip("\n") != expected:
-        raise SystemExit(125)
-    os.fsync(fd)
+    os.fsync(anchor_fd)
     os.fsync(parent_fd)
-    print(f"{value.st_dev}:{value.st_ino}")
+    ready_fd = os.open(ready_path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
+    ready_payload = f"READY\t{anchor_identity[0]}:{anchor_identity[1]}\n".encode("ascii")
+    written = 0
+    while written < len(ready_payload):
+        written += os.write(ready_fd, ready_payload[written:])
+    ready_value = os.fstat(ready_fd)
+    ready_identity = identity(ready_value)
+    if not exact_regular(ready_fd, ready_path.name, ready_identity, ready_payload.decode("ascii").rstrip("\n")):
+        raise SystemExit(125)
+    os.fsync(ready_fd)
+    os.fsync(parent_fd)
+    while True:
+        if os.getppid() != caller_pid or aborted:
+            raise SystemExit(125)
+        if acknowledged:
+            if not exact_regular(anchor_fd, anchor_path.name, anchor_identity, expected):
+                raise SystemExit(125)
+            if not exact_remove(ready_fd, ready_path.name, ready_identity, ready_payload.decode("ascii").rstrip("\n")):
+                raise SystemExit(125)
+            os.close(ready_fd)
+            ready_fd = -1
+            os.close(anchor_fd)
+            anchor_fd = -1
+            os.close(parent_fd)
+            parent_fd = -1
+            raise SystemExit(0)
+        time.sleep(0.02)
+except SystemExit as exc:
+    status = int(exc.code or 0)
+    if status != 0:
+        if anchor_fd >= 0:
+            exact_remove(anchor_fd, anchor_path.name, locals().get("anchor_identity", (-1, -1)), expected)
+        if ready_fd >= 0:
+            exact_remove(ready_fd, ready_path.name, locals().get("ready_identity", (-1, -1)), locals().get("ready_payload", b"").decode("ascii").rstrip("\n"))
+    raise
+except Exception:
+    if anchor_fd >= 0:
+        exact_remove(anchor_fd, anchor_path.name, locals().get("anchor_identity", (-1, -1)), expected)
+    if ready_fd >= 0:
+        exact_remove(ready_fd, ready_path.name, locals().get("ready_identity", (-1, -1)), locals().get("ready_payload", b"").decode("ascii").rstrip("\n"))
+    raise SystemExit(125)
 finally:
-    if fd >= 0:
-        os.close(fd)
-    os.close(parent_fd)
+    for fd in (ready_fd, anchor_fd, parent_fd):
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 PY
-)" || return 125
-	[[ "$output" =~ ^[0-9]+:[0-9]+$ ]] || return 125
-	printf '%s\n' "$output"
+	supervisor_pid=$!
+	ready_state=""
+	ready_inode=""
+	for wait_try in $(seq 1 250); do
+		if [[ -f "$ready_path" && ! -L "$ready_path" ]]; then
+			IFS=$'\t' read -r ready_state ready_inode < "$ready_path" || true
+			if [[ "$ready_state" == "READY" && "$ready_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+				break
+			fi
+		fi
+		if ! kill -0 "$supervisor_pid" 2>/dev/null; then
+			wait "$supervisor_pid" 2>/dev/null || true
+			return 125
+		fi
+		sleep 0.01
+	done
+	if [[ "$ready_state" != "READY" || ! "$ready_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+		kill -TERM "$supervisor_pid" 2>/dev/null || true
+		wait "$supervisor_pid" 2>/dev/null || true
+		return 125
+	fi
+	printf -v "$destination" '%s' "$ready_inode"
+	kill -USR1 "$supervisor_pid" 2>/dev/null || {
+		kill -TERM "$supervisor_pid" 2>/dev/null || true
+		wait "$supervisor_pid" 2>/dev/null || true
+		return 125
+	}
+	set +e
+	wait "$supervisor_pid"
+	supervisor_status=$?
+	set -e
+	[[ "$supervisor_status" == "0" ]] || return 125
 }
 
 title_exterior_remove_durable_anchor() {
@@ -496,7 +626,9 @@ title_exterior_prepare_barrier_marker() {
 	title_exterior_barrier_marker_anchor="${title_exterior_barrier_marker_tmp}.anchor"
 	local anchor_record
 	printf -v anchor_record 'PENDING\t%s\t%s' "$title_exterior_barrier_marker_nonce" "$(basename "$title_exterior_barrier_marker_tmp")"
-	title_exterior_barrier_marker_anchor_inode="$(title_exterior_create_durable_anchor "$title_exterior_barrier_marker_anchor" "$anchor_record")" || return 125
+	title_exterior_create_durable_anchor_into \
+		title_exterior_barrier_marker_anchor_inode \
+		"$title_exterior_barrier_marker_anchor" "$anchor_record" || return 125
 	title_exterior_create_barrier_temp "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_content" \
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_anchor_inode" || return 125
 	title_exterior_barrier_marker_owner="$(stat -f '%Su' "$title_exterior_barrier_marker_tmp" 2>/dev/null || true)"
@@ -510,6 +642,7 @@ title_exterior_prepare_barrier_marker() {
 	title_exterior_remove_barrier_entries_from_anchor \
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
 		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "" "$(id -u)" || return 125
+	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_RETIRE_GATE || return 1
 	# The marker remains published; the helper above only retires the temporary
 	# hardlink and its lease, after verifying the exact shared inode.
 	title_exterior_barrier_marker_tmp=""
@@ -680,9 +813,10 @@ acquire_title_exterior_evidence_lock() {
 			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH="$(dirname "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE")/.${TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE##*/}.${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE}.pending"
 			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR="${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH}.anchor"
 			printf -v staging_anchor_record 'PENDING\t%s\t%s' "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE" "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH##*/}"
-			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE="$(title_exterior_create_durable_anchor \
+			title_exterior_create_durable_anchor_into \
+				TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE \
 				"$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR" \
-				"$staging_anchor_record")" || return 125
+				"$staging_anchor_record" || return 125
 			[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 		set +e
 		acquire_output="$(python3 "$helper_path" try-acquire \

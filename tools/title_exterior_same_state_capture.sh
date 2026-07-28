@@ -173,15 +173,15 @@ import stat
 import sys
 from pathlib import Path
 
-	root_path, reservation_path, expected_uid_text, expected_identity, anchor_path_text, anchor_identity_text, expected_nonce = sys.argv[1:]
+root_path, reservation_path, expected_uid_text, expected_identity, anchor_path_text, anchor_identity_text, expected_nonce = sys.argv[1:]
 expected_uid = int(expected_uid_text)
 root = Path(root_path)
 reservation = Path(reservation_path)
-	anchor = Path(anchor_path_text) if anchor_path_text else None
-	nofollow = getattr(os, "O_NOFOLLOW", 0)
-	directory_flag = getattr(os, "O_DIRECTORY", 0)
-	nonblock = getattr(os, "O_NONBLOCK", 0)
-	cloexec = getattr(os, "O_CLOEXEC", 0)
+anchor = Path(anchor_path_text) if anchor_path_text else None
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
 
 def ident(value: os.stat_result) -> str:
     return f"{value.st_dev}:{value.st_ino}"
@@ -208,23 +208,23 @@ def remove_tree(dir_fd: int) -> None:
     for name in sorted(os.listdir(dir_fd)):
         child_fd = -1
         try:
-			child_fd = os.open(name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=dir_fd)
+            child_fd = os.open(name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=dir_fd)
             child = os.fstat(child_fd)
             path_child = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             if (ident(child) != ident(path_child) or child.st_uid != expected_uid
                     or child.st_nlink < 1 or path_child.st_nlink < 1):
                 fail(f"child {name!r} identity changed")
-			if stat.S_ISDIR(child.st_mode):
-				if child.st_nlink < 2 or path_child.st_nlink < 2:
-					fail(f"child directory {name!r} link count is invalid")
-				remove_tree(child_fd)
+            if stat.S_ISDIR(child.st_mode):
+                if child.st_nlink < 2 or path_child.st_nlink < 2:
+                    fail(f"child directory {name!r} link count is invalid")
+                remove_tree(child_fd)
                 if os.listdir(child_fd):
                     fail(f"child directory {name!r} is not empty")
                 os.rmdir(name, dir_fd=dir_fd)
-			elif stat.S_ISREG(child.st_mode):
-				if child.st_nlink != 1 or path_child.st_nlink != 1:
-					fail(f"child regular {name!r} has an unexpected hardlink")
-				os.unlink(name, dir_fd=dir_fd)
+            elif stat.S_ISREG(child.st_mode):
+                if child.st_nlink != 1 or path_child.st_nlink != 1:
+                    fail(f"child regular {name!r} has an unexpected hardlink")
+                os.unlink(name, dir_fd=dir_fd)
             else:
                 fail(f"unsupported child type {name!r}")
         except FileNotFoundError:
@@ -233,13 +233,13 @@ def remove_tree(dir_fd: int) -> None:
             if child_fd >= 0:
                 os.close(child_fd)
 
-	if (anchor is None or not anchor_identity_text or not expected_nonce
-			or root.parent != reservation.parent or anchor.parent != root.parent
+if (anchor is None or not anchor_identity_text or not expected_nonce
+        or root.parent != reservation.parent or anchor.parent != root.parent
         or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name)
         or not re.fullmatch(r"[A-Za-z0-9._-]+", anchor.name)
         or not re.fullmatch(r"[0-9a-f]{32}", expected_nonce)):
     fail("root/reservation parent or basename is invalid")
-	parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
 root_fd = -1
 reservation_fd = -1
 anchor_fd = -1
@@ -253,7 +253,7 @@ try:
             fail("anchor parent or basename is invalid")
         if not re.fullmatch(r"[0-9]+:[0-9]+", anchor_identity_text) or not re.fullmatch(r"[0-9a-f]{32}", expected_nonce):
             fail("anchor identity or nonce is invalid")
-		anchor_fd = os.open(anchor.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        anchor_fd = os.open(anchor.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
         anchor_stat = validate_entry(anchor_fd, anchor.name, parent_fd, "anchor")
         if ident(anchor_stat) != anchor_identity_text:
             fail("anchor identity changed")
@@ -263,17 +263,19 @@ try:
         anchor_state = fields[0]
         if anchor_state == "RESERVED" and len(fields) == 5:
             anchor_reservation_identity = fields[3]
+        elif anchor_state == "ROOT" and len(fields) == 7:
+            anchor_root_identity = fields[3]
         elif anchor_state == "READY" and len(fields) == 6:
             anchor_root_identity = fields[3]
             anchor_reservation_identity = fields[4]
         elif anchor_state != "PENDING":
             fail("anchor state is invalid")
     try:
-		reservation_fd = os.open(reservation.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        reservation_fd = os.open(reservation.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     except FileNotFoundError:
         reservation_fd = -1
     try:
-		root_fd = os.open(root.name, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        root_fd = os.open(root.name, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     except FileNotFoundError:
         root_fd = -1
     if root_fd < 0 and reservation_fd < 0:
@@ -306,6 +308,9 @@ try:
         if anchor_state == "RESERVED":
             if root_fd >= 0 or reservation_fd < 0 or ident(os.fstat(reservation_fd)) != anchor_reservation_identity:
                 fail("reserved anchor is not bound to the reservation")
+        if anchor_state == "ROOT":
+            if root_fd < 0 or reservation_fd < 0 or ident(os.fstat(root_fd)) != anchor_root_identity:
+                fail("root anchor is not bound to the root side effect")
         if anchor_state == "READY":
             if root_fd < 0 or reservation_fd < 0:
                 fail("ready anchor lost a bound side effect")
@@ -606,7 +611,7 @@ reserve_owned_directory() {
 	printf -v "${destination}_nonce" '%s' "$nonce"
 	local anchor_record
 	printf -v anchor_record 'PENDING\t%s\t%s' "$nonce" "$(basename "$candidate")"
-	anchor_inode="$(title_exterior_create_durable_anchor "$anchor" "$anchor_record")" || return 125
+	title_exterior_create_durable_anchor_into anchor_inode "$anchor" "$anchor_record" || return 125
 	printf -v "${destination}_anchor_inode" '%s' "$anchor_inode"
 	set +e
 	candidate_inode="$(TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="${TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE:-}" python3 - "$candidate" "$reservation" "$anchor" "$nonce" "$(id -u)" <<'PY'
@@ -624,6 +629,7 @@ nonce = sys.argv[4]
 uid = int(sys.argv[5])
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
 if (root.parent != reservation.parent or anchor.parent != root.parent
         or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name)
@@ -639,9 +645,11 @@ def ident(value):
     return f"{value.st_dev}:{value.st_ino}"
 
 def write_anchor(state, root_identity="", reservation_identity=""):
-	fields = [state, nonce, root.name]
-	if state == "RESERVED":
-		fields.extend([reservation_identity, str(uid)])
+    fields = [state, nonce, root.name]
+    if state == "RESERVED":
+        fields.extend([reservation_identity, str(uid)])
+    elif state == "ROOT":
+        fields.extend([root_identity, str(uid), "0700", "2"])
     elif state == "READY":
         fields.extend([root_identity, reservation_identity, str(uid)])
     os.ftruncate(anchor_fd, 0)
@@ -649,6 +657,23 @@ def write_anchor(state, root_identity="", reservation_identity=""):
     os.write(anchor_fd, ("\t".join(fields) + "\n").encode("ascii"))
     os.fsync(anchor_fd)
     os.fsync(parent_fd)
+
+def wait_gate(env_name):
+    gate_name = os.environ.get(env_name, "")
+    if not gate_name:
+        return
+    gate = Path(gate_name)
+    if gate.parent != root.parent or gate.is_symlink() or not gate.is_file():
+        raise SystemExit(125)
+    gate_fd = os.open(gate.name, os.O_WRONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    try:
+        os.ftruncate(gate_fd, 0)
+        os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(gate_fd)
+    finally:
+        os.close(gate_fd)
+    while gate.exists() or gate.is_symlink():
+        time.sleep(0.05)
 try:
     anchor_fd = os.open(anchor.name, os.O_RDWR | nofollow | cloexec, dir_fd=parent_fd)
     anchor_stat = os.fstat(anchor_fd)
@@ -664,6 +689,7 @@ try:
     os.fsync(parent_fd)
     reservation_identity = ident(os.fstat(reservation_fd))
     write_anchor("RESERVED", reservation_identity=reservation_identity)
+    wait_gate("TSURI_TITLE_EXTERIOR_ROOT_AFTER_RESERVATION_GATE")
     os.mkdir(root.name, 0o700, dir_fd=parent_fd)
     root_fd = os.open(root.name, os.O_RDONLY | directory_flag | nofollow | cloexec, dir_fd=parent_fd)
     root_stat = os.fstat(root_fd)
@@ -674,6 +700,8 @@ try:
             or identity != f"{root_path_stat.st_dev}:{root_path_stat.st_ino}"
             or root_path_stat.st_nlink < 2):
         raise SystemExit(125)
+    write_anchor("ROOT", root_identity=identity, reservation_identity=reservation_identity)
+    wait_gate("TSURI_TITLE_EXTERIOR_ROOT_AFTER_MKDIR_GATE")
     write_anchor("READY", root_identity=identity, reservation_identity=reservation_identity)
     gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE", "")
     if gate_name:
@@ -1683,7 +1711,7 @@ prepare_stage_temp_manifest() {
 	fi
 	[[ ! -e "$manifest_path" && ! -L "$manifest_path" && ! -e "$identity_manifest_path" && ! -L "$identity_manifest_path" && ! -e "$anchor_path" && ! -L "$anchor_path" ]] || return 125
 	printf -v anchor_record 'PENDING\t%s\t%s' "$nonce" "$temp_name"
-	anchor_inode="$(title_exterior_create_durable_anchor "$anchor_path" "$anchor_record")" || return 125
+	title_exterior_create_durable_anchor_into anchor_inode "$anchor_path" "$anchor_record" || return 125
 	local precreate_output precreate_status temp_identity manifest_identity
 	# Publish every basename and parent before the helper can create either
 	# artifact.  A signal or helper KILL can therefore recover temp-only,
