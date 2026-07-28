@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import NoReturn
+from typing import Callable
 
 
 TIMEOUT_EXIT_CODE = 124
@@ -43,6 +43,77 @@ class ProcessIdentityReservationError(OwnerLeaseError):
 class OwnerLeaseHolder:
     pid: int
     start: str
+
+
+@dataclass
+class _CleanupCoordinator:
+    """Own one cleanup attempt across signal, exception, and finally paths."""
+
+    owner: str = "none"
+    phase: str = "idle"
+    pending_signal: int | None = None
+    interrupt_dispatched: bool = False
+    invocation_count: int = 0
+    emergency_invocations: int = 0
+    wait_count: int = 0
+    wait_completed: bool = False
+    wait_result: int | None = None
+    completed: bool = False
+    result: bool = False
+    failure: bool = False
+    last_cleanup_result: bool | None = None
+    term_group_ledger: set[int] = field(default_factory=set)
+    kill_group_ledger: set[int] = field(default_factory=set)
+    term_process_ledger: set[tuple[int, str]] = field(default_factory=set)
+    kill_process_ledger: set[tuple[int, str]] = field(default_factory=set)
+    group_covered: dict[int, set[tuple[int, str]]] = field(default_factory=dict)
+
+    def record_signal(self, signum: int) -> None:
+        if self.pending_signal is None:
+            self.pending_signal = signum
+
+    def begin(self, owner: str) -> bool:
+        if self.completed:
+            return False
+        if self.owner != "none":
+            return False
+        if owner not in {"normal", "emergency"}:
+            raise ValueError(f"invalid cleanup owner: {owner}")
+        self.owner = owner
+        self.invocation_count += 1
+        if owner == "emergency":
+            self.emergency_invocations += 1
+        return True
+
+    def begin_emergency_fallback(self) -> bool:
+        if self.completed or self.emergency_invocations:
+            return False
+        self.owner = "emergency"
+        self.invocation_count += 1
+        self.emergency_invocations += 1
+        return True
+
+    def wait_once(self, callback: Callable[[], int]) -> int:
+        if self.wait_completed:
+            return self.wait_result if self.wait_result is not None else 0
+        self.wait_count += 1
+        result = callback()
+        self.wait_completed = True
+        self.wait_result = result
+        return result
+
+    def finish(self, result: bool) -> None:
+        self.result = result
+        self.failure = not result
+        self.phase = "done" if result else "failed"
+        self.owner = "completed"
+        self.completed = True
+
+    def phase_process_ledger(self, signum: int) -> set[tuple[int, str]]:
+        return self.term_process_ledger if signum == signal.SIGTERM else self.kill_process_ledger
+
+    def phase_group_ledger(self, signum: int) -> set[int]:
+        return self.term_group_ledger if signum == signal.SIGTERM else self.kill_group_ledger
 
 
 def _parse_identity(raw_identity: str) -> tuple[int, int]:
@@ -655,9 +726,23 @@ def _signal_lease_holders(
     lease_configuration: tuple[str, str],
     signum: int,
     signaled_keys: set[tuple[int, str]] | None = None,
+    covered_group_id: int | None = None,
+    coordinator: _CleanupCoordinator | None = None,
 ) -> list[OwnerLeaseHolder]:
+    if signaled_keys is None and coordinator is not None:
+        signaled_keys = coordinator.phase_process_ledger(signum)
     holders = _lease_holders_except_runner(lease_configuration)
     for holder in holders:
+        if covered_group_id is not None:
+            covered_pairs = coordinator.group_covered.get(signum, set()) if coordinator else set()
+            if coordinator is not None and (holder.pid, holder.start) in covered_pairs:
+                # The verified group signal already covers this holder.  Do
+                # not send a second per-holder signal in the same phase.
+                continue
+            if coordinator is None:
+                current = _process_identity(holder.pid)
+                if current is not None and int(current["pgid"]) == covered_group_id:
+                    continue
         _signal_one_lease_holder(lease_configuration, holder, signum, signaled_keys)
     return holders
 
@@ -726,9 +811,21 @@ def _signal_secondary_holders(
     secondary_configuration: tuple[str, str],
     signum: int,
     signaled_keys: set[tuple[int, str]] | None = None,
+    covered_group_id: int | None = None,
+    coordinator: _CleanupCoordinator | None = None,
 ) -> list[OwnerLeaseHolder]:
+    if signaled_keys is None and coordinator is not None:
+        signaled_keys = coordinator.phase_process_ledger(signum)
     holders = _secondary_holders_except_runner(secondary_configuration)
     for holder in holders:
+        if covered_group_id is not None:
+            covered_pairs = coordinator.group_covered.get(signum, set()) if coordinator else set()
+            if coordinator is not None and (holder.pid, holder.start) in covered_pairs:
+                continue
+            if coordinator is None:
+                current = _process_identity(holder.pid)
+                if current is not None and int(current["pgid"]) == covered_group_id:
+                    continue
         _signal_one_secondary_holder(secondary_configuration, holder, signum, signaled_keys)
     return holders
 
@@ -777,6 +874,46 @@ def _wait_for_group_exit(
         time.sleep(min(0.02, remaining))
 
 
+def _signal_verified_group_once(
+    process_group_id: int,
+    saved_members: list[dict[str, str]],
+    saved_identity: dict[str, str],
+    signum: int,
+    coordinator: _CleanupCoordinator | None = None,
+) -> bool:
+    """Signal one verified session group at most once for each phase."""
+    ledger = coordinator.phase_group_ledger(signum) if coordinator is not None else set()
+    if process_group_id in ledger:
+        return True
+
+    boundary = _leader_boundary_is_reserved(saved_identity)
+    if boundary == "live":
+        current = _process_identity(int(saved_identity["pid"]))
+        if current is None or current["start"] != saved_identity["start"] or current["pgid"] != str(process_group_id):
+            raise OwnerLeaseError("saved group leader identity changed before signal")
+    verified_members = _verified_group_members(process_group_id, saved_members, saved_identity)
+    if coordinator is not None:
+        coordinator.group_covered[signum] = {
+            (int(identity["pid"]), identity["start"]) for identity in verified_members
+        }
+    if not verified_members:
+        return True
+
+    # Register immediately before the final syscall.  A syscall error is a
+    # cleanup failure and the ledger remains occupied so a later exception or
+    # finally path cannot retry the same phase against a reused group.
+    ledger.add(process_group_id)
+    try:
+        os.killpg(process_group_id, signum)
+    except ProcessLookupError:
+        return True
+    except PermissionError as error:
+        raise OwnerLeaseError("saved process group could not be signaled") from error
+    except OSError as error:
+        raise OwnerLeaseError("saved process group signal failed") from error
+    return True
+
+
 def terminate_process_group(
     process: subprocess.Popen[bytes],
     grace_seconds: float,
@@ -784,8 +921,11 @@ def terminate_process_group(
     lease_configuration: tuple[str, str] | None,
     saved_members: list[dict[str, str]],
     secondary_configuration: tuple[str, str] | None,
+    coordinator: _CleanupCoordinator | None = None,
 ) -> bool:
     """Terminate only saved session members and independently verified run leases."""
+    if coordinator is not None and coordinator.last_cleanup_result is not None:
+        return coordinator.last_cleanup_result
     process_group_id = int(saved_identity["pgid"])
     lease_holders = _lease_holders_except_runner(lease_configuration) if lease_configuration else []
     secondary_holders = (
@@ -798,34 +938,81 @@ def terminate_process_group(
         and not lease_holders
         and not secondary_holders
     ):
+        if coordinator is not None:
+            coordinator.last_cleanup_result = True
         return True
-    term_signaled_keys: set[tuple[int, str]] = set()
-    _signal_saved_group_members(
-        process_group_id, saved_members, saved_identity, signal.SIGTERM, term_signaled_keys
+    term_signaled_keys = (
+        coordinator.phase_process_ledger(signal.SIGTERM)
+        if coordinator is not None
+        else set()
+    )
+    if coordinator is not None:
+        coordinator.phase = "term"
+    _signal_verified_group_once(
+        process_group_id, saved_members, saved_identity, signal.SIGTERM, coordinator
     )
     if lease_configuration is not None:
-        _signal_lease_holders(lease_configuration, signal.SIGTERM, term_signaled_keys)
+        _signal_lease_holders(
+            lease_configuration,
+            signal.SIGTERM,
+            term_signaled_keys,
+            covered_group_id=process_group_id,
+            coordinator=coordinator,
+        )
     if secondary_configuration is not None:
-        _signal_secondary_holders(secondary_configuration, signal.SIGTERM, term_signaled_keys)
+        _signal_secondary_holders(
+            secondary_configuration,
+            signal.SIGTERM,
+            term_signaled_keys,
+            covered_group_id=process_group_id,
+            coordinator=coordinator,
+        )
+    if coordinator is not None:
+        coordinator.phase = "grace"
     if (
         _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
         and (lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds))
         and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
     ):
+        if coordinator is not None:
+            coordinator.last_cleanup_result = True
         return True
-    kill_signaled_keys: set[tuple[int, str]] = set()
-    _signal_saved_group_members(
-        process_group_id, saved_members, saved_identity, signal.SIGKILL, kill_signaled_keys
+    kill_signaled_keys = (
+        coordinator.phase_process_ledger(signal.SIGKILL)
+        if coordinator is not None
+        else set()
+    )
+    if coordinator is not None:
+        coordinator.phase = "kill"
+    _signal_verified_group_once(
+        process_group_id, saved_members, saved_identity, signal.SIGKILL, coordinator
     )
     if lease_configuration is not None:
-        _signal_lease_holders(lease_configuration, signal.SIGKILL, kill_signaled_keys)
+        _signal_lease_holders(
+            lease_configuration,
+            signal.SIGKILL,
+            kill_signaled_keys,
+            covered_group_id=process_group_id,
+            coordinator=coordinator,
+        )
     if secondary_configuration is not None:
-        _signal_secondary_holders(secondary_configuration, signal.SIGKILL, kill_signaled_keys)
-    return (
+        _signal_secondary_holders(
+            secondary_configuration,
+            signal.SIGKILL,
+            kill_signaled_keys,
+            covered_group_id=process_group_id,
+            coordinator=coordinator,
+        )
+    if coordinator is not None:
+        coordinator.phase = "wait"
+    result = (
         _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
         and (lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds))
         and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
     )
+    if coordinator is not None:
+        coordinator.last_cleanup_result = result
+    return result
 
 
 def _owned_pgid_has_live_members(process_group_id: int) -> bool:
@@ -850,11 +1037,45 @@ def _owned_pgid_has_live_members(process_group_id: int) -> bool:
     return False
 
 
+def _signal_reserved_group_once(
+    process_group_id: int,
+    signum: int,
+    coordinator: _CleanupCoordinator | None = None,
+) -> bool:
+    """Use the unreaped Popen PID=PGID boundary for emergency cleanup."""
+    ledger = coordinator.phase_group_ledger(signum) if coordinator is not None else set()
+    if process_group_id in ledger:
+        return True
+    try:
+        current_group = os.getpgid(process_group_id)
+    except ProcessLookupError:
+        return True
+    if current_group != process_group_id:
+        raise OwnerLeaseError("reserved child PID/PGID boundary changed")
+    if coordinator is not None:
+        verified_members = _process_group_members(process_group_id)
+        coordinator.group_covered[signum] = {
+            (int(identity["pid"]), identity["start"]) for identity in verified_members
+        }
+    ledger.add(process_group_id)
+    try:
+        os.killpg(process_group_id, signum)
+    except ProcessLookupError:
+        return True
+    except PermissionError as error:
+        raise OwnerLeaseError("reserved child process group could not be signaled") from error
+    except OSError as error:
+        raise OwnerLeaseError("reserved child process group signal failed") from error
+    return True
+
+
 def _emergency_cleanup_reserved_child(
     process: subprocess.Popen[bytes],
     grace_seconds: float,
     lease_configuration: tuple[str, str] | None,
     secondary_configuration: tuple[str, str] | None,
+    coordinator: _CleanupCoordinator | None = None,
+    reap_callback: Callable[[], int] | None = None,
 ) -> bool:
     """Recover a Popen child when identity reservation itself failed.
 
@@ -863,26 +1084,38 @@ def _emergency_cleanup_reserved_child(
     numeric boundary remains valid even when Darwin hides a zombie from ps.
     Detached members remain restricted to the verified lease and stdio scans.
     """
+    if coordinator is not None:
+        if coordinator.completed:
+            return coordinator.result
+        if coordinator.last_cleanup_result is not None:
+            return coordinator.last_cleanup_result
     process_group_id = process.pid
-    try:
-        current_group = os.getpgid(process.pid)
-        if current_group != process_group_id:
-            raise OwnerLeaseError("reserved child PID/PGID boundary changed")
-    except ProcessLookupError:
-        # The unreaped Popen child still reserves its numeric PID=PGID even
-        # when Darwin no longer reports the zombie leader through getpgid().
-        # Keep the owned numeric group for the TERM/KILL boundary.
-        pass
+
+    def reap() -> int:
+        if reap_callback is not None:
+            return reap_callback()
+        return process.wait()
+
     scanner_error = False
     try:
-        os.killpg(process_group_id, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+        _signal_reserved_group_once(process_group_id, signal.SIGTERM, coordinator)
+    except OwnerLeaseError:
+        scanner_error = True
     try:
         if lease_configuration is not None:
-            _signal_lease_holders(lease_configuration, signal.SIGTERM)
+            _signal_lease_holders(
+                lease_configuration,
+                signal.SIGTERM,
+                coordinator=coordinator,
+                covered_group_id=process_group_id,
+            )
         if secondary_configuration is not None:
-            _signal_secondary_holders(secondary_configuration, signal.SIGTERM)
+            _signal_secondary_holders(
+                secondary_configuration,
+                signal.SIGTERM,
+                coordinator=coordinator,
+                covered_group_id=process_group_id,
+            )
     except OwnerLeaseError:
         scanner_error = True
 
@@ -902,7 +1135,7 @@ def _emergency_cleanup_reserved_child(
             scanner_error = True
             break
         if group_empty and lease_empty and secondary_empty:
-            process.wait()
+            reap()
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -911,14 +1144,24 @@ def _emergency_cleanup_reserved_child(
 
     try:
         # The unreaped Popen child keeps this numeric PGID owned for KILL too.
-        os.killpg(process_group_id, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        _signal_reserved_group_once(process_group_id, signal.SIGKILL, coordinator)
+    except OwnerLeaseError:
+        scanner_error = True
     try:
         if lease_configuration is not None:
-            _signal_lease_holders(lease_configuration, signal.SIGKILL)
+            _signal_lease_holders(
+                lease_configuration,
+                signal.SIGKILL,
+                coordinator=coordinator,
+                covered_group_id=process_group_id,
+            )
         if secondary_configuration is not None:
-            _signal_secondary_holders(secondary_configuration, signal.SIGKILL)
+            _signal_secondary_holders(
+                secondary_configuration,
+                signal.SIGKILL,
+                coordinator=coordinator,
+                covered_group_id=process_group_id,
+            )
     except OwnerLeaseError:
         scanner_error = True
 
@@ -940,18 +1183,14 @@ def _emergency_cleanup_reserved_child(
             lease_empty = False
             secondary_empty = False
         if group_empty and lease_empty and secondary_empty:
-            process.wait()
+            reap()
             return not scanner_error
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             break
         time.sleep(min(0.02, remaining))
-    # KILL was already sent through the Popen-owned numeric PGID. Reap the
-    # direct child even when a holder scanner was anomalous, then fail closed.
-    try:
-        process.wait()
-    except ChildProcessError:
-        pass
+    # Do not introduce an unbounded wait after an unverifiable cleanup.  The
+    # caller retains the coordinator failure and state for an owner-side retry.
     return False
 
 
@@ -1092,6 +1331,7 @@ def run_command(
     previous_handlers: dict[int, signal.Handlers] = {}
     process_reaped = False
     return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+    coordinator = _CleanupCoordinator()
 
     def reap_process() -> int:
         nonlocal process_reaped
@@ -1099,46 +1339,89 @@ def run_command(
             raise ChildProcessError("managed process was not spawned")
         if process_reaped:
             return process.returncode if process.returncode is not None else 0
-        result = process.wait()
+        result = coordinator.wait_once(process.wait)
         process_reaped = True
         return result
 
-    def emergency_cleanup_if_unreaped() -> bool:
-        nonlocal process_reaped
-        if process is None or process_reaped:
-            return False
-        try:
-            cleanup_result = _emergency_cleanup_reserved_child(
-                process,
-                grace_seconds,
-                lease_configuration,
-                secondary_configuration,
-            )
-        except OwnerLeaseError:
-            # Popen(start_new_session=True) owns the unreaped PID=PGID boundary.
-            # If a holder scanner fails before the helper can finish, retain that
-            # capability for a bounded TERM/KILL and always reap the direct child.
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=grace_seconds)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-                process.wait()
-            cleanup_result = False
-        process_reaped = True
-        return cleanup_result
+    def set_cleanup_signal_policy() -> None:
+        for signum in HANDLED_SIGNALS:
+            signal.signal(signum, signal.SIG_IGN)
 
-    def handle_signal(signum: int, _frame) -> NoReturn:
+    def coordinated_cleanup() -> bool:
+        """Run normal or reservation emergency cleanup exactly once."""
+        nonlocal return_code
+        if coordinator.completed:
+            return coordinator.result
+        if process is None:
+            coordinator.finish(True)
+            return True
+
+        owner = "normal" if saved_identity is not None else "emergency"
+        if not coordinator.begin(owner):
+            return coordinator.result
+        cleanup_succeeded = False
+        try:
+            if saved_identity is not None:
+                try:
+                    cleanup_succeeded = terminate_process_group(
+                        process,
+                        grace_seconds,
+                        saved_identity,
+                        lease_configuration,
+                        saved_members,
+                        secondary_configuration,
+                        coordinator=coordinator,
+                    )
+                except OwnerLeaseError:
+                    cleanup_succeeded = False
+
+            if not cleanup_succeeded and not process_reaped:
+                if not coordinator.emergency_invocations:
+                    coordinator.begin_emergency_fallback()
+                # A failed normal phase may still use the same coordinator's
+                # emergency owner; a successful phase is immutable and is
+                # never re-entered by finally/emergency callers.
+                coordinator.last_cleanup_result = None
+                coordinator.phase = "term"
+                try:
+                    cleanup_succeeded = _emergency_cleanup_reserved_child(
+                        process,
+                        grace_seconds,
+                        lease_configuration,
+                        secondary_configuration,
+                        coordinator=coordinator,
+                        reap_callback=reap_process,
+                    )
+                except (OwnerLeaseError, ChildProcessError):
+                    cleanup_succeeded = False
+
+            if cleanup_succeeded and not process_reaped:
+                coordinator.phase = "wait"
+                reap_process()
+            if cleanup_succeeded:
+                coordinator.finish(True)
+            else:
+                coordinator.finish(False)
+        except (OwnerLeaseError, ChildProcessError, OSError):
+            coordinator.finish(False)
+            cleanup_succeeded = False
+        if not cleanup_succeeded:
+            return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+            _append_diagnostic(
+                log_file,
+                "cleanup coordinator failed "
+                f"owner={coordinator.owner} phase={coordinator.phase} "
+                f"term_group={len(coordinator.term_group_ledger)} "
+                f"kill_group={len(coordinator.kill_group_ledger)} "
+                f"wait={coordinator.wait_count}",
+            )
+        return cleanup_succeeded
+
+    def handle_signal(signum: int, _frame) -> None:
+        if coordinator.interrupt_dispatched:
+            return
+        coordinator.interrupt_dispatched = True
+        coordinator.record_signal(signum)
         raise CommandInterrupted(signum)
 
     with _open_log(log_path) as log_file:
@@ -1147,164 +1430,102 @@ def run_command(
             for signum in HANDLED_SIGNALS:
                 previous_handlers[signum] = signal.getsignal(signum)
                 signal.signal(signum, handle_signal)
+            reservation_identity: dict[str, str] | None = None
+            coordinator.phase = "reservation"
+            reservation_mask = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
             try:
-                reservation_identity: dict[str, str] | None = None
-                reservation_mask = None
-                try:
-                    reservation_mask = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
-                    try:
-                        process = subprocess.Popen(
-                            command,
-                            stdout=log_file,
-                            stderr=subprocess.STDOUT,
-                            start_new_session=True,
-                            preexec_fn=_unblock_handled_signals_in_child,
-                            **({"pass_fds": (owner_lease_fd,)} if owner_lease_fd is not None else {}),
-                        )
-                        reservation_identity = _process_identity(process.pid)
-                        saved_identity = _reserve_process_identity(process.pid, reservation_identity)
-                    except OwnerLeaseError as reservation_error:
-                        if process is not None and saved_identity is None:
-                            fallback_identity = (
-                                reservation_error.last_identity
-                                if isinstance(reservation_error, ProcessIdentityReservationError)
-                                else None
-                            ) or reservation_identity
-                            if fallback_identity is None:
-                                try:
-                                    fallback_identity = _process_identity(process.pid)
-                                except OwnerLeaseError:
-                                    fallback_identity = None
-                            if fallback_identity is not None:
-                                saved_identity = fallback_identity
-                                saved_members.append(saved_identity)
-                                try:
-                                    cleanup_succeeded = terminate_process_group(
-                                        process,
-                                        grace_seconds,
-                                        saved_identity,
-                                        lease_configuration,
-                                        saved_members,
-                                        secondary_configuration,
-                                    )
-                                except OwnerLeaseError:
-                                    cleanup_succeeded = False
-                                if not cleanup_succeeded:
-                                    cleanup_succeeded = emergency_cleanup_if_unreaped()
-                                if cleanup_succeeded:
-                                    reap_process()
-                            else:
-                                emergency_cleanup_if_unreaped()
-                        raise
-                finally:
-                    if reservation_mask is not None:
-                        signal.pthread_sigmask(signal.SIG_SETMASK, reservation_mask)
+                process = subprocess.Popen(
+                    command,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    preexec_fn=_unblock_handled_signals_in_child,
+                    **({"pass_fds": (owner_lease_fd,)} if owner_lease_fd is not None else {}),
+                )
+                reservation_identity = _process_identity(process.pid)
+                saved_identity = _reserve_process_identity(process.pid, reservation_identity)
                 saved_members.append(saved_identity)
-                handoff_record = os.environ.get("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD")
-                if handoff_record:
-                    publish_handoff_record(Path(handoff_record), process, saved_identity)
-                try:
-                    _wait_for_process_exit(
-                        process,
-                        timeout_seconds,
-                        saved_members,
-                        int(saved_identity["pgid"]),
-                        saved_identity,
-                    )
-                except subprocess.TimeoutExpired:
-                    for signum in HANDLED_SIGNALS:
-                        signal.signal(signum, signal.SIG_IGN)
-                    cleanup_succeeded = terminate_process_group(
-                        process,
-                        grace_seconds,
-                        saved_identity,
-                        lease_configuration,
-                        saved_members,
-                        secondary_configuration,
-                    )
-                    _append_diagnostic(log_file, f"timeout after {timeout_seconds:g}s")
+            finally:
+                # The parent remains masked until the complete start/identity
+                # reservation is fixed.  Any pending signal is delivered at
+                # this one boundary and enters the coordinator once.
+                signal.pthread_sigmask(signal.SIG_SETMASK, reservation_mask)
+                coordinator.phase = "idle"
+
+            handoff_record = os.environ.get("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD")
+            if handoff_record:
+                publish_handoff_record(Path(handoff_record), process, saved_identity)
+            try:
+                _wait_for_process_exit(
+                    process,
+                    timeout_seconds,
+                    saved_members,
+                    int(saved_identity["pgid"]),
+                    saved_identity,
+                )
+            except subprocess.TimeoutExpired:
+                set_cleanup_signal_policy()
+                cleanup_succeeded = coordinated_cleanup()
+                _append_diagnostic(log_file, f"timeout after {timeout_seconds:g}s")
+                if cleanup_succeeded:
+                    return_code = TIMEOUT_EXIT_CODE
+                else:
+                    _append_diagnostic(log_file, "failed to clean process group after timeout")
+                    return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+            else:
+                surviving_processes = _verified_group_members(
+                    int(saved_identity["pgid"]), saved_members, saved_identity
+                )
+                if lease_configuration is not None:
+                    surviving_processes += _lease_holders_except_runner(lease_configuration)
+                if secondary_configuration is not None:
+                    surviving_processes += _secondary_holders_except_runner(secondary_configuration)
+                if surviving_processes:
+                    original_return_code = "unavailable before cleanup"
+                    cleanup_succeeded = coordinated_cleanup()
                     if cleanup_succeeded:
-                        reap_process()
-                        return_code = TIMEOUT_EXIT_CODE
+                        original_return_code = reap_process()
+                        _append_diagnostic(
+                            log_file,
+                            f"cleaned surviving owned process after command exit {original_return_code}",
+                        )
+                        # A detached holder after a successful direct command
+                        # is still a runner contract failure, even when it was
+                        # recovered successfully.
+                        return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
                     else:
-                        _append_diagnostic(log_file, "failed to clean process group after timeout")
+                        _append_diagnostic(
+                            log_file,
+                            f"failed to clean surviving owned process after command exit {original_return_code}",
+                        )
                         return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
                 else:
-                    surviving_processes = _verified_group_members(
-                        int(saved_identity["pgid"]), saved_members, saved_identity
-                    )
-                    if lease_configuration is not None:
-                        surviving_processes += _lease_holders_except_runner(lease_configuration)
-                    if secondary_configuration is not None:
-                        surviving_processes += _secondary_holders_except_runner(secondary_configuration)
-                    if surviving_processes:
-                        original_return_code = "unavailable before cleanup"
-                        cleanup_succeeded = terminate_process_group(
-                            process,
-                            grace_seconds,
-                            saved_identity,
-                            lease_configuration,
-                            saved_members,
-                            secondary_configuration,
-                        )
-                        if cleanup_succeeded:
-                            original_return_code = reap_process()
-                            _append_diagnostic(
-                                log_file,
-                                f"cleaned surviving owned process after command exit {original_return_code}",
-                            )
-                            # A detached holder after a successful direct command
-                            # is still a runner contract failure, even when it was
-                            # recovered successfully.
-                            return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
-                        else:
-                            _append_diagnostic(
-                                log_file,
-                                f"failed to clean surviving owned process after command exit {original_return_code}",
-                            )
-                            return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
-                    else:
-                        return_code = reap_process()
-            except CommandInterrupted as interrupted:
-                for signum in HANDLED_SIGNALS:
-                    signal.signal(signum, signal.SIG_IGN)
-                cleanup_succeeded = True
-                if process is not None and saved_identity is not None:
-                    cleanup_succeeded = terminate_process_group(
-                        process,
-                        grace_seconds,
-                        saved_identity,
-                        lease_configuration,
-                        saved_members,
-                        secondary_configuration,
-                    )
-                elif process is not None:
-                    cleanup_succeeded = emergency_cleanup_if_unreaped()
-                signal_name = signal.Signals(interrupted.signum).name
-                _append_diagnostic(log_file, f"interrupted by {signal_name}")
-                if cleanup_succeeded:
-                    if process is not None:
-                        reap_process()
-                    return_code = 128 + interrupted.signum
-                else:
-                    _append_diagnostic(log_file, "failed to clean process group after interrupt")
-                    return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
-            except OwnerLeaseError as error:
-                if process is not None and not process_reaped:
-                    try:
-                        emergency_cleanup_if_unreaped()
-                    except OwnerLeaseError as cleanup_error:
-                        error = OwnerLeaseError(f"{error}; emergency cleanup failed: {cleanup_error}")
-                _append_diagnostic(log_file, str(error))
+                    return_code = reap_process()
+                    # A direct child with no surviving owned members has
+                    # completed cleanup by the single wait boundary.  Mark it
+                    # complete before finally can inspect a reaped PID.
+                    coordinator.finish(True)
+        except CommandInterrupted as interrupted:
+            set_cleanup_signal_policy()
+            cleanup_succeeded = coordinated_cleanup()
+            signal_name = signal.Signals(interrupted.signum).name
+            _append_diagnostic(log_file, f"interrupted by {signal_name}")
+            if cleanup_succeeded:
+                return_code = 128 + (coordinator.pending_signal or interrupted.signum)
+            else:
+                _append_diagnostic(log_file, "failed to clean process group after interrupt")
                 return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+        except OwnerLeaseError as error:
+            set_cleanup_signal_policy()
+            cleanup_succeeded = coordinated_cleanup()
+            _append_diagnostic(log_file, str(error))
+            return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
         finally:
-            for signum in previous_handlers:
-                signal.signal(signum, signal.SIG_IGN)
-            if process is not None:
+            if process is not None and not coordinator.completed:
                 try:
-                    if saved_identity is None:
-                        emergency_cleanup_if_unreaped()
-                    else:
+                    set_cleanup_signal_policy()
+                    needs_cleanup = saved_identity is None or not process_reaped
+                    if saved_identity is not None and process_reaped:
                         needs_cleanup = bool(
                             _verified_group_members(
                                 int(saved_identity["pgid"]), saved_members, saved_identity
@@ -1316,27 +1537,27 @@ def run_command(
                             needs_cleanup = needs_cleanup or bool(
                                 _secondary_holders_except_runner(secondary_configuration)
                             )
-                        if needs_cleanup:
-                            cleanup_succeeded = terminate_process_group(
-                                process,
-                                grace_seconds,
-                                saved_identity,
-                                lease_configuration,
-                                saved_members,
-                                secondary_configuration,
-                            )
-                            if cleanup_succeeded:
-                                reap_process()
-                        if not process_reaped:
-                            emergency_cleanup_if_unreaped()
-                except OwnerLeaseError as error:
-                    if not process_reaped:
-                        emergency_cleanup_if_unreaped()
+                    if needs_cleanup:
+                        if not coordinated_cleanup():
+                            return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+                except (OwnerLeaseError, ChildProcessError):
+                    coordinator.failure = True
+                    return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
             for signum, previous_handler in previous_handlers.items():
                 signal.signal(signum, previous_handler)
 
     if echo:
         replay_log(log_path)
+    # Cleanup ownership is the strongest result.  A pending signal is only
+    # observable as 128+signal after the single coordinator has completed.
+    if coordinator.failure or (coordinator.completed and not coordinator.result):
+        return PROCESS_GROUP_CLEANUP_EXIT_CODE
+    if coordinator.pending_signal is not None:
+        return 128 + coordinator.pending_signal
+    if return_code == PROCESS_GROUP_CLEANUP_EXIT_CODE:
+        return PROCESS_GROUP_CLEANUP_EXIT_CODE
+    if return_code == TIMEOUT_EXIT_CODE:
+        return TIMEOUT_EXIT_CODE
     if return_code < 0:
         return 128 - return_code
     return return_code

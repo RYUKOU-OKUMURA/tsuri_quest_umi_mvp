@@ -2,6 +2,325 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+b3_reservation_focus_root=""
+cleanup_b3_reservation_focus() {
+    if [[ -n "$b3_reservation_focus_root" && -d "$b3_reservation_focus_root" && ! -L "$b3_reservation_focus_root" ]]; then
+        find "$b3_reservation_focus_root" -depth -delete 2>/dev/null || true
+    fi
+}
+
+run_b3_reservation_signal_focus() {
+    local focus_status
+    b3_reservation_focus_root="$(mktemp -d /private/tmp/tsuri_title_lease_b3_reservation.XXXXXX)"
+    trap cleanup_b3_reservation_focus EXIT
+    set +e
+    python3 - "$ROOT/tools/export_command_runner.py" "$b3_reservation_focus_root" <<'PY'
+import importlib.util
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+module_path, raw_root = sys.argv[1:]
+root = Path(raw_root)
+spec = importlib.util.spec_from_file_location("b3_reservation_runner", module_path)
+assert spec is not None and spec.loader is not None
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+lease_path = root / "owner.lease"
+fd = os.open(
+    lease_path,
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+    0o600,
+)
+try:
+    lease_stat = os.fstat(fd)
+    assert lease_stat.st_uid == os.getuid() and stat.S_ISREG(lease_stat.st_mode)
+    lease_identity = f"{lease_stat.st_dev}:{lease_stat.st_ino}"
+finally:
+    os.close(fd)
+
+ready = root / "ready"
+inner_pid = root / "inner.pid"
+child_script = root / "child.py"
+child_script.write_text(
+    "import os, pathlib, signal, subprocess, sys, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "inner = subprocess.Popen([sys.executable, '-c', "
+    "'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'"
+    "], pass_fds=(9,))\n"
+    f"pathlib.Path({str(inner_pid)!r}).write_text(str(inner.pid))\n"
+    f"pathlib.Path({str(ready)!r}).write_text('ready')\n"
+    "os.kill(os.getppid(), signal.SIGTERM)\n"
+    "time.sleep(30)\n",
+    encoding="utf-8",
+)
+module.os.environ[module.OWNER_LEASE_PATH_ENV] = str(lease_path)
+module.os.environ[module.OWNER_LEASE_ID_ENV] = lease_identity
+
+trace = []
+counts = {"individual_term": 0, "individual_kill": 0, "wait": 0, "emergency": 0, "dispatch": 0, "covered": 0}
+original_killpg = module.os.killpg
+original_reserve = module._reserve_process_identity
+original_lease_signal = module._signal_one_lease_holder
+original_secondary_signal = module._signal_one_secondary_holder
+original_begin = module._CleanupCoordinator.begin
+original_wait_once = module._CleanupCoordinator.wait_once
+original_record_signal = module._CleanupCoordinator.record_signal
+original_reserved_group = module._signal_reserved_group_once
+
+def traced_killpg(process_group, signum):
+    trace.append((process_group, signum))
+    return original_killpg(process_group, signum)
+
+def traced_lease_signal(*args, **kwargs):
+    if args[2] == signal.SIGTERM:
+        counts["individual_term"] += 1
+    else:
+        counts["individual_kill"] += 1
+    return original_lease_signal(*args, **kwargs)
+
+def traced_secondary_signal(*args, **kwargs):
+    if args[2] == signal.SIGTERM:
+        counts["individual_term"] += 1
+    else:
+        counts["individual_kill"] += 1
+    return original_secondary_signal(*args, **kwargs)
+
+def traced_begin(self, owner):
+    if owner == "emergency":
+        counts["emergency"] += 1
+    return original_begin(self, owner)
+
+def traced_wait_once(self, callback):
+    counts["wait"] += 1
+    return original_wait_once(self, callback)
+
+def traced_record_signal(self, signum):
+    counts["dispatch"] += 1
+    return original_record_signal(self, signum)
+
+def traced_reserved_group(process_group, signum, coordinator=None):
+    result = original_reserved_group(process_group, signum, coordinator)
+    if coordinator is not None:
+        counts["covered"] += len(coordinator.group_covered.get(signum, set()))
+    return result
+
+def blocked_reservation(process_id, initial_identity):
+    deadline = time.monotonic() + 3.0
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert ready.exists()
+    # The fixture has sent the real SIGTERM while the parent mask is active.
+    time.sleep(0.12)
+    raise module.ProcessIdentityReservationError("B3 blocked reservation", initial_identity)
+
+module.os.killpg = traced_killpg
+module._signal_one_lease_holder = traced_lease_signal
+module._signal_one_secondary_holder = traced_secondary_signal
+module._CleanupCoordinator.begin = traced_begin
+module._CleanupCoordinator.wait_once = traced_wait_once
+module._CleanupCoordinator.record_signal = traced_record_signal
+module._signal_reserved_group_once = traced_reserved_group
+module._reserve_process_identity = blocked_reservation
+try:
+    result = module.run_command(
+        [sys.executable, str(child_script)],
+        timeout_seconds=5.0,
+        grace_seconds=0.1,
+        log_path=root / "runner.log",
+        echo=False,
+    )
+finally:
+    module.os.killpg = original_killpg
+    module._signal_one_lease_holder = original_lease_signal
+    module._signal_one_secondary_holder = original_secondary_signal
+    module._CleanupCoordinator.begin = original_begin
+    module._CleanupCoordinator.wait_once = original_wait_once
+    module._CleanupCoordinator.record_signal = original_record_signal
+    module._signal_reserved_group_once = original_reserved_group
+    module._reserve_process_identity = original_reserve
+
+assert result == 128 + signal.SIGTERM, result
+assert counts["individual_term"] == 0 and counts["individual_kill"] == 0, counts
+assert counts["wait"] == 1 and counts["emergency"] == 1 and counts["dispatch"] == 1, counts
+assert counts["covered"] > 0, counts
+assert [signum for _group, signum in trace] == [signal.SIGTERM, signal.SIGKILL], trace
+assert len({(group, signum) for group, signum in trace}) == 2
+
+def assert_retired(pid):
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        state = module._process_field(pid, "stat")
+        if state.startswith("Z"):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"B3 reservation child survived: {pid}")
+
+assert inner_pid.is_file()
+assert_retired(int(inner_pid.read_text(encoding="utf-8")))
+holders = [holder for holder in module.scan_owner_lease_holders(str(lease_path), lease_identity) if holder.pid != os.getpid()]
+assert holders == holders[:0], holders
+lease_path.unlink()
+print("title_exterior_lease_negative_contract: B3 reservation signal pass rc=143 emergency=1 dispatch=1 covered>0 group_term=1 group_kill=1 individual=0 wait=1 residue=0")
+PY
+    focus_status=$?
+    set -e
+    [[ "$focus_status" == "0" ]] || return 125
+    trap - EXIT
+    cleanup_b3_reservation_focus
+    b3_reservation_focus_root=""
+}
+
+if [[ "${1:-}" == "--b3-reservation-signal-focus" ]]; then
+    run_b3_reservation_signal_focus
+    exit $?
+fi
+
+b3_duplicate_focus_root=""
+cleanup_b3_duplicate_focus() {
+    if [[ -n "$b3_duplicate_focus_root" && -d "$b3_duplicate_focus_root" && ! -L "$b3_duplicate_focus_root" ]]; then
+        find "$b3_duplicate_focus_root" -depth -delete 2>/dev/null || true
+    fi
+}
+
+run_b3_duplicate_cleanup_focus() {
+    local focus_status
+    b3_duplicate_focus_root="$(mktemp -d /private/tmp/tsuri_title_lease_b3_duplicate.XXXXXX)"
+    trap cleanup_b3_duplicate_focus EXIT
+    set +e
+    python3 - "$ROOT/tools/export_command_runner.py" "$b3_duplicate_focus_root" <<'PY'
+import importlib.util
+import os
+from pathlib import Path
+import signal
+import stat
+import sys
+import time
+
+module_path, raw_root = sys.argv[1:]
+root = Path(raw_root)
+spec = importlib.util.spec_from_file_location("b3_duplicate_runner", module_path)
+assert spec is not None and spec.loader is not None
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+lease_path = root / "owner.lease"
+fd = os.open(lease_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    value = os.fstat(fd)
+    assert value.st_uid == os.getuid() and stat.S_ISREG(value.st_mode)
+    lease_identity = f"{value.st_dev}:{value.st_ino}"
+finally:
+    os.close(fd)
+
+descendant_pid = root / "descendant.pid"
+child_script = root / "child.py"
+child_script.write_text(
+    "import pathlib, signal, subprocess, sys, time\n"
+    "descendant = subprocess.Popen([sys.executable, '-c', "
+    "'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'"
+    "], pass_fds=(9,))\n"
+    f"pathlib.Path({str(descendant_pid)!r}).write_text(str(descendant.pid))\n"
+    "time.sleep(0.05)\n",
+    encoding="utf-8",
+)
+module.os.environ[module.OWNER_LEASE_PATH_ENV] = str(lease_path)
+module.os.environ[module.OWNER_LEASE_ID_ENV] = lease_identity
+
+trace = []
+counts = {"wait": 0, "duplicate_emergency": 0}
+original_killpg = module.os.killpg
+original_terminate = module.terminate_process_group
+original_emergency = module._emergency_cleanup_reserved_child
+original_wait_once = module._CleanupCoordinator.wait_once
+
+def traced_killpg(process_group, signum):
+    trace.append((process_group, signum))
+    return original_killpg(process_group, signum)
+
+def traced_wait_once(self, callback):
+    counts["wait"] += 1
+    return original_wait_once(self, callback)
+
+def duplicate_request(*args, **kwargs):
+    result = original_terminate(*args, **kwargs)
+    duplicate = original_terminate(*args, **kwargs)
+    assert duplicate == result
+    process, grace, _saved_identity, lease_config, _members, secondary_config = args
+    coordinator = kwargs["coordinator"]
+    emergency = original_emergency(
+        process,
+        grace,
+        lease_config,
+        secondary_config,
+        coordinator=coordinator,
+        reap_callback=lambda: 0,
+    )
+    assert emergency == result
+    counts["duplicate_emergency"] += 1
+    return result
+
+module.os.killpg = traced_killpg
+module.terminate_process_group = duplicate_request
+module._CleanupCoordinator.wait_once = traced_wait_once
+try:
+    result = module.run_command(
+        [sys.executable, str(child_script)],
+        timeout_seconds=5.0,
+        grace_seconds=0.1,
+        log_path=root / "runner.log",
+        echo=False,
+    )
+finally:
+    module.os.killpg = original_killpg
+    module.terminate_process_group = original_terminate
+    module._CleanupCoordinator.wait_once = original_wait_once
+
+assert result == 125, result
+assert [signum for _group, signum in trace] == [signal.SIGTERM, signal.SIGKILL], trace
+assert counts == {"wait": 1, "duplicate_emergency": 1}, counts
+assert descendant_pid.is_file()
+pid = int(descendant_pid.read_text(encoding="utf-8"))
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        break
+    if module._process_field(pid, "stat").startswith("Z"):
+        break
+    time.sleep(0.02)
+else:
+    raise AssertionError(f"B3 duplicate descendant survived: {pid}")
+holders = [holder for holder in module.scan_owner_lease_holders(str(lease_path), lease_identity) if holder.pid != os.getpid()]
+assert not holders, holders
+lease_path.unlink()
+print("title_exterior_lease_negative_contract: B3 duplicate cleanup pass rc=125 group_term=1 group_kill=1 emergency_extra=0 wait=1 residue=0")
+PY
+    focus_status=$?
+    set -e
+    [[ "$focus_status" == "0" ]] || return 125
+    trap - EXIT
+    cleanup_b3_duplicate_focus
+    b3_duplicate_focus_root=""
+}
+
+if [[ "${1:-}" == "--b3-duplicate-cleanup-focus" ]]; then
+    run_b3_duplicate_cleanup_focus
+    exit $?
+fi
+
 duplicate_signal_focus_root=""
 cleanup_duplicate_signal_focus() {
     if [[ -n "$duplicate_signal_focus_root" && -d "$duplicate_signal_focus_root" && ! -L "$duplicate_signal_focus_root" ]]; then
