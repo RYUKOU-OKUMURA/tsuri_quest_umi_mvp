@@ -253,57 +253,12 @@ atomic_replace_persist_locked() {
 
 cleanup_restore_barrier_marker() {
   [[ "$restore_barrier_marker_created" == "1" && -n "${barrier_marker:-}" ]] || return 0
-  if python3 - "$barrier_marker" "$restore_barrier_marker_inode" "$restore_barrier_marker_owner" "$restore_barrier_marker_content" <<'PY'
-import os
-import pwd
-import sys
-
-path, expected_dev_inode, expected_owner, expected_content = sys.argv[1:]
-parent, name = os.path.split(path)
-directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-try:
-    directory_fd = os.open(parent, directory_flags)
-    try:
-        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        file_fd = os.open(name, file_flags, dir_fd=directory_fd)
-        try:
-            stat_result = os.fstat(file_fd)
-            content = os.read(file_fd, 1 << 20)
-            if f"{stat_result.st_dev}:{stat_result.st_ino}" != expected_dev_inode or pwd.getpwuid(stat_result.st_uid).pw_name != expected_owner or content != (expected_content + "\n").encode():
-                raise RuntimeError("restore barrier marker identity/content mismatch")
-        finally:
-            os.close(file_fd)
-        quarantine = f".{name}.owned.{os.getpid()}"
-        os.mkdir(os.path.join(parent, quarantine), 0o700)
-        quarantine_fd = os.open(os.path.join(parent, quarantine), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=directory_fd)
-        try:
-            os.rename(name, "marker", src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
-            moved_fd = os.open("marker", file_flags, dir_fd=quarantine_fd)
-            try:
-                quarantine_stat = os.fstat(moved_fd)
-                quarantine_content = os.read(moved_fd, 1 << 20)
-                if (f"{quarantine_stat.st_dev}:{quarantine_stat.st_ino}" != expected_dev_inode
-                        or pwd.getpwuid(quarantine_stat.st_uid).pw_name != expected_owner
-                        or quarantine_content != (expected_content + "\n").encode()):
-                    raise RuntimeError("restore barrier marker quarantine identity/content changed")
-            finally:
-                os.close(moved_fd)
-            os.unlink("marker", dir_fd=quarantine_fd)
-        finally:
-            os.close(quarantine_fd)
-        os.rmdir(os.path.join(parent, quarantine))
-    finally:
-        os.close(directory_fd)
-except (OSError, RuntimeError) as error:
-    print(f"safe restore barrier marker cleanup refused: {error}", file=sys.stderr)
-    raise SystemExit(1)
-PY
-  then
-    restore_barrier_marker_created=0
-  else
+  if ! title_exterior_remove_barrier_marker_with_identity \
+      "$barrier_marker" "$restore_barrier_marker_inode" "$restore_barrier_marker_owner" "$restore_barrier_marker_content"; then
     echo "persist restore barrier marker ownership changed; preserving it: $barrier_marker" >&2
     return 1
   fi
+  restore_barrier_marker_created=0
 }
 
 snapshot_persist_evidence() {

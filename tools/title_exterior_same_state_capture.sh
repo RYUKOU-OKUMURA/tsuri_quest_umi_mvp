@@ -216,70 +216,9 @@ cleanup_capture() {
 		find "$transaction_root" -depth -delete
 	fi
 	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" ]]; then
-		if ! python3 - "$pause_marker" "$pause_marker_device_inode" "$pause_marker_owner" "$pause_marker_content" <<'PY'
-import os
-import pwd
-import sys
-
-path, expected_dev_inode, expected_owner, expected_content = sys.argv[1:]
-parent, name = os.path.split(path)
-directory_flags = os.O_RDONLY
-directory_flags |= getattr(os, "O_DIRECTORY", 0)
-directory_flags |= getattr(os, "O_NOFOLLOW", 0)
-try:
-    directory_fd = os.open(parent, directory_flags)
-    try:
-        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        file_fd = os.open(name, file_flags, dir_fd=directory_fd)
-        try:
-            stat_result = os.fstat(file_fd)
-            actual_dev_inode = f"{stat_result.st_dev}:{stat_result.st_ino}"
-            actual_owner = pwd.getpwuid(stat_result.st_uid).pw_name
-            content = b""
-            while True:
-                chunk = os.read(file_fd, 4096)
-                if not chunk:
-                    break
-                content += chunk
-            expected_bytes = (expected_content + "\n").encode()
-            if actual_dev_inode != expected_dev_inode or actual_owner != expected_owner or content != expected_bytes:
-                raise RuntimeError("marker identity/content mismatch")
-        finally:
-            os.close(file_fd)
-        quarantine = f".{name}.owned.{os.getpid()}"
-        # A private directory makes the rename destination non-replaceable by
-        # a concurrent entry. A swapped source is quarantined and then fails
-        # identity/content validation without deleting the unrelated entry.
-        os.mkdir(os.path.join(parent, quarantine), 0o700)
-        quarantine_fd = os.open(os.path.join(parent, quarantine), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=directory_fd)
-        try:
-            os.rename(name, "marker", src_dir_fd=directory_fd, dst_dir_fd=quarantine_fd)
-            moved_fd = os.open("marker", file_flags, dir_fd=quarantine_fd)
-            try:
-                quarantine_stat = os.fstat(moved_fd)
-                quarantine_content = b""
-                while True:
-                    chunk = os.read(moved_fd, 4096)
-                    if not chunk:
-                        break
-                    quarantine_content += chunk
-                if f"{quarantine_stat.st_dev}:{quarantine_stat.st_ino}" != expected_dev_inode or pwd.getpwuid(quarantine_stat.st_uid).pw_name != expected_owner or quarantine_content != expected_bytes:
-                    raise RuntimeError("marker quarantine identity/content mismatch")
-            finally:
-                os.close(moved_fd)
-            os.unlink("marker", dir_fd=quarantine_fd)
-        finally:
-            os.close(quarantine_fd)
-        os.rmdir(os.path.join(parent, quarantine))
-    finally:
-        os.close(directory_fd)
-except (OSError, RuntimeError) as error:
-    print(f"safe pause marker unlink refused: {error}", file=sys.stderr)
-    raise SystemExit(1)
-PY
+		if ! title_exterior_remove_barrier_marker_with_identity \
+			"$pause_marker" "$pause_marker_device_inode" "$pause_marker_owner" "$pause_marker_content";
 		then
-			:
-		else
 			exit_status=125
 			echo "same-state pause marker ownership/content changed; refusing cleanup: $pause_marker" >&2
 		fi

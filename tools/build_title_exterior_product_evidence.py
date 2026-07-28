@@ -6,10 +6,11 @@ from __future__ import annotations
 import sys
 import os
 import subprocess
-import tempfile
 import time
 import re
 import signal
+import secrets
+import stat
 from pathlib import Path
 
 from PIL import Image, ImageChops
@@ -134,6 +135,76 @@ def _assert_lock_snapshot(snapshot: dict[str, object] | None) -> None:
         raise RuntimeError("inherited evidence lock became unavailable before product publish") from error
 
 
+def _open_stable_evidence_dir(path: Path) -> tuple[int, str]:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    parent_fd = -1
+    directory_fd = -1
+    try:
+        parent_fd = os.open(path.parent, flags)
+        parent_stat = os.fstat(parent_fd)
+        parent_path_stat = os.stat(path.parent, follow_symlinks=False)
+        if (parent_stat.st_dev, parent_stat.st_ino) != (parent_path_stat.st_dev, parent_path_stat.st_ino):
+            raise RuntimeError("product evidence output parent identity changed while opening")
+        try:
+            directory_fd = os.open(path.name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            os.mkdir(path.name, 0o755, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            directory_fd = os.open(path.name, flags, dir_fd=parent_fd)
+    except OSError as error:
+        if directory_fd >= 0:
+            os.close(directory_fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
+        raise RuntimeError("product evidence output directory could not be opened without following symlinks") from error
+    except Exception:
+        if directory_fd >= 0:
+            os.close(directory_fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
+        raise
+    try:
+        directory_stat = os.fstat(directory_fd)
+        path_stat = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(directory_stat.st_mode)
+            or (directory_stat.st_dev, directory_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+        ):
+            raise RuntimeError("product evidence output directory identity changed while opening")
+        return directory_fd, f"{directory_stat.st_dev}:{directory_stat.st_ino}"
+    except Exception:
+        if directory_fd >= 0:
+            os.close(directory_fd)
+        raise
+    finally:
+        if parent_fd >= 0:
+            os.close(parent_fd)
+
+
+def _assert_evidence_dir_identity(directory_fd: int, evidence_dir: Path, expected_inode: str) -> None:
+    directory_stat = os.fstat(directory_fd)
+    try:
+        path_stat = os.stat(evidence_dir, follow_symlinks=False)
+    except OSError as error:
+        raise RuntimeError("product evidence output directory path became unavailable") from error
+    if (
+        f"{directory_stat.st_dev}:{directory_stat.st_ino}" != expected_inode
+        or f"{path_stat.st_dev}:{path_stat.st_ino}" != expected_inode
+    ):
+        raise RuntimeError("product evidence output directory identity changed before or after publish")
+
+
+def _create_temp_in_dir(directory_fd: int) -> tuple[int, str]:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    for _ in range(100):
+        basename = f".title_exterior_product_shrink.{secrets.token_hex(8)}.png"
+        try:
+            return os.open(basename, flags, 0o600, dir_fd=directory_fd), basename
+        except FileExistsError:
+            continue
+    raise RuntimeError("product evidence temporary file could not be created")
+
+
 def _pause_before_replace() -> None:
     marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_MARKER", "")
     if not marker_name:
@@ -222,7 +293,7 @@ def main() -> int:
         raise RuntimeError("canonical repository product evidence cannot override the production evidence lock path")
     if evidence_dir == canonical_evidence_dir and lock_snapshot is None:
         raise RuntimeError("product evidence requires the inherited U-04 evidence lock for the canonical directory")
-    evidence_dir.mkdir(parents=True, exist_ok=True)
+    evidence_dir_fd, evidence_dir_inode = _open_stable_evidence_dir(evidence_dir)
     with Image.open(ICON) as opened_icon:
         icon = opened_icon.convert("RGB")
     with Image.open(SPLASH) as opened_splash:
@@ -236,21 +307,34 @@ def main() -> int:
         shrink.paste(small, (x, (160 - size) // 2))
         x += size + 28
     product_target = evidence_dir / "2026-07-27_u04_product_icon_shrink.png"
-    temp_fd, temp_name = tempfile.mkstemp(prefix=".title_exterior_product_shrink.", suffix=".png", dir=evidence_dir)
-    os.close(temp_fd)
+    temp_fd, temp_basename = _create_temp_in_dir(evidence_dir_fd)
     preserve_temp = False
     barrier_info: tuple[Path, os.stat_result] | None = None
     try:
-        shrink.save(temp_name, format="PNG", optimize=False, compress_level=9)
+        with os.fdopen(temp_fd, "wb") as temp_stream:
+            temp_fd = -1
+            shrink.save(temp_stream, format="PNG", optimize=False, compress_level=9)
+            temp_stream.flush()
+            os.fsync(temp_stream.fileno())
+        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_inode)
         _assert_lock_snapshot(lock_snapshot)
         _pause_before_replace()
+        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_inode)
         _assert_lock_snapshot(lock_snapshot)
         barrier_info = _pause_after_lock_check()
+        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_inode)
         if lock_snapshot is None:
-            os.replace(temp_name, product_target)
+            os.rename(
+                temp_basename,
+                product_target.name,
+                src_dir_fd=evidence_dir_fd,
+                dst_dir_fd=evidence_dir_fd,
+            )
+            os.fsync(evidence_dir_fd)
+            _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_inode)
         else:
             atomic_replace(
-                Path(temp_name),
+                evidence_dir / temp_basename,
                 product_target,
                 lock_snapshot["lock_path"],
                 lock_snapshot["token_path"],
@@ -261,11 +345,17 @@ def main() -> int:
                 Path(os.environ["TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE"])
                 if barrier_info is not None else None,
                 lock_snapshot["mutex_path"],
+                source_dir_fd=evidence_dir_fd,
+                target_dir_fd=evidence_dir_fd,
+                source_name=temp_basename,
+                target_name=product_target.name,
+                target_dir_path=evidence_dir,
+                expected_target_dir_inode=evidence_dir_inode,
             )
         if barrier_info is not None:
             safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")
             barrier_info = None
-        temp_name = ""
+        temp_basename = ""
     except LockBoundaryError as error:
         preserve_temp = True
         raise RuntimeError("inherited evidence lock became unavailable before product publish") from error
@@ -278,11 +368,14 @@ def main() -> int:
                 safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")
             except (OSError, LockBoundaryError):
                 pass
-        if temp_name and not preserve_temp:
+        if temp_basename and not preserve_temp:
             try:
-                os.unlink(temp_name)
+                os.unlink(temp_basename, dir_fd=evidence_dir_fd)
             except FileNotFoundError:
                 pass
+        if temp_fd >= 0:
+            os.close(temp_fd)
+        os.close(evidence_dir_fd)
 
     boot_capture = evidence_dir / "2026-07-27_u04_boot_splash_runtime.png"
     if not boot_capture.is_file():

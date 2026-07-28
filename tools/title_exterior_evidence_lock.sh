@@ -75,12 +75,20 @@ title_exterior_prepare_barrier_marker() {
 }
 
 title_exterior_remove_barrier_marker() {
-	local marker="$1"
+	title_exterior_remove_barrier_marker_with_identity \
+		"$1" \
+		"$title_exterior_barrier_marker_inode" \
+		"$title_exterior_barrier_marker_owner" \
+		"$title_exterior_barrier_marker_content"
+}
+
+title_exterior_remove_barrier_marker_with_identity() {
+	local marker="$1" expected_inode="$2" expected_owner="$3" expected_content="$4"
 	local expected_uid helper_path
 	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
-	expected_uid="$(id -u "$title_exterior_barrier_marker_owner" 2>/dev/null || true)"
+	expected_uid="$(id -u "$expected_owner" 2>/dev/null || true)"
 	[[ "$expected_uid" =~ ^[0-9]+$ ]] || return 1
-	python3 - "$helper_path" "$marker" "$title_exterior_barrier_marker_inode" "$expected_uid" "$title_exterior_barrier_marker_content" <<'PY'
+	python3 - "$helper_path" "$marker" "$expected_inode" "$expected_uid" "$expected_content" <<'PY'
 import importlib.util
 import pathlib
 import sys
@@ -185,6 +193,7 @@ lock_matches_snapshot() {
 
 acquire_title_exterior_evidence_lock() {
 	local attempts=0 acquire_status helper_path acquire_output
+	local acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra parsed_output
 	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
 	validate_title_exterior_evidence_lock_path
 	if [[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" == "1" ]] && lock_matches_owner; then
@@ -202,7 +211,7 @@ acquire_title_exterior_evidence_lock() {
 		[[ "$acquire_status" == "0" ]] && break
 		if [[ "$acquire_status" != "75" ]]; then
 			echo "外装evidence publish lockのatomic取得に失敗しました: $TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" >&2
-			return 1
+			return 125
 		fi
 		attempts=$((attempts + 1))
 		if [[ "$attempts" -ge 600 ]]; then
@@ -211,11 +220,28 @@ acquire_title_exterior_evidence_lock() {
 		fi
 		sleep 0.1
 	done
-	IFS=$'\t' read -r TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN _acquire_lock_identity _acquire_token_identity <<<"$acquire_output"
-	[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID" == "$$" && -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" ]] || {
-		echo "外装evidence lock取得結果のowner/tokenが不正です" >&2
-		return 1
+	if [[ "$acquire_output" == *$'\n'* || "$acquire_output" == *$'\r'* ]]; then
+		echo "外装evidence lock取得結果に余分な行があります" >&2
+		return 125
+	fi
+	IFS=$'\t' read -r acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra <<<"$acquire_output"
+	parsed_output="${acquired_pid}"$'\t'"${acquired_token}"$'\t'"${acquired_inode}"$'\t'"${acquired_token_inode}"
+	[[ -z "$acquired_extra" && "$parsed_output" == "$acquire_output" ]] || {
+		echo "外装evidence lock取得結果は4フィールド固定ではありません" >&2
+		return 125
 	}
+	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$acquired_pid"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$acquired_token"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID="$acquired_pid"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN="$acquired_token"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE="$acquired_inode"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE="$acquired_token_inode"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=1
+	if [[ "$acquired_pid" != "$$" || ! "$acquired_token" =~ ^[0-9a-f]{32}$ || ! "$acquired_inode" =~ ^[0-9]+:[0-9]+$ || ! "$acquired_token_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+		echo "外装evidence lock取得結果のowner/token/inodeが不正です。helper経由でreleaseします" >&2
+		release_title_exterior_evidence_lock || true
+		return 125
+	fi
 	# A standalone helper may arrive with stale inherited lock variables from a
 	# caller that previously owned this path.  Once shlock has granted this
 	# process the lock, publish-time checks must use the new local owner/token.
@@ -224,23 +250,17 @@ acquire_title_exterior_evidence_lock() {
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
-	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=1
-	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID=""
-	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN=""
-	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE=""
-	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE=""
-	snapshot_title_exterior_evidence_lock || {
-		echo "外装evidence lockを取得したがowner snapshotを保存できませんでした" >&2
-		TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
-		return 1
-	}
-	trace_title_exterior_evidence_lock acquired
+	if ! trace_title_exterior_evidence_lock acquired; then
+		echo "外装evidence lock取得後のtraceに失敗しました。helper経由でreleaseします" >&2
+		release_title_exterior_evidence_lock || true
+		return 125
+	fi
 }
 
 release_title_exterior_evidence_lock() {
 	local helper_path
 	trace_title_exterior_evidence_lock release_attempt
-	if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED" != "1" || ! -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" ]]; then
+	if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED" != "1" ]]; then
 		return 0
 	fi
 	if [[ -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" || -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" ]]; then

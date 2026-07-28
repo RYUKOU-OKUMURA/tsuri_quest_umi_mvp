@@ -43,6 +43,40 @@ def _default_token_path(lock_path: Path) -> Path:
     return Path(f"{lock_path}.owner_token")
 
 
+def _token_entry_from_dir(parent_fd: int, token_name: str) -> tuple[os.stat_result, str]:
+    """Read and re-stat one token through the already validated parent FD."""
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    token_entry = os.stat(token_name, dir_fd=parent_fd, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(token_entry.st_mode)
+        or token_entry.st_uid != os.getuid()
+        or stat.S_IMODE(token_entry.st_mode) != 0o600
+    ):
+        raise LockBoundaryError("evidence lock token is not an owned 0600 regular file")
+    token_fd = os.open(token_name, os.O_RDONLY | nofollow | cloexec, dir_fd=parent_fd)
+    try:
+        token_stat = os.fstat(token_fd)
+        path_stat = os.stat(token_name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(token_stat.st_mode)
+            or token_stat.st_uid != os.getuid()
+            or stat.S_IMODE(token_stat.st_mode) != 0o600
+            or (token_stat.st_dev, token_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+            or (token_stat.st_dev, token_stat.st_ino) != (token_entry.st_dev, token_entry.st_ino)
+        ):
+            raise LockBoundaryError("evidence lock token path identity changed")
+        token = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
+    except (OSError, UnicodeError) as error:
+        raise LockBoundaryError("evidence lock token became unavailable") from error
+    finally:
+        os.close(token_fd)
+    if not token:
+        raise LockBoundaryError("evidence lock token is empty")
+    return token_entry, token
+
+
 def _has_symlink_component(path: Path) -> bool:
     current = Path(path.root)
     for component in path.parts[1:]:
@@ -187,6 +221,7 @@ def acquire_lock_once(
     token_created = False
     lock_created = False
     lock_before: tuple[int, int] | None = None
+    token_identity: tuple[int, int] | None = None
 
     def rollback_owned_lock(lock_identity: tuple[int, int] | None) -> None:
         if not lock_created or lock_identity is None:
@@ -201,10 +236,22 @@ def acquire_lock_once(
                     return
             finally:
                 os.close(lock_fd)
-            if token_created:
+            if token_created and token_identity is not None:
                 try:
-                    os.unlink(token_path.name, dir_fd=parent_fd)
-                except FileNotFoundError:
+                    token_fd = os.open(token_path.name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+                    try:
+                        token_stat = os.fstat(token_fd)
+                        token_value = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
+                        token_is_ours = (
+                            (token_stat.st_dev, token_stat.st_ino) == token_identity
+                            and token_value == owner_token
+                        )
+                    finally:
+                        os.close(token_fd)
+                    if not token_is_ours:
+                        os.unlink(token_path.name, dir_fd=parent_fd)
+                except (FileNotFoundError, OSError, UnicodeError):
+                    # Keep an entry whose identity can no longer be proven.
                     pass
             os.unlink(lock_path.name, dir_fd=parent_fd)
         except (OSError, UnicodeError):
@@ -241,18 +288,11 @@ def acquire_lock_once(
         except FileNotFoundError:
             token_entry = None
             token_exists = False
-        if token_exists or token_path.is_symlink():
-            if token_entry is not None and stat.S_ISLNK(token_entry.st_mode):
-                raise LockBoundaryError("evidence lock token is a symlink")
-            token_fd = os.open(token_path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
-            try:
-                existing_token = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
-            finally:
-                os.close(token_fd)
-            if lock_owner != owner_pid or not existing_token:
-                raise LockBoundaryError("existing evidence lock token is not proven to belong to this owner")
-            print(f"{owner_pid}\t{existing_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_entry.st_dev}:{token_entry.st_ino}")
-            return 0
+        if token_exists:
+            if lock_created:
+                raise LockBoundaryError("existing evidence lock token cannot be adopted by a new lock")
+            _token_entry_from_dir(parent_fd, token_path.name)
+            raise LockBoundaryError("existing evidence lock token cannot be adopted")
         fd, temp_name = tempfile.mkstemp(prefix=f".{token_path.name}.", dir=token_path.parent)
         try:
             os.fchmod(fd, 0o600)
@@ -263,6 +303,8 @@ def acquire_lock_once(
         os.link(Path(temp_name).name, token_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
         token_created = True
         token_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        token_identity = (token_stat.st_dev, token_stat.st_ino)
+        _token_entry_from_dir(parent_fd, token_path.name)
         print(f"{owner_pid}\t{owner_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_stat.st_dev}:{token_stat.st_ino}")
         return 0
     except (OSError, subprocess.SubprocessError) as error:
@@ -328,8 +370,12 @@ def _same_identity(
         lock_stat = os.fstat(lock_fd)
         token_fd = os.open(token_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
         token_stat = os.fstat(token_fd)
-        if stat.S_ISLNK(token_stat.st_mode):
-            raise LockBoundaryError("evidence lock token is a symlink")
+        if (
+            not stat.S_ISREG(token_stat.st_mode)
+            or token_stat.st_uid != os.getuid()
+            or stat.S_IMODE(token_stat.st_mode) != 0o600
+        ):
+            raise LockBoundaryError("evidence lock token is not an owned 0600 regular file")
         lock_path_stat = os.stat(lock_path, follow_symlinks=False)
         token_path_stat = os.stat(token_path, follow_symlinks=False)
         if (lock_path_stat.st_dev, lock_path_stat.st_ino) != (lock_stat.st_dev, lock_stat.st_ino):
@@ -354,6 +400,22 @@ def _same_identity(
         raise LockBoundaryError("evidence lock owner/token/inode/ancestor changed before atomic replace")
 
 
+def _assert_stable_publish_directory(
+    directory_fd: int,
+    directory_path: Path,
+    expected_inode: str,
+) -> None:
+    fd_stat = os.fstat(directory_fd)
+    try:
+        path_stat = os.stat(directory_path, follow_symlinks=False)
+    except OSError as error:
+        raise LockBoundaryError("evidence output directory path became unavailable") from error
+    actual_fd_inode = f"{fd_stat.st_dev}:{fd_stat.st_ino}"
+    actual_path_inode = f"{path_stat.st_dev}:{path_stat.st_ino}"
+    if actual_fd_inode != expected_inode or actual_path_inode != expected_inode:
+        raise LockBoundaryError("evidence output directory identity changed before or after atomic replace")
+
+
 def atomic_replace(
     source: Path,
     target: Path,
@@ -368,15 +430,35 @@ def atomic_replace(
     critical_gate: Path | None = None,
     critical_ready: Path | None = None,
     timeout_seconds: float = 30.0,
+    source_dir_fd: int | None = None,
+    target_dir_fd: int | None = None,
+    source_name: str | None = None,
+    target_name: str | None = None,
+    target_dir_path: Path | None = None,
+    expected_target_dir_inode: str | None = None,
 ) -> None:
-    if source.is_symlink() or not source.is_file():
-        raise LockBoundaryError(f"atomic publish source is not a regular file: {source}")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if source_dir_fd is None or target_dir_fd is None:
+        if source.is_symlink() or not source.is_file():
+            raise LockBoundaryError(f"atomic publish source is not a regular file: {source}")
+    else:
+        if not source_name or not target_name or target_dir_path is None or expected_target_dir_inode is None:
+            raise LockBoundaryError("dir-fd atomic publish is missing its stable directory identity")
+        try:
+            source_fd = os.open(source_name, os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0), dir_fd=source_dir_fd)
+            try:
+                source_stat = os.fstat(source_fd)
+            finally:
+                os.close(source_fd)
+        except OSError as error:
+            raise LockBoundaryError("atomic publish source became unavailable through its stable directory") from error
+        if not stat.S_ISREG(source_stat.st_mode):
+            raise LockBoundaryError("atomic publish source is not a regular file")
     if lock_path.is_symlink() or token_path.is_symlink():
         raise LockBoundaryError("evidence lock path or token is a symlink")
     if token_path != _default_token_path(lock_path):
         raise LockBoundaryError("evidence lock token path must be lock-path.owner_token")
     mutex_path = _default_mutex_path(lock_path)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
     if gate is not None:
         # Do not hold the lock inode while a test barrier is waiting. Holding
         # flock here would block the new owner that the barrier is intended to
@@ -448,7 +530,13 @@ def atomic_replace(
                 expected_inode,
                 expected_token_inode,
             )
-        os.replace(source, target)
+        if source_dir_fd is not None and target_dir_fd is not None:
+            _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_inode)
+            os.rename(source_name, target_name, src_dir_fd=source_dir_fd, dst_dir_fd=target_dir_fd)
+            os.fsync(target_dir_fd)
+            _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_inode)
+        else:
+            os.replace(source, target)
     except (OSError, LockBoundaryError) as error:
         if isinstance(error, LockBoundaryError):
             raise
@@ -493,18 +581,36 @@ def safe_remove_marker(
         )
 
     def restore_quarantined_marker(parent_fd: int, quarantine_fd: int) -> None:
+        """Restore the moved inode without ever replacing the original name."""
+
+        source_fd = -1
         try:
-            existing_fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            source_fd = os.open("marker", os.O_RDONLY | nofollow, dir_fd=quarantine_fd)
+            source_stat, source_content = read_marker(source_fd)
+            if not matches(source_stat, source_content):
+                raise LockBoundaryError("barrier marker quarantine identity/content changed")
+        except (OSError, LockBoundaryError, UnicodeError) as error:
+            raise LockBoundaryError("barrier marker quarantine could not be proven restorable") from error
+        finally:
+            if source_fd >= 0:
+                os.close(source_fd)
+
+        try:
+            os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
-            try:
-                os.link("marker", name, src_dir_fd=quarantine_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
-                os.unlink("marker", dir_fd=quarantine_fd)
-                return
-            except FileExistsError as error:
-                raise LockBoundaryError("barrier marker replacement occupied original name") from error
+            pass
         else:
-            os.close(existing_fd)
             raise LockBoundaryError("barrier marker replacement occupied original name")
+        try:
+            os.link("marker", name, src_dir_fd=quarantine_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        except (FileExistsError, OSError) as error:
+            raise LockBoundaryError("barrier marker original name could not be restored without overwrite") from error
+        try:
+            os.unlink("marker", dir_fd=quarantine_fd)
+        except OSError as error:
+            # The original name is already restored. Keep the quarantine copy
+            # for diagnosis if this final unlink cannot be proven complete.
+            raise LockBoundaryError("barrier marker quarantine copy could not be retired") from error
     quarantine_fd = -1
     quarantine_created = False
     moved = False
@@ -536,15 +642,31 @@ def safe_remove_marker(
                 os.close(marker_fd)
             os.rename(name, "marker", src_dir_fd=parent_fd, dst_dir_fd=quarantine_fd)
             moved = True
-            moved_fd = os.open("marker", os.O_RDONLY | nofollow, dir_fd=quarantine_fd)
             try:
-                moved_stat, moved_content = read_marker(moved_fd)
-                if not matches(moved_stat, moved_content):
+                moved_fd = os.open("marker", os.O_RDONLY | nofollow, dir_fd=quarantine_fd)
+                try:
+                    moved_stat, moved_content = read_marker(moved_fd)
+                    if not matches(moved_stat, moved_content):
+                        raise LockBoundaryError("barrier marker quarantine identity/content changed")
+                finally:
+                    os.close(moved_fd)
+                os.unlink("marker", dir_fd=quarantine_fd)
+            except (OSError, LockBoundaryError, UnicodeError) as error:
+                try:
                     restore_quarantined_marker(parent_fd, quarantine_fd)
-                    raise LockBoundaryError("barrier marker quarantine identity/content changed")
-            finally:
-                os.close(moved_fd)
-            os.unlink("marker", dir_fd=quarantine_fd)
+                except LockBoundaryError as restore_error:
+                    raise LockBoundaryError(
+                        "barrier marker cleanup failed; quarantine retained for recovery"
+                    ) from restore_error
+                try:
+                    os.rmdir(quarantine_name, dir_fd=parent_fd)
+                except OSError as quarantine_error:
+                    raise LockBoundaryError(
+                        "barrier marker was restored but quarantine cleanup failed"
+                    ) from quarantine_error
+                raise LockBoundaryError(
+                    "barrier marker cleanup failed after quarantine; original marker restored"
+                ) from error
         finally:
             if quarantine_fd >= 0:
                 os.close(quarantine_fd)
