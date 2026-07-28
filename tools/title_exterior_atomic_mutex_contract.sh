@@ -56,6 +56,51 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; then
+    # Concern E: stage/evidenceが別directoryでも、協調helperのsame-dir publishを通す。
+    product_worktree="$fixture_root/same-state-worktree"
+    evidence_dir="$product_worktree/docs/qa/evidence/title"
+    lock_path="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
+    target_path="$evidence_dir/published 日本語 target.png"
+    product_log="$fixture_root/same-state.log"
+
+    mkdir -p "$product_worktree/tools" "$evidence_dir"
+    cp "$ROOT/tools/title_exterior_same_state_capture.sh" "$product_worktree/tools/title_exterior_same_state_capture.sh"
+    cp "$ROOT/tools/title_exterior_evidence_lock.sh" "$product_worktree/tools/title_exterior_evidence_lock.sh"
+    cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
+    printf 'old evidence\n' >"$target_path"
+    chmod 644 "$target_path"
+
+    set +e
+    TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+    TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+    TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
+    TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
+    TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
+        "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1
+    same_state_status=$?
+    set -e
+
+    if [[ "$same_state_status" != 0 ]]; then
+        cat "$product_log" >&2
+        exit "$same_state_status"
+    fi
+    [[ "$same_state_status" == 0 ]]
+    rg -q 'same-state-focused: rc=0 stage-parent-separate=1 target=published residue=0 process=0' "$product_log"
+    cmp -s <(printf 'same-state focused payload\n') "$target_path"
+    python3 - "$target_path" <<'PY'
+import os
+import stat
+import sys
+
+assert stat.S_IMODE(os.stat(sys.argv[1], follow_symlinks=False).st_mode) == 0o644
+PY
+[[ -z "$(find "$evidence_dir" -name '.u04_same_state_stage.*' -print -quit)" ]]
+[[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]]
+printf 'same-state-stage-minimal: rc=%s stage-parent-separate=1 publish=1 mode=0644 residue=0 process=0\n' "$same_state_status"
+    exit 0
+fi
+
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=product_boot_ancestor_swap$'; then
     # Concern D: 協調helperが所有するrun固有fixture内で、product検証後のancestor差替えをfail-closedにする。
     product_worktree="$fixture_root/product-worktree"
