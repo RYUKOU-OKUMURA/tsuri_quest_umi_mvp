@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
 fixture_root=""
 fixture_root_created=0
+fixture_runtime_started=0
 early_fixture_cleanup() {
   local status="${1:-$?}"
   trap - EXIT HUP INT TERM
@@ -22,6 +23,17 @@ early_fixture_cleanup() {
 }
 early_fixture_signal_cleanup() {
   early_fixture_cleanup "$1"
+}
+restore_fixture_signal_traps() {
+  if [[ "${fixture_runtime_started:-0}" == "1" ]]; then
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+  else
+    trap 'early_fixture_signal_cleanup 129' HUP
+    trap 'early_fixture_signal_cleanup 130' INT
+    trap 'early_fixture_signal_cleanup 143' TERM
+  fi
 }
 trap early_fixture_cleanup EXIT
 trap 'early_fixture_signal_cleanup 129' HUP
@@ -145,9 +157,7 @@ register_owned_pid() {
   elif [[ "${#owned_pids[@]}" -gt 0 ]]; then
     for existing in "${owned_pids[@]}"; do
       if [[ "$existing" == "$pid" ]]; then
-        trap 'early_fixture_signal_cleanup 129' HUP
-        trap 'early_fixture_signal_cleanup 130' INT
-        trap 'early_fixture_signal_cleanup 143' TERM
+        restore_fixture_signal_traps
         return 0
       fi
     done
@@ -167,9 +177,7 @@ register_owned_pid() {
       owned_commands+=("$command")
     fi
   fi
-  trap 'early_fixture_signal_cleanup 129' HUP
-  trap 'early_fixture_signal_cleanup 130' INT
-  trap 'early_fixture_signal_cleanup 143' TERM
+  restore_fixture_signal_traps
   return "$result"
 }
 
@@ -434,6 +442,19 @@ cleanup() {
     done
   fi
   [[ "$pid_adoption_failed" == "0" ]] || exit_status=125
+  if [[ "${TSURI_PERSIST_CONTRACT_DEBUG_CLEANUP:-0}" == "1" && -n "${fixture_root:-}" ]]; then
+    : >"$fixture_root/cleanup_debug.txt"
+    for index in "${!owned_pids[@]}"; do
+      identity_state=0
+      owned_process_identity_state "$index" || identity_state=$?
+      printf 'index=%s pid=%s ppid=%s pgid=%s start=%s command=%s state=%s current_ppid=%s current_pgid=%s current_start=%s current_command=%s\n' \
+        "$index" "${owned_pids[$index]}" "${owned_ppids[$index]}" "${owned_pgids[$index]}" "${owned_starts[$index]}" "${owned_commands[$index]}" "$identity_state" \
+        "$(ps -o ppid= -p "${owned_pids[$index]}" 2>/dev/null | tr -d ' ' || true)" \
+        "$(ps -o pgid= -p "${owned_pids[$index]}" 2>/dev/null | tr -d ' ' || true)" \
+        "$(ps -o lstart= -p "${owned_pids[$index]}" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)" \
+        "$(ps -o command= -p "${owned_pids[$index]}" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)" >>"$fixture_root/cleanup_debug.txt"
+    done
+  fi
   if ! cleanup_owned_processes; then
     exit_status=125
   fi
@@ -465,8 +486,10 @@ cleanup() {
   exit "$exit_status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+fixture_runtime_started=1
 
 if [[ ! -e "$stale_child_log" ]]; then
   printf 'stale literal fixture\n' >"$stale_child_log"
