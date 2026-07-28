@@ -425,19 +425,20 @@ def acquire_lock_once(
         try:
             lock_fd_stat = os.fstat(lock_fd)
             lock_path_stat_after_open = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            lock_owner = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
             if (
                 not stat.S_ISREG(lock_fd_stat.st_mode)
                 or lock_fd_stat.st_uid != os.getuid()
+                or (lock_fd_stat.st_dev, lock_fd_stat.st_ino) != lock_identity
                 or (lock_fd_stat.st_dev, lock_fd_stat.st_ino)
                 != (lock_path_stat_after_open.st_dev, lock_path_stat_after_open.st_ino)
+                or (lock_path_stat_after_open.st_dev, lock_path_stat_after_open.st_ino) != lock_identity
+                or lock_owner != owner_pid
             ):
                 raise LockBoundaryError("evidence lock path identity changed after shlock")
-            lock_stat = lock_path_stat_after_open
-            lock_owner = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
+            lock_stat = lock_path_stat
         finally:
             os.close(lock_fd)
-        if lock_owner != owner_pid:
-            raise LockBoundaryError("evidence lock owner content does not match requested pid")
         try:
             token_entry = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
             token_exists = True

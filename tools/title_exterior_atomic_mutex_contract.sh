@@ -131,4 +131,124 @@ new_pid=""
 [[ "$(<"$target_path")" == old ]]
 [[ -f "$mutex_path" && ! -L "$mutex_path" ]]
 [[ ! -e "$lock_dir" && ! -e "$token_path" ]]
+
+# The shlock stat/open boundary must reject a same-PID replacement inode and
+# retain that replacement without creating a token.
+python3 - "$ROOT/tools/title_exterior_atomic_publish.py" "$fixture_root" <<'PY'
+import importlib.util
+import os
+import shutil
+import sys
+from pathlib import Path
+
+helper_path, fixture_root_name = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", helper_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+root = Path(fixture_root_name) / "shlock-stat-open-swap"
+root.mkdir()
+lock_path = root / "tsuri_title_exterior_evidence_publish.lock"
+token_path = Path(f"{lock_path}.owner_token")
+mutex_path = Path(f"{lock_path}.mutex")
+owner_pid = str(os.getppid())
+original_open = module.os.open
+observed_name = "shlock-observed.lock"
+fired = False
+
+def swap_before_open(path, flags, mode=0o777, *, dir_fd=None):
+    global fired
+    if not fired and path == lock_path.name and dir_fd is not None:
+        fired = True
+        os.rename(path, observed_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replacement_fd = original_open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            os.write(replacement_fd, f"{owner_pid}\n".encode())
+            os.fsync(replacement_fd)
+        finally:
+            os.close(replacement_fd)
+    return original_open(path, flags, mode, dir_fd=dir_fd)
+
+module.os.open = swap_before_open
+try:
+    try:
+        module.acquire_lock_once(lock_path, token_path, mutex_path, owner_pid)
+    except module.LockBoundaryError:
+        rc = 125
+    else:
+        raise AssertionError("shlock stat/open swap unexpectedly succeeded")
+finally:
+    module.os.open = original_open
+assert fired and rc == 125
+assert lock_path.read_text() == f"{owner_pid}\n"
+assert (root / observed_name).read_text() == f"{owner_pid}\n"
+assert (lock_path.stat().st_dev, lock_path.stat().st_ino) != (
+    (root / observed_name).stat().st_dev,
+    (root / observed_name).stat().st_ino,
+)
+assert not token_path.exists() and not token_path.is_symlink()
+print("shlock-stat-open-swap: rc=125 replacement=retained token=absent")
+shutil.rmtree(root)
+PY
+
+# A successful helper must not be trusted when its stdout is empty or starts
+# with malformed data.  The shell parser must invoke the direct-child
+# rollback helper, removing only the lock/token just created by this attempt.
+fake_python_dir="$fixture_root/fake-python"
+real_python="$(command -v python3)"
+mkdir -p "$fake_python_dir"
+cat >"$fake_python_dir/python3" <<'FAKE_PYTHON'
+#!/bin/sh
+set -eu
+real_python="${TSURI_ATOMIC_MUTEX_REAL_PYTHON:?}"
+helper_path="$1"
+mode="$2"
+if [ "$mode" = try-acquire ]; then
+    actual="$($real_python "$@")"
+    status=$?
+    [ "$status" -eq 0 ] || { printf '%s\n' "$actual"; exit "$status"; }
+    case "${TSURI_ATOMIC_MUTEX_FAKE_OUTPUT:?}" in
+        empty) ;;
+        leading) printf 'malformed-leading\n%s\n' "$actual" ;;
+        *) exit 125 ;;
+    esac
+    exit 0
+fi
+exec "$real_python" "$@"
+FAKE_PYTHON
+chmod +x "$fake_python_dir/python3"
+export TSURI_ATOMIC_MUTEX_REAL_PYTHON="$real_python"
+old_path="$PATH"
+export PATH="$fake_python_dir:$PATH"
+for fake_output in empty leading; do
+    malformed_root="$fixture_root/malformed-$fake_output"
+    mkdir -p "$malformed_root"
+    TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$malformed_root/tsuri_title_exterior_evidence_publish.lock"
+    TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH="$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR.mutex"
+    TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE="$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR.owner_token"
+    TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
+    TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID=""
+    TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN=""
+    TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID=""
+    TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN=""
+    TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE=""
+    TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE=""
+    export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR
+    export TSURI_ATOMIC_MUTEX_FAKE_OUTPUT="$fake_output"
+    set +e
+    bash -c 'source "$1"; acquire_title_exterior_evidence_lock' bash "$ROOT/tools/title_exterior_evidence_lock.sh"
+    malformed_status=$?
+    set -e
+    [[ "$malformed_status" == "125" ]] || { echo "malformed helper output expected rc125: $fake_output" >&2; exit 1; }
+    [[ ! -e "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" && ! -e "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" ]] || {
+        echo "malformed helper output left lock/token residue: $fake_output" >&2
+        exit 1
+    }
+done
+export PATH="$old_path"
 echo "title_exterior_atomic_mutex_contract: pass"
