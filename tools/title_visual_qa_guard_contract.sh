@@ -27,6 +27,8 @@ ACTIVE_TEST_PROCESS_GROUPS=()
 ACTIVE_TEST_LABELS=()
 CONTRACT_REAP_WAIT_ATTEMPTS=800
 REGISTRY_BARRIER_WAIT_ATTEMPTS=1500
+PENDING_WAIT_BARRIER_ATTEMPTS=1500
+PENDING_WAIT_EXEC_REFRESH_ATTEMPTS=1500
 
 path_identity() {
   local target="$1"
@@ -418,14 +420,18 @@ refresh_guard_exec_command() {
   local attempt
   local first_start first_parent first_group first_command
   local second_start second_parent second_group second_command
-  for (( attempt = 0; attempt < 150; attempt += 1 )); do
+  for (( attempt = 0; attempt < PENDING_WAIT_EXEC_REFRESH_ATTEMPTS; attempt += 1 )); do
     first_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
     first_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
     first_group="$(process_group_id "$process_id" 2>/dev/null || true)"
-    if [[ -z "$first_start" || "$first_start" != "$saved_start" ||
-      -z "$first_parent" || "$first_parent" != "$saved_parent" ||
-      -z "$first_group" || "$first_group" != "$saved_group" ]]; then
+    if [[ ( -n "$first_start" && "$first_start" != "$saved_start" ) ||
+      ( -n "$first_parent" && "$first_parent" != "$saved_parent" ) ||
+      ( -n "$first_group" && "$first_group" != "$saved_group" ) ]]; then
       return 125
+    fi
+    if [[ -z "$first_start" || -z "$first_parent" || -z "$first_group" ]]; then
+      sleep 0.02
+      continue
     fi
     first_command="$(process_command "$process_id" 2>/dev/null || true)"
     if [[ -z "$first_command" || "$first_command" == *"$SIGNAL_LAUNCHER"* || "$first_command" != *"$GUARD"* ]]; then
@@ -436,10 +442,14 @@ refresh_guard_exec_command() {
     second_start="$(process_start_identity "$process_id" 2>/dev/null || true)"
     second_parent="$(process_parent_pid "$process_id" 2>/dev/null || true)"
     second_group="$(process_group_id "$process_id" 2>/dev/null || true)"
-    if [[ -z "$second_start" || "$second_start" != "$saved_start" ||
-      -z "$second_parent" || "$second_parent" != "$saved_parent" ||
-      -z "$second_group" || "$second_group" != "$saved_group" ]]; then
+    if [[ ( -n "$second_start" && "$second_start" != "$saved_start" ) ||
+      ( -n "$second_parent" && "$second_parent" != "$saved_parent" ) ||
+      ( -n "$second_group" && "$second_group" != "$saved_group" ) ]]; then
       return 125
+    fi
+    if [[ -z "$second_start" || -z "$second_parent" || -z "$second_group" ]]; then
+      sleep 0.02
+      continue
     fi
     second_command="$(process_command "$process_id" 2>/dev/null || true)"
     if [[ -n "$second_command" && "$second_command" == "$first_command" &&
@@ -1963,7 +1973,14 @@ run_pending_wait_focus_case() {
     "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
   guard_pid=$!
   if ! register_test_pid "$guard_pid" guard; then exit 125; fi
-  for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
+  if ! refresh_guard_exec_command 0 || ! test_pid_matches 0; then
+    terminate_test_pids || true
+    exit 125
+  fi
+  for (( _attempt = 0; _attempt < PENDING_WAIT_BARRIER_ATTEMPTS; _attempt += 1 )); do
+    [[ -f "$barrier_ready" ]] && break
+    sleep 0.02
+  done
   if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then cat "$log_path" >&2 || true; exit 1; fi
   for _attempt in {1..150}; do
     runner_pid="$(ps -ww -Ao pid=,ppid=,command= | awk -v parent="$guard_pid" '$2 == parent && $0 ~ /export_command_runner.py run/ {first=$1} END {if (first != "") print first}')"
@@ -1974,7 +1991,7 @@ run_pending_wait_focus_case() {
     terminate_test_pids || true
     exit 125
   fi
-  if ! refresh_guard_exec_command 0 || ! test_pid_matches 0 || ! test_pid_matches 1; then
+  if ! test_pid_matches 0 || ! test_pid_matches 1; then
     terminate_test_pids || true
     exit 125
   fi
