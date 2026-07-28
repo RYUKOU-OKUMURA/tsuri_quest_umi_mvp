@@ -90,26 +90,68 @@ def _has_symlink_component(path: Path) -> bool:
     return False
 
 
-def _open_stable_directory(path: Path) -> tuple[int, str]:
-    """Open every directory component without following a symlink."""
+def _open_stable_directory_chain(
+    path: Path,
+    create_leaf: bool = False,
+) -> tuple[int, tuple[tuple[str, str], ...]]:
+    """Open a lexical directory path and retain every ancestor identity."""
 
     absolute_path = Path(os.path.abspath(path))
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     directory_fd = -1
+    chain: list[tuple[str, str]] = []
     try:
         directory_fd = os.open(os.sep, flags)
-        for component in absolute_path.parts[1:]:
-            next_fd = os.open(component, flags, dir_fd=directory_fd)
+        root_stat = os.fstat(directory_fd)
+        chain.append((os.sep, f"{root_stat.st_dev}:{root_stat.st_ino}"))
+        for index, component in enumerate(absolute_path.parts[1:]):
+            try:
+                next_fd = os.open(component, flags, dir_fd=directory_fd)
+            except FileNotFoundError:
+                if not create_leaf or index != len(absolute_path.parts[1:]) - 1:
+                    raise
+                os.mkdir(component, 0o755, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+                next_fd = os.open(component, flags, dir_fd=directory_fd)
+            next_stat = os.fstat(next_fd)
+            if not stat.S_ISDIR(next_stat.st_mode):
+                os.close(next_fd)
+                raise LockBoundaryError("atomic publish directory component is not a directory")
             os.close(directory_fd)
             directory_fd = next_fd
-        directory_stat = os.fstat(directory_fd)
-        if not stat.S_ISDIR(directory_stat.st_mode):
-            raise LockBoundaryError("atomic publish parent is not a directory")
-        return directory_fd, f"{directory_stat.st_dev}:{directory_stat.st_ino}"
+            prefix = str(Path(os.sep, *absolute_path.parts[1 : index + 2]))
+            chain.append((prefix, f"{next_stat.st_dev}:{next_stat.st_ino}"))
+        return directory_fd, tuple(chain)
     except Exception:
         if directory_fd >= 0:
             os.close(directory_fd)
         raise
+
+
+def _assert_stable_directory_chain(
+    directory_fd: int,
+    directory_path: Path,
+    expected_chain: tuple[tuple[str, str], ...],
+) -> None:
+    """Re-traverse every ancestor and compare it with the held target FD."""
+
+    probe_fd = -1
+    try:
+        probe_fd, actual_chain = _open_stable_directory_chain(directory_path)
+        held_stat = os.fstat(directory_fd)
+        probe_stat = os.fstat(probe_fd)
+        held_identity = f"{held_stat.st_dev}:{held_stat.st_ino}"
+        if (
+            actual_chain != expected_chain
+            or held_identity != expected_chain[-1][1]
+            or f"{probe_stat.st_dev}:{probe_stat.st_ino}" != expected_chain[-1][1]
+        ):
+            raise LockBoundaryError("evidence output directory ancestor identity changed")
+    except (OSError, IndexError) as error:
+        raise LockBoundaryError("evidence output directory ancestor chain became unavailable") from error
+    finally:
+        if probe_fd >= 0:
+            os.close(probe_fd)
 
 
 def _create_fixture_marker(path: Path, content: bytes = b"ready\n") -> None:
@@ -618,17 +660,9 @@ def _same_identity(
 def _assert_stable_publish_directory(
     directory_fd: int,
     directory_path: Path,
-    expected_inode: str,
+    expected_chain: tuple[tuple[str, str], ...],
 ) -> None:
-    fd_stat = os.fstat(directory_fd)
-    try:
-        path_stat = os.stat(directory_path, follow_symlinks=False)
-    except OSError as error:
-        raise LockBoundaryError("evidence output directory path became unavailable") from error
-    actual_fd_inode = f"{fd_stat.st_dev}:{fd_stat.st_ino}"
-    actual_path_inode = f"{path_stat.st_dev}:{path_stat.st_ino}"
-    if actual_fd_inode != expected_inode or actual_path_inode != expected_inode:
-        raise LockBoundaryError("evidence output directory identity changed before or after atomic replace")
+    _assert_stable_directory_chain(directory_fd, directory_path, expected_chain)
 
 
 def _assert_stable_publish_source(
@@ -676,6 +710,7 @@ def atomic_replace(
     target_name: str | None = None,
     target_dir_path: Path | None = None,
     expected_target_dir_inode: str | None = None,
+    expected_target_dir_chain: tuple[tuple[str, str], ...] | None = None,
 ) -> None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if (
@@ -685,8 +720,11 @@ def atomic_replace(
         or not target_name
         or target_dir_path is None
         or expected_target_dir_inode is None
+        or expected_target_dir_chain is None
     ):
         raise LockBoundaryError("atomic publish requires stable source/target directory handles")
+    if expected_target_dir_chain[-1][1] != expected_target_dir_inode:
+        raise LockBoundaryError("atomic publish target directory identity snapshot is inconsistent")
     source_fd = -1
     try:
         try:
@@ -777,10 +815,10 @@ def atomic_replace(
                     expected_token_inode,
                 )
             _assert_stable_publish_source(source_fd, source_dir_fd, source_name, source_stat)
-            _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_inode)
+            _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_chain)
             os.rename(source_name, target_name, src_dir_fd=source_dir_fd, dst_dir_fd=target_dir_fd)
             os.fsync(target_dir_fd)
-            _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_inode)
+            _assert_stable_publish_directory(target_dir_fd, target_dir_path, expected_target_dir_chain)
         except (OSError, LockBoundaryError) as error:
             if isinstance(error, LockBoundaryError):
                 raise
@@ -1185,8 +1223,9 @@ def main() -> int:
         source_dir_fd = -1
         target_dir_fd = -1
         try:
-            source_dir_fd, _ = _open_stable_directory(args.source.parent)
-            target_dir_fd, target_dir_inode = _open_stable_directory(args.target.parent)
+            source_dir_fd, _source_dir_chain = _open_stable_directory_chain(args.source.parent)
+            target_dir_fd, target_dir_chain = _open_stable_directory_chain(args.target.parent)
+            target_dir_inode = target_dir_chain[-1][1]
             atomic_replace(
                 args.source,
                 args.target,
@@ -1206,6 +1245,7 @@ def main() -> int:
                 target_name=args.target.name,
                 target_dir_path=args.target.parent,
                 expected_target_dir_inode=target_dir_inode,
+                expected_target_dir_chain=target_dir_chain,
             )
             return 0
         finally:

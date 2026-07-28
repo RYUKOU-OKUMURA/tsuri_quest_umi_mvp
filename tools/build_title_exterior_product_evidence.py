@@ -15,11 +15,17 @@ from pathlib import Path
 
 from PIL import Image, ImageChops
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from title_exterior_atomic_publish import atomic_replace, safe_remove_marker, LockBoundaryError
+sys.path.insert(0, str(Path(os.path.abspath(__file__)).parent))
+from title_exterior_atomic_publish import (
+    LockBoundaryError,
+    _assert_stable_directory_chain,
+    _open_stable_directory_chain,
+    atomic_replace,
+    safe_remove_marker,
+)
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.path.abspath(__file__)).parents[1]
 ICON = ROOT / "assets/product/tsuri_quest_product_icon.png"
 SPLASH = ROOT / "assets/product/tsuri_quest_product_splash.png"
 
@@ -37,36 +43,28 @@ def _handle_publish_signal(signum: int, _frame: object) -> None:
 def _is_owned_fixture_root(path: Path) -> bool:
     if os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE") != "1":
         return False
+    path = Path(os.path.abspath(path))
     try:
-        if path.is_symlink() or path.resolve() != path or path.parent != Path("/private/tmp"):
+        path_stat = os.stat(path, follow_symlinks=False)
+        if path.is_symlink() or not stat.S_ISDIR(path_stat.st_mode) or path.parent != Path("/private/tmp"):
             return False
-        return path.name.startswith("tsuri_title_") and path.stat().st_uid == os.getuid()
+        return path.name.startswith("tsuri_title_") and path_stat.st_uid == os.getuid()
     except OSError:
         return False
 
 
 def _is_owned_fixture_worktree(worktree: Path, fixture_root: Path) -> bool:
+    worktree = Path(os.path.abspath(worktree))
+    fixture_root = Path(os.path.abspath(fixture_root))
     if not _is_owned_fixture_root(fixture_root):
         return False
     try:
-        if worktree.is_symlink() or not worktree.is_dir() or worktree.resolve() != worktree:
+        worktree_stat = os.stat(worktree, follow_symlinks=False)
+        if worktree.is_symlink() or not stat.S_ISDIR(worktree_stat.st_mode):
             return False
-        fixture_root = fixture_root.resolve()
         return worktree == fixture_root or fixture_root in worktree.parents
     except OSError:
         return False
-
-
-def _has_symlink_component(path: Path) -> bool:
-    current = Path(path.root)
-    for component in path.parts[1:]:
-        current /= component
-        try:
-            if current.is_symlink():
-                return True
-        except OSError:
-            return True
-    return False
 
 
 def _assert_inherited_lock_owner() -> None:
@@ -135,63 +133,22 @@ def _assert_lock_snapshot(snapshot: dict[str, object] | None) -> None:
         raise RuntimeError("inherited evidence lock became unavailable before product publish") from error
 
 
-def _open_stable_evidence_dir(path: Path) -> tuple[int, str]:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    parent_fd = -1
-    directory_fd = -1
+def _open_stable_evidence_dir(path: Path) -> tuple[int, tuple[tuple[str, str], ...]]:
     try:
-        parent_fd = os.open(path.parent, flags)
-        parent_stat = os.fstat(parent_fd)
-        parent_path_stat = os.stat(path.parent, follow_symlinks=False)
-        if (parent_stat.st_dev, parent_stat.st_ino) != (parent_path_stat.st_dev, parent_path_stat.st_ino):
-            raise RuntimeError("product evidence output parent identity changed while opening")
-        try:
-            directory_fd = os.open(path.name, flags, dir_fd=parent_fd)
-        except FileNotFoundError:
-            os.mkdir(path.name, 0o755, dir_fd=parent_fd)
-            os.fsync(parent_fd)
-            directory_fd = os.open(path.name, flags, dir_fd=parent_fd)
-    except OSError as error:
-        if directory_fd >= 0:
-            os.close(directory_fd)
-        if parent_fd >= 0:
-            os.close(parent_fd)
-        raise RuntimeError("product evidence output directory could not be opened without following symlinks") from error
-    except Exception:
-        if directory_fd >= 0:
-            os.close(directory_fd)
-        if parent_fd >= 0:
-            os.close(parent_fd)
-        raise
-    try:
-        directory_stat = os.fstat(directory_fd)
-        path_stat = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-        if (
-            not stat.S_ISDIR(directory_stat.st_mode)
-            or (directory_stat.st_dev, directory_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
-        ):
-            raise RuntimeError("product evidence output directory identity changed while opening")
-        return directory_fd, f"{directory_stat.st_dev}:{directory_stat.st_ino}"
-    except Exception:
-        if directory_fd >= 0:
-            os.close(directory_fd)
-        raise
-    finally:
-        if parent_fd >= 0:
-            os.close(parent_fd)
+        return _open_stable_directory_chain(path, create_leaf=True)
+    except (OSError, LockBoundaryError) as error:
+        raise RuntimeError("product evidence output directory could not be opened through a stable directory chain") from error
 
 
-def _assert_evidence_dir_identity(directory_fd: int, evidence_dir: Path, expected_inode: str) -> None:
-    directory_stat = os.fstat(directory_fd)
+def _assert_evidence_dir_identity(
+    directory_fd: int,
+    evidence_dir: Path,
+    expected_chain: tuple[tuple[str, str], ...],
+) -> None:
     try:
-        path_stat = os.stat(evidence_dir, follow_symlinks=False)
-    except OSError as error:
-        raise RuntimeError("product evidence output directory path became unavailable") from error
-    if (
-        f"{directory_stat.st_dev}:{directory_stat.st_ino}" != expected_inode
-        or f"{path_stat.st_dev}:{path_stat.st_ino}" != expected_inode
-    ):
-        raise RuntimeError("product evidence output directory identity changed before or after publish")
+        _assert_stable_directory_chain(directory_fd, evidence_dir, expected_chain)
+    except LockBoundaryError as error:
+        raise RuntimeError("product evidence output directory ancestor identity changed before or after publish") from error
 
 
 def _create_temp_in_dir(directory_fd: int) -> tuple[int, str]:
@@ -209,15 +166,15 @@ def _pause_before_replace() -> None:
     marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_MARKER", "")
     if not marker_name:
         return
-    marker = Path(marker_name)
-    gate = Path(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_GATE", ""))
+    marker = Path(os.path.abspath(marker_name))
+    gate = Path(os.path.abspath(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_REPLACE_GATE", "")))
     fixture_root_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
     if not fixture_root_name:
         raise RuntimeError("product publish pause requires an owned fixture root")
-    fixture_root_raw = Path(fixture_root_name)
-    fixture_root = Path(os.path.realpath(fixture_root_name))
-    parent = Path(os.path.realpath(marker.parent))
-    gate_parent = Path(os.path.realpath(gate.parent))
+    fixture_root_raw = Path(os.path.abspath(fixture_root_name))
+    fixture_root = fixture_root_raw
+    parent = marker.parent
+    gate_parent = gate.parent
     if not _is_owned_fixture_root(fixture_root_raw) or fixture_root_raw != fixture_root or marker.parent != fixture_root or gate.parent != fixture_root or parent != fixture_root or gate_parent != fixture_root or not re.fullmatch(r"[A-Za-z0-9._-]+", marker.name) or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name) or marker.exists() or marker.is_symlink() or not gate.is_file() or gate.is_symlink():
         raise RuntimeError("product publish pause files are invalid")
     fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -238,11 +195,11 @@ def _pause_after_lock_check() -> tuple[Path, os.stat_result] | None:
     marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_MARKER", "")
     if not marker_name:
         return None
-    marker = Path(marker_name)
-    gate = Path(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE", ""))
+    marker = Path(os.path.abspath(marker_name))
+    gate = Path(os.path.abspath(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE", "")))
     fixture_root_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
-    fixture_root_raw = Path(fixture_root_name)
-    fixture_root = fixture_root_raw.resolve()
+    fixture_root_raw = Path(os.path.abspath(fixture_root_name))
+    fixture_root = fixture_root_raw
     if (
         not _is_owned_fixture_root(fixture_root_raw)
         or marker.parent != fixture_root
@@ -273,27 +230,26 @@ def main() -> int:
         print("usage: build_title_exterior_product_evidence.py <evidence-dir>", file=sys.stderr)
         return 2
     lock_snapshot = _lock_snapshot()
-    requested_evidence_dir = Path(sys.argv[1])
-    if _has_symlink_component(requested_evidence_dir):
-        raise RuntimeError("product evidence output path contains a symlink component")
-    evidence_dir = requested_evidence_dir.resolve()
-    canonical_evidence_dir = (ROOT / "docs/qa/evidence/title").resolve()
+    requested_evidence_dir = Path(os.path.abspath(sys.argv[1]))
+    evidence_dir = requested_evidence_dir
+    canonical_evidence_dir = ROOT / "docs/qa/evidence/title"
     configured_lock = Path(os.environ.get(
         "TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR",
         "/private/tmp/tsuri_title_exterior_evidence_publish.lock",
-    )).resolve()
-    fixture_root_for_lock = Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", str(ROOT)))
+    ))
+    configured_lock = Path(os.path.abspath(configured_lock))
+    fixture_root_for_lock = Path(os.path.abspath(Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", str(ROOT)))))
     owned_fixture_worktree = _is_owned_fixture_worktree(ROOT, fixture_root_for_lock)
-    fixture_root_physical = fixture_root_for_lock.resolve()
     evidence_inside_worktree = ROOT in evidence_dir.parents
-    worktree_inside_fixture = ROOT == fixture_root_physical or fixture_root_physical in ROOT.parents
+    worktree_inside_fixture = ROOT == fixture_root_for_lock or fixture_root_for_lock in ROOT.parents
     if evidence_dir != canonical_evidence_dir and not (owned_fixture_worktree and evidence_inside_worktree and worktree_inside_fixture):
         raise RuntimeError("product evidence output must be the canonical directory or an owned fixture worktree directory")
     if evidence_dir == canonical_evidence_dir and not _is_owned_fixture_worktree(ROOT, fixture_root_for_lock) and configured_lock != Path("/private/tmp/tsuri_title_exterior_evidence_publish.lock"):
         raise RuntimeError("canonical repository product evidence cannot override the production evidence lock path")
     if evidence_dir == canonical_evidence_dir and lock_snapshot is None:
         raise RuntimeError("product evidence requires the inherited U-04 evidence lock for the canonical directory")
-    evidence_dir_fd, evidence_dir_inode = _open_stable_evidence_dir(evidence_dir)
+    evidence_dir_fd, evidence_dir_chain = _open_stable_evidence_dir(evidence_dir)
+    evidence_dir_inode = evidence_dir_chain[-1][1]
     with Image.open(ICON) as opened_icon:
         icon = opened_icon.convert("RGB")
     with Image.open(SPLASH) as opened_splash:
@@ -316,13 +272,13 @@ def main() -> int:
             shrink.save(temp_stream, format="PNG", optimize=False, compress_level=9)
             temp_stream.flush()
             os.fsync(temp_stream.fileno())
-        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_inode)
+        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
         _assert_lock_snapshot(lock_snapshot)
         _pause_before_replace()
-        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_inode)
+        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
         _assert_lock_snapshot(lock_snapshot)
         barrier_info = _pause_after_lock_check()
-        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_inode)
+        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
         if lock_snapshot is None:
             os.rename(
                 temp_basename,
@@ -331,7 +287,7 @@ def main() -> int:
                 dst_dir_fd=evidence_dir_fd,
             )
             os.fsync(evidence_dir_fd)
-            _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_inode)
+            _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
         else:
             atomic_replace(
                 evidence_dir / temp_basename,
@@ -351,6 +307,7 @@ def main() -> int:
                 target_name=product_target.name,
                 target_dir_path=evidence_dir,
                 expected_target_dir_inode=evidence_dir_inode,
+                expected_target_dir_chain=evidence_dir_chain,
             )
         if barrier_info is not None:
             safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")
