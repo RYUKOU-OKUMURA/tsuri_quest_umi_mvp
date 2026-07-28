@@ -456,12 +456,12 @@ cleanup() {
       echo "persist contract could not remove real fixture worktree; retaining fixture root: $real_worktree" >&2
     fi
   fi
-  if [[ "$exit_status" != "125" && -d "$fixture_root" ]]; then
+  if [[ "$exit_status" != "125" && "${TSURI_PERSIST_CONTRACT_KEEP_ROOT:-0}" != "1" && -d "$fixture_root" ]]; then
     find "$fixture_root" -depth -delete
   elif [[ -d "$fixture_root" ]]; then
     echo "persist contract cleanup retained fixture root for diagnosis: $fixture_root" >&2
   fi
-  if [[ "$exit_status" != "125" ]]; then
+  if [[ "$exit_status" != "125" && "${TSURI_PERSIST_CONTRACT_KEEP_ROOT:-0}" != "1" ]]; then
     for lock_root in "$parallel_lock_root_a" "$parallel_lock_root_b"; do
       if [[ -d "$lock_root" && ! -L "$lock_root" ]]; then
         find "$lock_root" -depth -delete
