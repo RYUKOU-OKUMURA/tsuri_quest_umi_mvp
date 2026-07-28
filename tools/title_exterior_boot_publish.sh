@@ -101,6 +101,14 @@ elif [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" || "${TSURI_TITLE
 fi
 publish_tmp="$(mktemp "$target_parent/.title_exterior_boot_publish.XXXXXX")"
 cleanup_publish() {
+	if [[ -n "$publish_barrier_marker" ]]; then
+		if title_exterior_remove_barrier_marker "$publish_barrier_marker"; then
+			publish_barrier_marker=""
+		else
+			publish_lock_failed=1
+			echo "boot publish retained barrier marker for recovery: $publish_barrier_marker" >&2
+		fi
+	fi
 	if [[ "$publish_lock_failed" != "1" && -e "$publish_tmp" ]]; then
 		unlink "$publish_tmp"
 	elif [[ "$publish_lock_failed" == "1" && -e "$publish_tmp" ]]; then
@@ -145,6 +153,7 @@ atomic_args=(replace \
 	--source "$publish_tmp" --target "$target_path" \
 	--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
 	--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
+	--mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" \
 	--expected-pid "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" \
 	--expected-token "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" \
 	--expected-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" \
@@ -152,16 +161,19 @@ atomic_args=(replace \
 if [[ -n "$publish_barrier_gate" ]]; then
 	atomic_args+=(--gate "$publish_barrier_gate")
 fi
-if ! python3 "$atomic_helper" "${atomic_args[@]}"; then
-	publish_lock_failed=1
-	if [[ -n "$publish_barrier_marker" ]]; then
-		title_exterior_remove_barrier_marker "$publish_barrier_marker" || true
-	fi
+	if ! python3 "$atomic_helper" "${atomic_args[@]}"; then
+		publish_lock_failed=1
+		if [[ -n "$publish_barrier_marker" ]]; then
+			if title_exterior_remove_barrier_marker "$publish_barrier_marker"; then
+				publish_barrier_marker=""
+			fi
+		fi
 	echo "boot publish refused at atomic replace boundary" >&2
 	exit 125
 fi
 if [[ -n "$publish_barrier_marker" ]]; then
 	title_exterior_remove_barrier_marker "$publish_barrier_marker" || { publish_lock_failed=1; exit 125; }
+	publish_barrier_marker=""
 fi
 publish_tmp=""
 trap - EXIT

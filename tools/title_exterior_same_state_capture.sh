@@ -129,6 +129,7 @@ atomic_replace_locked() {
 		--source "$source_path" --target "$target_path"
 		--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
 		--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"
+		--mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH"
 		--expected-pid "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID"
 		--expected-token "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN"
 		--expected-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE"

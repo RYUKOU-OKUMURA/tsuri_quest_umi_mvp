@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 from pathlib import Path
 import signal
+import secrets
 import subprocess
 import sys
 import time
@@ -106,6 +108,68 @@ def replay_log(log_path: Path) -> None:
     sys.stdout.flush()
 
 
+def publish_handoff_record(record_path: Path, process: subprocess.Popen[bytes]) -> None:
+    """Publish the child session identity before the first wait boundary."""
+
+    if (
+        not record_path.is_absolute()
+        or record_path.name != "handoff.json"
+        or record_path.is_symlink()
+        or not record_path.parent.is_dir()
+    ):
+        raise ValueError(f"handoff record path is not a local regular-file target: {record_path}")
+    parent = record_path.parent.resolve(strict=True)
+    if parent != record_path.parent or parent.parent != Path("/private/tmp") or not parent.name.startswith("tsuri_title_"):
+        raise ValueError(f"handoff record parent contains a symlink: {record_path.parent}")
+    if os.stat(parent, follow_symlinks=False).st_uid != os.getuid():
+        raise ValueError(f"handoff record parent is not owned: {parent}")
+    try:
+        process_group_id = os.getpgid(process.pid)
+    except OSError as error:
+        raise ValueError("handoff child process group was unavailable") from error
+    try:
+        start_identity = subprocess.check_output(
+            ["ps", "-o", "lstart=", "-p", str(process.pid)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        command_identity = subprocess.check_output(
+            ["ps", "-o", "command=", "-p", str(process.pid)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError("handoff child process identity was unavailable") from error
+    if not start_identity or not command_identity:
+        raise ValueError("handoff child process identity was empty")
+    payload = {
+        "pid": process.pid,
+        "pgid": process_group_id,
+        "ppid": os.getpid(),
+        "start": start_identity,
+        "command": command_identity,
+    }
+    temporary = record_path.with_name(f".handoff.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(temporary, flags, 0o600)
+        try:
+            os.write(descriptor, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if record_path.exists() or record_path.is_symlink():
+            raise ValueError(f"handoff record already exists: {record_path}")
+        os.link(temporary, record_path, follow_symlinks=False)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def run_command(
     command: list[str],
     timeout_seconds: float,
@@ -134,6 +198,9 @@ def run_command(
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
+                handoff_record = os.environ.get("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD")
+                if handoff_record:
+                    publish_handoff_record(Path(handoff_record), process)
                 try:
                     return_code = process.wait(timeout=timeout_seconds)
                 except subprocess.TimeoutExpired:

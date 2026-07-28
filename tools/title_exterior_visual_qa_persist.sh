@@ -21,6 +21,8 @@ managed_snapshot_pgids=()
 managed_snapshot_starts=()
 managed_snapshot_commands=()
 managed_child_log=""
+managed_handoff_record=""
+managed_handoff_root=""
 managed_direct_root_fixture=0
 PERSIST_RUNNER_TERM_GRACE_SECONDS=4
 PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS=120
@@ -56,6 +58,12 @@ early_cleanup_persist() {
   trap - EXIT HUP INT TERM
   if [[ -n "$managed_child_log" && -e "$managed_child_log" && ! -L "$managed_child_log" ]]; then
     unlink "$managed_child_log"
+  fi
+  if [[ -n "$managed_handoff_record" && -e "$managed_handoff_record" && ! -L "$managed_handoff_record" ]]; then
+    unlink "$managed_handoff_record"
+  fi
+  if [[ -n "$managed_handoff_root" && -d "$managed_handoff_root" && ! -L "$managed_handoff_root" ]]; then
+    find "$managed_handoff_root" -depth -delete
   fi
   for _early_path in "$boot_output" "$boot_log"; do
     if [[ -n "${_early_path:-}" && -e "$_early_path" && ! -L "$_early_path" ]]; then
@@ -232,6 +240,7 @@ atomic_replace_persist_locked() {
     --source "$source_path" --target "$target_path"
     --lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
     --token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"
+    --mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH"
     --expected-pid "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID"
     --expected-token "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN"
     --expected-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE"
@@ -681,6 +690,12 @@ clear_managed_child_state() {
 	if [[ -n "$managed_child_log" && -e "$managed_child_log" && ! -L "$managed_child_log" ]]; then
 		unlink "$managed_child_log"
 	fi
+	if [[ -n "$managed_handoff_record" && -e "$managed_handoff_record" && ! -L "$managed_handoff_record" ]]; then
+		unlink "$managed_handoff_record"
+	fi
+	if [[ -n "$managed_handoff_root" && -d "$managed_handoff_root" && ! -L "$managed_handoff_root" ]]; then
+		find "$managed_handoff_root" -depth -delete
+	fi
 	managed_child_pid=""
 	managed_child_start=""
 	managed_child_parent=""
@@ -692,6 +707,8 @@ clear_managed_child_state() {
 	managed_snapshot_starts=()
 	managed_snapshot_commands=()
 	managed_child_log=""
+	managed_handoff_record=""
+	managed_handoff_root=""
 	managed_late_unverified=0
 	managed_late_unverified_pids=()
 }
@@ -830,6 +847,8 @@ run_managed() {
 	# XXXXXX must be the template terminus. A suffix after it is literal on BSD
 	# mktemp and would make every interrupted run reuse one stale log path.
 	managed_child_log="$(mktemp "$child_log_dir/tsuri_title_exterior_visual_qa_persist_child.XXXXXX")"
+	managed_handoff_root="$(mktemp -d /private/tmp/tsuri_title_persist_handoff.XXXXXX)"
+	managed_handoff_record="$managed_handoff_root/handoff.json"
 	if [[ -n "${TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD:-}" ]]; then
 		append_owned_fixture_record "$TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD" "$managed_child_log" || {
 			managed_cleanup_required=1
@@ -837,6 +856,7 @@ run_managed() {
 		}
 	fi
 	managed_spawn_in_progress=1
+	TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$managed_handoff_record" \
 	python3 "$ROOT/tools/export_command_runner.py" run \
 	    --timeout-seconds "${TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS:-1800}" \
 	    --term-grace-seconds "$PERSIST_RUNNER_TERM_GRACE_SECONDS" \
@@ -853,6 +873,48 @@ run_managed() {
 		return 125
 	fi
 	managed_spawn_in_progress=0
+	managed_handoff_seen=0
+	for _handoff_attempt in $(seq 1 100); do
+		if [[ -s "$managed_handoff_record" ]]; then
+			handoff_pid="$(python3 - "$managed_handoff_record" pid <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
+PY
+			)"
+			handoff_pgid="$(python3 - "$managed_handoff_record" pgid <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
+PY
+			)"
+			handoff_ppid="$(python3 - "$managed_handoff_record" ppid <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
+PY
+			)"
+			handoff_start="$(python3 - "$managed_handoff_record" start <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
+PY
+			)"
+			handoff_command="$(python3 - "$managed_handoff_record" command <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
+PY
+			)"
+			if [[ "$handoff_pid" =~ ^[0-9]+$ && "$handoff_pgid" =~ ^[0-9]+$ && "$handoff_ppid" == "$managed_child_pid" && "$(process_start_identity "$handoff_pid")" == "$handoff_start" && "$(process_group_id "$handoff_pid")" == "$handoff_pgid" && "$(process_parent_id "$handoff_pid")" == "$handoff_ppid" && "$(process_command_identity "$handoff_pid")" == "$handoff_command" ]]; then
+				snapshot_managed_process "$handoff_pid"
+				managed_handoff_seen=1
+				break
+			fi
+		fi
+		managed_runner_live "$managed_child_pid" || break
+		sleep 0.02
+	done
 	if [[ "$managed_signal_pending" != "0" ]]; then
 		pending_signal="$managed_signal_pending"
 		if [[ -n "$managed_child_pid" ]] && managed_runner_identity_matches "$managed_child_pid"; then
@@ -940,6 +1002,11 @@ run_managed() {
 		managed_keep_state=1
 		echo "persist runner failure left no verified process snapshot; retaining cleanup state" >&2
 	fi
+	if [[ "$child_status" == "125" && "$managed_handoff_seen" != "1" && -n "$managed_handoff_record" ]]; then
+		managed_cleanup_required=1
+		managed_keep_state=1
+		echo "persist runner failure did not publish a verified child-session handoff; retaining recovery state" >&2
+	fi
 	if [[ "$child_status" == "125" ]]; then
 		managed_keep_state=1
 	fi
@@ -957,6 +1024,14 @@ run_managed() {
 			unlink "$managed_child_log"
 		fi
 		managed_child_log=""
+		if [[ -n "$managed_handoff_record" && -e "$managed_handoff_record" ]]; then
+			unlink "$managed_handoff_record"
+		fi
+		managed_handoff_record=""
+		if [[ -n "$managed_handoff_root" && -d "$managed_handoff_root" ]]; then
+			find "$managed_handoff_root" -depth -delete
+		fi
+		managed_handoff_root=""
 	fi
 	if [[ "$pending_signal" != "0" ]]; then
 		return "$pending_signal"
@@ -969,23 +1044,78 @@ if [[ "${1:-}" == "--late-descendant-focus" && "$#" -eq 1 ]]; then
 	# its own /private/tmp sandbox to exercise owned ancestry, live same-PGID
 	# unverified failure, and an already-gone process.
 	focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_late_focus.XXXXXX)"
+	focus_root_record="${TSURI_TITLE_EXTERIOR_FOCUS_ROOT_RECORD:-}"
+	[[ -n "$focus_root_record" && -f "$focus_root_record" && ! -L "$focus_root_record" ]] || {
+		echo "late-descendant focus requires an owned regular root record" >&2
+		exit 125
+	}
+	focus_record_parent="$(cd "${focus_root_record%/*}" 2>/dev/null && pwd -P)"
+	focus_record_base="${focus_root_record##*/}"
+	[[ "$focus_record_parent" == "/private/tmp" && "$focus_record_base" =~ ^tsuri_title_[A-Za-z0-9._-]+$ && "$(stat -f '%Su' "$focus_root_record" 2>/dev/null || true)" == "$(id -un)" ]] || {
+		echo "late-descendant focus root record is not an owned /private/tmp regular file" >&2
+		exit 125
+	}
+	focus_record_inode="$(stat -f '%i' "$focus_root_record")"
+	python3 - "$focus_root_record" "$focus_record_inode" "$focus_root" <<'PY'
+import os
+import sys
+
+path, expected_inode, root = sys.argv[1:]
+flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, flags)
+try:
+    current = os.fstat(fd)
+    if str(current.st_ino) != expected_inode or current.st_uid != os.getuid():
+        raise SystemExit("focus root record identity changed")
+    os.ftruncate(fd, 0)
+    os.write(fd, (root + "\n").encode())
+finally:
+    os.close(fd)
+PY
 	focus_pids=()
+	focus_starts=()
+	focus_groups=()
+	focus_parents=()
+	focus_commands=()
+	focus_register_owned() {
+		local pid="$1"
+		focus_pids+=("$pid")
+		focus_starts+=("$(process_start_identity "$pid")")
+		focus_groups+=("$(process_group_id "$pid")")
+		focus_parents+=("$(process_parent_id "$pid")")
+		focus_commands+=("$(process_command_identity "$pid")")
+	}
 	focus_cleanup() {
-		local saved="${1:-$?}" pid
+		local saved="${1:-$?}" pid index current_start current_group current_parent current_command
 		trap - EXIT HUP INT TERM
-		for pid in "${focus_pids[@]-}"; do
+		for index in "${!focus_pids[@]}"; do
+			pid="${focus_pids[$index]}"
 			if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+				current_start="$(process_start_identity "$pid")"
+				current_group="$(process_group_id "$pid")"
+				current_parent="$(process_parent_id "$pid")"
+				current_command="$(process_command_identity "$pid")"
+				if [[ "$current_start" != "${focus_starts[$index]}" || "$current_group" != "${focus_groups[$index]}" || "$current_parent" != "${focus_parents[$index]}" || "$current_command" != "${focus_commands[$index]}" ]]; then
+					echo "focused cleanup refused PID reuse signal: $pid" >&2
+					saved=125
+					continue
+				fi
 				kill -KILL "$pid" 2>/dev/null || true
 				wait "$pid" 2>/dev/null || true
 			fi
 		done
-		find "$focus_root" -depth -delete
+		if [[ "$saved" == "0" ]]; then
+			find "$focus_root" -depth -delete
+		else
+			echo "focused cleanup retained sandbox for diagnosis: $focus_root" >&2
+		fi
 		exit "$saved"
 	}
 	trap 'focus_cleanup 129' HUP
 	trap 'focus_cleanup 130' INT
 	trap 'focus_cleanup 143' TERM
 	trap focus_cleanup EXIT
+	printf 'focus-root=%s\n' "$focus_root"
 	focus_kill_owned() {
 		local pid="$1" start="$2" group="$3" parent="$4" command="$5"
 		[[ "$(process_start_identity "$pid")" == "$start" ]] || return 1
@@ -995,6 +1125,16 @@ if [[ "${1:-}" == "--late-descendant-focus" && "$#" -eq 1 ]]; then
 		kill -KILL "$pid" 2>/dev/null || true
 		wait "$pid" 2>/dev/null || true
 		! kill -0 "$pid" 2>/dev/null
+	}
+	focus_kill_saved_snapshot() {
+		local index="$1" pid="${managed_snapshot_pids[$1]}"
+		snapshot_process_identity_is_owned "$index" || return 1
+		kill -KILL "$pid" 2>/dev/null || true
+		for _focus_kill_wait in $(seq 1 100); do
+			kill -0 "$pid" 2>/dev/null || return 0
+			sleep 0.01
+		done
+		return 1
 	}
 	cat >"$focus_root/owned_tree.py" <<'PY'
 import os, sys, time
@@ -1022,10 +1162,10 @@ PY
 	# (a) Saved parent/child ancestry is collected and safely reaped.
 	python3 "$focus_root/owned_tree.py" "$focus_root/owned_child.pid" &
 	owned_parent=$!
-	focus_pids+=("$owned_parent")
+	focus_register_owned "$owned_parent"
 	for _ in $(seq 1 100); do [[ -s "$focus_root/owned_child.pid" ]] && break; sleep 0.01; done
 	owned_child="$(<"$focus_root/owned_child.pid")"
-	focus_pids+=("$owned_child")
+	focus_register_owned "$owned_child"
 	managed_child_pid="$owned_parent"
 	managed_child_start="$(process_start_identity "$owned_parent")"
 	managed_child_parent="$(process_parent_id "$owned_parent")"
@@ -1048,17 +1188,19 @@ PY
 	set -e
 	[[ "$late_reparent_status" == "0" ]] || { echo "focused registered reparented child became unverified" >&2; exit 1; }
 	snapshot_process_identity_is_owned "$owned_child_index" || { echo "focused registered reparented child lost saved identity proof" >&2; exit 1; }
-	kill -KILL "$owned_child" 2>/dev/null || true
-	for _ in $(seq 1 100); do kill -0 "$owned_child" 2>/dev/null || break; sleep 0.01; done
-	! kill -0 "$owned_child" 2>/dev/null || { echo "focused owned descendant survived" >&2; exit 1; }
+	focus_kill_saved_snapshot "$owned_child_index" || { echo "focused owned descendant identity-safe reap failed" >&2; exit 1; }
 	clear_managed_child_state
 	focus_pids=()
+	focus_starts=()
+	focus_groups=()
+	focus_parents=()
+	focus_commands=()
 
 	# (b) A live sibling in the permitted command PGID is not owned. It must
 	# remain alive and un-signaled while cleanup becomes rc125/fail-closed.
 	python3 "$focus_root/group_leader.py" "$focus_root/group_ready" &
 	managed_child_pid=$!
-	focus_pids+=("$managed_child_pid")
+	focus_register_owned "$managed_child_pid"
 	for _ in $(seq 1 100); do [[ -s "$focus_root/group_ready" ]] && break; sleep 0.01; done
 	managed_child_start="$(process_start_identity "$managed_child_pid")"
 	managed_child_parent="$(process_parent_id "$managed_child_pid")"
@@ -1066,7 +1208,7 @@ PY
 	managed_child_command="$(process_command_identity "$managed_child_pid")"
 	python3 "$focus_root/group_sibling.py" "$managed_child_group" &
 	sibling_pid=$!
-	focus_pids+=("$sibling_pid")
+	focus_register_owned "$sibling_pid"
 	for _ in $(seq 1 100); do [[ "$(process_group_id "$sibling_pid")" == "$managed_child_group" ]] && break; sleep 0.01; done
 	sibling_start="$(process_start_identity "$sibling_pid")"
 	sibling_parent="$(process_parent_id "$sibling_pid")"
@@ -1083,17 +1225,22 @@ PY
 	terminate_managed_child
 	terminate_status=$?
 	set -e
+	echo "focused unverified cleanup rc=$terminate_status"
 	[[ "$terminate_status" != "0" ]] || { echo "focused unverified cleanup unexpectedly succeeded" >&2; exit 1; }
 	kill -0 "$sibling_pid" 2>/dev/null || { echo "focused unverified sibling was signaled" >&2; exit 1; }
 	focus_kill_owned "$managed_child_pid" "$managed_child_start" "$managed_child_group" "$managed_child_parent" "$managed_child_command" || { echo "focused managed leader identity changed" >&2; exit 1; }
 	focus_kill_owned "$sibling_pid" "$sibling_start" "$sibling_group" "$sibling_parent" "$sibling_command" || { echo "focused sibling identity changed" >&2; exit 1; }
 	clear_managed_child_state
 	focus_pids=()
+	focus_starts=()
+	focus_groups=()
+	focus_parents=()
+	focus_commands=()
 
 	# (c) A saved process group with no live members is success, not unverified.
 	python3 "$focus_root/group_leader.py" "$focus_root/gone_ready" 0.05 &
 	gone_pid=$!
-	focus_pids+=("$gone_pid")
+	focus_register_owned "$gone_pid"
 	for _ in $(seq 1 100); do [[ -s "$focus_root/gone_ready" ]] && break; sleep 0.01; done
 	managed_child_pid="$gone_pid"
 	managed_child_group="$(process_group_id "$gone_pid")"
@@ -1104,6 +1251,10 @@ PY
 	set -e
 	[[ "$gone_status" == "0" && "$managed_late_unverified" == "0" ]] || { echo "focused gone process was misclassified" >&2; exit 1; }
 	focus_pids=()
+	focus_starts=()
+	focus_groups=()
+	focus_parents=()
+	focus_commands=()
 	echo "title_exterior_visual_qa_persist: focused late-descendant tri-state pass"
 	exit 0
 fi

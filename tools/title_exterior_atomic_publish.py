@@ -14,8 +14,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import os
+import secrets
+import subprocess
 import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -26,6 +29,130 @@ class LockBoundaryError(RuntimeError):
 
 def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip()
+
+
+def _default_mutex_path(lock_path: Path) -> Path:
+    return Path(f"{lock_path}.mutex")
+
+
+def _default_token_path(lock_path: Path) -> Path:
+    return Path(f"{lock_path}.owner_token")
+
+
+def _open_stable_mutex(mutex_path: Path) -> int:
+    """Open the never-unlinked companion mutex without following symlinks."""
+
+    parent = mutex_path.parent
+    if _has_symlink_component(parent):
+        raise LockBoundaryError("evidence mutex parent contains a symlink component")
+    try:
+        physical_parent = parent.resolve(strict=True)
+    except OSError as error:
+        raise LockBoundaryError("evidence mutex parent is unavailable") from error
+    if physical_parent != parent:
+        raise LockBoundaryError("evidence mutex parent is not physical")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec)
+    parent_stat = os.fstat(parent_fd)
+    try:
+        fd = os.open(mutex_path, os.O_RDWR | os.O_CREAT | nofollow | cloexec, 0o600)
+    except OSError as error:
+        os.close(parent_fd)
+        raise LockBoundaryError("evidence companion mutex could not be opened") from error
+    try:
+        result = os.fstat(fd)
+        current_parent = os.stat(parent, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(result.st_mode)
+            or result.st_uid != os.getuid()
+            or stat.S_IMODE(result.st_mode) != 0o600
+            or (current_parent.st_dev, current_parent.st_ino) != (parent_stat.st_dev, parent_stat.st_ino)
+        ):
+            raise LockBoundaryError("evidence companion mutex is not an owned regular file")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+    finally:
+        os.close(parent_fd)
+
+
+def _lock_mutex(mutex_path: Path) -> int:
+    fd = _open_stable_mutex(mutex_path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _unlock_mutex(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def acquire_lock_once(
+    lock_path: Path,
+    token_path: Path,
+    mutex_path: Path,
+    owner_pid: str,
+) -> int:
+    """Attempt one mutex-protected shlock acquisition and token publish.
+
+    Return 75 for a live competing owner, 0 for success, and 125 for a
+    malformed/unowned fixture.  The companion mutex itself is never removed.
+    """
+
+    if not owner_pid.isdigit() or not _ancestor_contains(int(owner_pid)):
+        raise LockBoundaryError("evidence lock owner pid is not this helper's ancestor")
+    owner_token = secrets.token_hex(16)
+    mutex_fd = _lock_mutex(mutex_path)
+    try:
+        if lock_path.is_symlink() or token_path.is_symlink():
+            raise LockBoundaryError("evidence lock or token is a symlink")
+        result = subprocess.run(
+            ["/usr/bin/shlock", "-p", owner_pid, "-f", str(lock_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            return 75
+        parent = token_path.parent
+        fd, temp_name = tempfile.mkstemp(prefix=f".{token_path.name}.", dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (owner_token + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if token_path.is_symlink():
+            os.unlink(temp_name)
+            raise LockBoundaryError("evidence lock token became a symlink")
+        os.replace(temp_name, token_path)
+        lock_stat = os.stat(lock_path, follow_symlinks=False)
+        token_stat = os.stat(token_path, follow_symlinks=False)
+        print(f"{owner_pid}\t{owner_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_stat.st_dev}:{token_stat.st_ino}")
+        return 0
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LockBoundaryError(f"evidence lock acquisition failed: {error}") from error
+    finally:
+        _unlock_mutex(mutex_fd)
+
+
+def _same_identity_under_mutex(
+    lock_path: Path,
+    token_path: Path,
+    lock_fd: int,
+    expected_pid: str,
+    expected_token: str,
+    expected_inode: str,
+    expected_token_inode: str,
+) -> None:
+    _same_identity(lock_path, token_path, lock_fd, expected_pid, expected_token, expected_inode, expected_token_inode)
 
 
 def _ancestor_contains(pid: int) -> bool:
@@ -57,18 +184,37 @@ def _same_identity(
     expected_inode: str,
     expected_token_inode: str,
 ) -> None:
+    token_fd = -1
+    token_copy = -1
+    lock_copy = -1
     try:
         lock_stat = os.fstat(lock_fd)
-        token_stat = os.lstat(token_path)
+        token_fd = os.open(token_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        token_stat = os.fstat(token_fd)
         if stat.S_ISLNK(token_stat.st_mode):
             raise LockBoundaryError("evidence lock token is a symlink")
-        current_pid = _read_text(lock_path)
-        current_token = _read_text(token_path)
+        lock_path_stat = os.stat(lock_path, follow_symlinks=False)
+        token_path_stat = os.stat(token_path, follow_symlinks=False)
+        if (lock_path_stat.st_dev, lock_path_stat.st_ino) != (lock_stat.st_dev, lock_stat.st_ino):
+            raise LockBoundaryError("evidence lock path entry changed before atomic operation")
+        if (token_path_stat.st_dev, token_path_stat.st_ino) != (token_stat.st_dev, token_stat.st_ino):
+            raise LockBoundaryError("evidence lock token entry changed before atomic operation")
+        lock_copy = os.dup(lock_fd)
+        token_copy = os.dup(token_fd)
+        current_pid = os.fdopen(lock_copy, "r", encoding="utf-8").read().strip()
+        lock_copy = -1
+        current_token = os.fdopen(token_copy, "r", encoding="utf-8").read().strip()
+        token_copy = -1
     except (OSError, UnicodeError) as error:
         raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
+    finally:
+        if token_copy >= 0:
+            os.close(token_copy)
+        if lock_copy >= 0:
+            os.close(lock_copy)
     if (
-        f"{lock_stat.st_ino}" != expected_inode
-        or f"{token_stat.st_ino}" != expected_token_inode
+        f"{lock_stat.st_dev}:{lock_stat.st_ino}" != expected_inode
+        or f"{token_stat.st_dev}:{token_stat.st_ino}" != expected_token_inode
         or current_pid != expected_pid
         or current_token != expected_token
         or not expected_pid.isdigit()
@@ -87,12 +233,17 @@ def atomic_replace(
     expected_inode: str,
     expected_token_inode: str,
     gate: Path | None = None,
+    mutex_path: Path | None = None,
+    critical_gate: Path | None = None,
     timeout_seconds: float = 30.0,
 ) -> None:
     if source.is_symlink() or not source.is_file():
         raise LockBoundaryError(f"atomic publish source is not a regular file: {source}")
     if lock_path.is_symlink() or token_path.is_symlink():
         raise LockBoundaryError("evidence lock path or token is a symlink")
+    if token_path != _default_token_path(lock_path):
+        raise LockBoundaryError("evidence lock token path must be lock-path.owner_token")
+    mutex_path = _default_mutex_path(lock_path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if gate is not None:
         # Do not hold the lock inode while a test barrier is waiting. Holding
@@ -103,11 +254,13 @@ def atomic_replace(
             if time.monotonic() >= deadline:
                 raise LockBoundaryError("atomic publish barrier gate timed out")
             time.sleep(0.05)
+    mutex_fd = _lock_mutex(mutex_path)
+    lock_fd = -1
     try:
-        lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
-    except OSError as error:
-        raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
-    try:
+        try:
+            lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
+        except OSError as error:
+            raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         _same_identity(
             lock_path,
@@ -132,13 +285,44 @@ def atomic_replace(
                 expected_inode,
                 expected_token_inode,
             )
+        if critical_gate is not None:
+            gate_parent = critical_gate.parent
+            if (
+                critical_gate.is_symlink()
+                or not critical_gate.is_file()
+                or gate_parent.resolve(strict=True) != gate_parent
+                or gate_parent.parent != Path("/private/tmp")
+                or not gate_parent.name.startswith("tsuri_title_")
+                or os.stat(gate_parent, follow_symlinks=False).st_uid != os.getuid()
+            ):
+                raise LockBoundaryError("atomic critical gate is not an owned fixture file")
+            # This hook is test-only and is deliberately inside the shared
+            # companion mutex.  A competing acquire/release cannot cross this
+            # point until the gate is released, which proves that the final
+            # identity check and replace share one critical section.
+            deadline = time.monotonic() + timeout_seconds
+            while critical_gate.exists() or critical_gate.is_symlink():
+                if time.monotonic() >= deadline:
+                    raise LockBoundaryError("atomic critical barrier gate timed out")
+                time.sleep(0.05)
+            _same_identity(
+                lock_path,
+                token_path,
+                lock_fd,
+                expected_pid,
+                expected_token,
+                expected_inode,
+                expected_token_inode,
+            )
         os.replace(source, target)
     except (OSError, LockBoundaryError) as error:
         if isinstance(error, LockBoundaryError):
             raise
         raise LockBoundaryError(f"atomic evidence replace failed: {error}") from error
     finally:
-        os.close(lock_fd)
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        _unlock_mutex(mutex_fd)
 
 
 def safe_remove_marker(
@@ -218,15 +402,19 @@ def release_lock(
     expected_token: str,
     expected_inode: str,
     expected_token_inode: str,
+    mutex_path: Path | None = None,
 ) -> bool:
     """Release only the exact saved lock, under an inode lock."""
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    mutex_path = _default_mutex_path(lock_path)
+    mutex_fd = _lock_mutex(mutex_path)
+    lock_fd = -1
     try:
-        lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
-    except OSError:
-        return False
-    try:
+        try:
+            lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
+        except OSError:
+            return False
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         _same_identity(
             lock_path,
@@ -248,28 +436,48 @@ def release_lock(
     except (OSError, LockBoundaryError):
         return False
     finally:
-        os.close(lock_fd)
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        _unlock_mutex(mutex_fd)
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("replace", "release"))
+    parser.add_argument("mode", choices=("try-acquire", "acquire", "replace", "release"))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--target", type=Path)
     parser.add_argument("--lock-path", type=Path, required=True)
-    parser.add_argument("--token-path", type=Path, required=True)
-    parser.add_argument("--expected-pid", required=True)
-    parser.add_argument("--expected-token", required=True)
-    parser.add_argument("--expected-inode", required=True)
-    parser.add_argument("--expected-token-inode", required=True)
+    parser.add_argument("--token-path", type=Path)
+    parser.add_argument("--expected-pid")
+    parser.add_argument("--expected-token")
+    parser.add_argument("--expected-inode")
+    parser.add_argument("--expected-token-inode")
     parser.add_argument("--gate", type=Path)
+    parser.add_argument("--critical-gate", type=Path)
+    parser.add_argument("--mutex-path", type=Path)
+    parser.add_argument("--owner-pid")
     return parser
 
 
 def main() -> int:
     args = _parser().parse_args()
+    expected_mutex_path = _default_mutex_path(args.lock_path)
+    if args.mutex_path is not None and args.mutex_path != expected_mutex_path:
+        print("evidence companion mutex must be lock-path.mutex", file=sys.stderr)
+        return 125
+    mutex_path = expected_mutex_path
+    expected_token_path = _default_token_path(args.lock_path)
+    if args.token_path is not None and args.token_path != expected_token_path:
+        print("evidence lock token must be lock-path.owner_token", file=sys.stderr)
+        return 125
+    args.token_path = expected_token_path
+    if args.mode in {"try-acquire", "acquire"}:
+        if not args.owner_pid:
+            print("atomic acquire requires owner pid", file=sys.stderr)
+            return 2
+        return acquire_lock_once(args.lock_path, args.token_path, mutex_path, args.owner_pid)
     if args.mode == "replace":
-        if args.source is None or args.target is None:
+        if args.source is None or args.target is None or any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
             print("atomic replace requires source and target", file=sys.stderr)
             return 2
         atomic_replace(
@@ -282,8 +490,13 @@ def main() -> int:
             args.expected_inode,
             args.expected_token_inode,
             args.gate,
+            mutex_path,
+            args.critical_gate,
         )
         return 0
+    if any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
+        print("atomic release requires saved owner identity", file=sys.stderr)
+        return 2
     return 0 if release_lock(
         args.lock_path,
         args.token_path,
@@ -291,6 +504,7 @@ def main() -> int:
         args.expected_token,
         args.expected_inode,
         args.expected_token_inode,
+        mutex_path,
     ) else 125
 
 

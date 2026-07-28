@@ -111,10 +111,11 @@ def _lock_snapshot() -> dict[str, object] | None:
     return {
         "lock_path": lock_path,
         "token_path": token_path,
+        "mutex_path": Path(f"{lock_path}.mutex"),
         "owner_pid": owner_pid,
         "token": os.environ.get("TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN", ""),
-        "inode": lock_path.stat().st_ino,
-        "token_inode": token_path.stat().st_ino,
+        "inode": f"{lock_path.stat().st_dev}:{lock_path.stat().st_ino}",
+        "token_inode": f"{token_path.stat().st_dev}:{token_path.stat().st_ino}",
     }
 
 
@@ -125,7 +126,7 @@ def _assert_lock_snapshot(snapshot: dict[str, object] | None) -> None:
         _assert_inherited_lock_owner()
         lock_path = snapshot["lock_path"]
         token_path = snapshot["token_path"]
-        if lock_path.stat().st_ino != snapshot["inode"] or token_path.stat().st_ino != snapshot["token_inode"]:
+        if f"{lock_path.stat().st_dev}:{lock_path.stat().st_ino}" != snapshot["inode"] or f"{token_path.stat().st_dev}:{token_path.stat().st_ino}" != snapshot["token_inode"]:
             raise RuntimeError("inherited evidence lock identity changed before product publish")
     except (OSError, RuntimeError) as error:
         if "product publish" in str(error):
@@ -211,7 +212,11 @@ def main() -> int:
         "/private/tmp/tsuri_title_exterior_evidence_publish.lock",
     )).resolve()
     fixture_root_for_lock = Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", str(ROOT)))
-    if evidence_dir != canonical_evidence_dir and not _is_owned_fixture_worktree(ROOT, fixture_root_for_lock):
+    owned_fixture_worktree = _is_owned_fixture_worktree(ROOT, fixture_root_for_lock)
+    fixture_root_physical = fixture_root_for_lock.resolve()
+    evidence_inside_worktree = ROOT in evidence_dir.parents
+    worktree_inside_fixture = ROOT == fixture_root_physical or fixture_root_physical in ROOT.parents
+    if evidence_dir != canonical_evidence_dir and not (owned_fixture_worktree and evidence_inside_worktree and worktree_inside_fixture):
         raise RuntimeError("product evidence output must be the canonical directory or an owned fixture worktree directory")
     if evidence_dir == canonical_evidence_dir and not _is_owned_fixture_worktree(ROOT, fixture_root_for_lock) and configured_lock != Path("/private/tmp/tsuri_title_exterior_evidence_publish.lock"):
         raise RuntimeError("canonical repository product evidence cannot override the production evidence lock path")
@@ -255,6 +260,7 @@ def main() -> int:
                 str(lock_snapshot["token_inode"]),
                 Path(os.environ["TSURI_TITLE_EXTERIOR_PRODUCT_AFTER_FINAL_CHECK_GATE"])
                 if barrier_info is not None else None,
+                lock_snapshot["mutex_path"],
             )
         if barrier_info is not None:
             safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")

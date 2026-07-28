@@ -6,6 +6,7 @@
 # rollbackと組み合わせて扱う。
 
 TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR:-/private/tmp/tsuri_title_exterior_evidence_publish.lock}"
+TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH="${TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.mutex"
 TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
 TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN=""
@@ -150,7 +151,7 @@ trace_title_exterior_evidence_lock() {
 }
 
 validate_title_exterior_evidence_lock_path() {
-	local parent canonical_parent base
+	local parent canonical_parent base mutex_parent mutex_base
 	parent="$(dirname "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR")"
 	base="$(basename "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR")"
 	if [[ "$base" != "tsuri_title_exterior_evidence_publish.lock" || -L "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" ]]; then
@@ -165,6 +166,12 @@ validate_title_exterior_evidence_lock_path() {
 		echo "外装evidence lock parentがprivate tmp専用範囲外です: $canonical_parent" >&2
 		return 1
 	fi
+	mutex_parent="$(dirname "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH")"
+	mutex_base="$(basename "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH")"
+	[[ "$mutex_base" == "${base}.mutex" && "$mutex_parent" == "$parent" && ! -L "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" ]] || {
+		echo "外装evidence companion mutex pathがlockと同一の物理parentではありません" >&2
+		return 1
+	}
 }
 
 lock_owner_is_process_ancestor() {
@@ -196,8 +203,8 @@ lock_matches_owner() {
 snapshot_title_exterior_evidence_lock() {
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID="${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN="${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN:-}"
-	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE="$(stat -f '%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" 2>/dev/null || true)"
-	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE="$(stat -f '%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" 2>/dev/null || true)"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE="$(stat -f '%d:%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" 2>/dev/null || true)"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE="$(stat -f '%d:%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" 2>/dev/null || true)"
 	[[ -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" && -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" ]] || return 1
 	[[ -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" && -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" ]] || return 1
 }
@@ -207,19 +214,33 @@ lock_matches_snapshot() {
 	lock_matches_owner || return 1
 	[[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" ]] || return 1
 	[[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN:-}" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" ]] || return 1
-	current_inode="$(stat -f '%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" 2>/dev/null || true)"
-	current_token_inode="$(stat -f '%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" 2>/dev/null || true)"
+	current_inode="$(stat -f '%d:%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" 2>/dev/null || true)"
+	current_token_inode="$(stat -f '%d:%i' "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" 2>/dev/null || true)"
 	[[ "$current_inode" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" ]] || return 1
 	[[ "$current_token_inode" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE" ]] || return 1
 }
 
 acquire_title_exterior_evidence_lock() {
-	local attempts=0 token_tmp
+	local attempts=0 acquire_status helper_path acquire_output
+	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
 	validate_title_exterior_evidence_lock_path
 	if [[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" == "1" ]] && lock_matches_owner; then
 		return 0
 	fi
-	while ! /usr/bin/shlock -p "$$" -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" >/dev/null 2>&1; do
+	while true; do
+		set +e
+		acquire_output="$(python3 "$helper_path" try-acquire \
+			--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
+			--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
+			--mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" \
+			--owner-pid "$$")"
+		acquire_status=$?
+		set -e
+		[[ "$acquire_status" == "0" ]] && break
+		if [[ "$acquire_status" != "75" ]]; then
+			echo "外装evidence publish lockのatomic取得に失敗しました: $TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" >&2
+			return 1
+		fi
 		attempts=$((attempts + 1))
 		if [[ "$attempts" -ge 600 ]]; then
 			echo "外装evidence publish lockを取得できませんでした: $TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" >&2
@@ -227,8 +248,11 @@ acquire_title_exterior_evidence_lock() {
 		fi
 		sleep 0.1
 	done
-	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$$"
-	TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$$-$(date +%s)-${RANDOM:-0}"
+	IFS=$'\t' read -r TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN _acquire_lock_identity _acquire_token_identity <<<"$acquire_output"
+	[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID" == "$$" && -n "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" ]] || {
+		echo "外装evidence lock取得結果のowner/tokenが不正です" >&2
+		return 1
+	}
 	# A standalone helper may arrive with stale inherited lock variables from a
 	# caller that previously owned this path.  Once shlock has granted this
 	# process the lock, publish-time checks must use the new local owner/token.
@@ -237,9 +261,6 @@ acquire_title_exterior_evidence_lock() {
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD=1
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID"
 	export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN="$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN"
-	token_tmp="$(mktemp "${TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE}.XXXXXX")"
-	printf '%s\n' "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" >"$token_tmp"
-	mv -f "$token_tmp" "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"
 	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=1
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID=""
 	TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN=""
@@ -254,7 +275,7 @@ acquire_title_exterior_evidence_lock() {
 }
 
 release_title_exterior_evidence_lock() {
-	local owner token helper_path
+	local helper_path
 	trace_title_exterior_evidence_lock release_attempt
 	if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED" != "1" || ! -f "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" ]]; then
 		return 0
@@ -266,16 +287,14 @@ release_title_exterior_evidence_lock() {
 			return 1
 		}
 	fi
-	owner="$(cat "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" 2>/dev/null || true)"
-	token="$(cat "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" 2>/dev/null || true)"
 	if [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE:-}" ]]; then
-		printf '%s owner=%s expected_pid=%s token_match=%s\n' "$(date +%s)" "$owner" "${TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-<empty>}" "$([[ "$token" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" ]] && printf yes || printf no)" >>"$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE"
+		printf '%s release_snapshot_pid=%s\n' "$(date +%s)" "${TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID:-<empty>}" >>"$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE"
 	fi
-	if [[ "$owner" == "${TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-$$}" && "$token" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" ]]; then
-		helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
-		if ! python3 "$helper_path" release \
+	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
+	if ! python3 "$helper_path" release \
 			--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
 			--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
+			--mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" \
 			--expected-pid "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID" \
 			--expected-token "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN" \
 			--expected-inode "$TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE" \
@@ -284,7 +303,6 @@ release_title_exterior_evidence_lock() {
 			TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
 			return 1
 		fi
-		trace_title_exterior_evidence_lock released
-	fi
+	trace_title_exterior_evidence_lock released
 	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=0
 }
