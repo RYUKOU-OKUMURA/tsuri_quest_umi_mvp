@@ -24,6 +24,7 @@ ACTIVE_TEST_COMMANDS=()
 ACTIVE_TEST_PARENT_PIDS=()
 ACTIVE_TEST_PROCESS_GROUPS=()
 CONTRACT_REAP_WAIT_ATTEMPTS=800
+REGISTRY_BARRIER_WAIT_ATTEMPTS=1500
 
 path_identity() {
   local target="$1"
@@ -232,7 +233,22 @@ registry_commit_barrier_wait() {
   if ! registry_barrier_create_entry registry.ready >/dev/null; then
     return 125
   fi
-  while ! registry_barrier_entry_exists registry.release >/dev/null 2>&1; do
+  local wait_attempt=0
+  local barrier_status=0
+  while :; do
+    if registry_barrier_entry_exists registry.release >/dev/null 2>&1; then
+      break
+    fi
+    barrier_status=$?
+    if [[ "$barrier_status" -eq 125 ]]; then
+      echo "registry commit barrierのrelease identity検証に失敗しました。" >&2
+      return 125
+    fi
+    ((wait_attempt += 1))
+    if (( wait_attempt >= REGISTRY_BARRIER_WAIT_ATTEMPTS )); then
+      echo "registry commit barrierのrelease待ちが期限切れになりました。" >&2
+      return 125
+    fi
     sleep 0.02
   done
   return 0
@@ -729,6 +745,33 @@ os.execl("/bin/sleep", "sleep", "30")
 PY
 }
 
+if [[ -n "${TSURI_TITLE_GUARD_FAKE_LATE_DAEMON_PID_PATH:-}" ]]; then
+  late_started_path="${TSURI_TITLE_GUARD_FAKE_LATE_DAEMON_PID_PATH}.started"
+  if [[ ! -e "$late_started_path" ]]; then
+    touch "$late_started_path"
+    python3 - "${TSURI_TITLE_GUARD_FAKE_LATE_DAEMON_PID_PATH}" <<'PY' &
+import os
+import signal
+import sys
+import time
+
+pid_path = sys.argv[1]
+time.sleep(0.15)
+child_pid = os.fork()
+if child_pid:
+    os._exit(0)
+os.setsid()
+with open(pid_path, "w", encoding="utf-8") as pid_file:
+    pid_file.write(str(os.getpid()))
+    pid_file.flush()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+owner_token = os.environ.get("TSURI_TITLE_GUARD_OWNER_TOKEN", "")
+os.execl("/bin/sleep", f"/bin/sleep {owner_token}", "30")
+PY
+  fi
+  sleep 1
+fi
+
 if [[ -n "${TSURI_TITLE_GUARD_FAKE_DAEMON_PID_PATH:-}" ]]; then
   start_detached_sleep "$TSURI_TITLE_GUARD_FAKE_DAEMON_PID_PATH"
   sleep 0.5
@@ -773,9 +816,19 @@ marker.write_text("orphan", encoding="utf-8")
 PY
   : >"$TSURI_TITLE_GUARD_FAKE_READY"
   trap '' HUP INT TERM
-  while :; do
-    sleep 1
-  done
+  if [[ "${TSURI_TITLE_GUARD_FAKE_STATIC_HANG:-0}" == "1" ]]; then
+    python3 - <<'PY'
+import signal
+import time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(30)
+PY
+  else
+    while :; do
+      sleep 1
+    done
+  fi
 fi
 
 if [[ "${TSURI_TITLE_PREVIEW_MODE:-normal}" == "invalid_artifact" ]]; then
@@ -928,6 +981,100 @@ try:
     os.rmdir(entry_name, dir_fd=parent_fd)
 except (FileNotFoundError, NotADirectoryError, OSError, RuntimeError) as error:
     print(f"contract target fd cleanupを安全側で中止しました: {error}", file=sys.stderr)
+    raise SystemExit(125)
+finally:
+    os.close(parent_fd)
+PY
+}
+
+remove_owned_fixture_root() {
+  local target="$1"
+  local expected_identity="$2"
+  if [[ ! -e "$target" && ! -L "$target" ]]; then
+    return 0
+  fi
+  if [[ -L "$target" || ! -d "$target" || "$(dirname "$target")" != "$PRIVATE_TMP" || "$(path_identity "$target")" != "$expected_identity" ]]; then
+    echo "fixture run rootのscope/type/identityが変化したためcleanupを拒否しました: $target" >&2
+    return 125
+  fi
+  python3 - "$PRIVATE_TMP" "$(basename "$target")" "$expected_identity" <<'PY'
+import os
+import stat
+import sys
+
+parent_path, entry_name, expected_identity = sys.argv[1:]
+expected = tuple(int(part) for part in expected_identity.split(":", 1))
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+def identity(value):
+    return value.st_dev, value.st_ino
+
+def remove_contents(directory_fd):
+    for child_name in os.listdir(directory_fd):
+        child_stat = os.stat(child_name, dir_fd=directory_fd, follow_symlinks=False)
+        if stat.S_ISDIR(child_stat.st_mode):
+            child_fd = os.open(child_name, flags, dir_fd=directory_fd)
+            try:
+                if identity(os.fstat(child_fd)) != identity(child_stat):
+                    raise RuntimeError(f"directory identity changed: {child_name}")
+                remove_contents(child_fd)
+            finally:
+                os.close(child_fd)
+            if identity(os.stat(child_name, dir_fd=directory_fd, follow_symlinks=False)) != identity(child_stat):
+                raise RuntimeError(f"directory path changed: {child_name}")
+            os.rmdir(child_name, dir_fd=directory_fd)
+        else:
+            os.unlink(child_name, dir_fd=directory_fd)
+
+parent_fd = os.open(parent_path, flags)
+try:
+    target_fd = os.open(entry_name, flags, dir_fd=parent_fd)
+    try:
+        if identity(os.fstat(target_fd)) != expected:
+            raise RuntimeError("fixture root identity changed before cleanup")
+        remove_contents(target_fd)
+    finally:
+        os.close(target_fd)
+    if identity(os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)) != expected:
+        raise RuntimeError("fixture root path changed before rmdir")
+    os.rmdir(entry_name, dir_fd=parent_fd)
+except (FileNotFoundError, NotADirectoryError, OSError, RuntimeError) as error:
+    print(f"fixture root fd cleanupを安全側で中止しました: {error}", file=sys.stderr)
+    raise SystemExit(125)
+finally:
+    os.close(parent_fd)
+PY
+}
+
+remove_owned_fixture_link() {
+  local target="$1"
+  local expected_identity="$2"
+  local expected_target="$3"
+  if [[ ! -L "$target" || "$(dirname "$target")" != "$PRIVATE_TMP" || "$(readlink "$target")" != "$expected_target" ]]; then
+    echo "fixture run linkのscope/type/targetが変化したためcleanupを拒否しました: $target" >&2
+    return 125
+  fi
+  python3 - "$PRIVATE_TMP" "$(basename "$target")" "$expected_identity" "$expected_target" <<'PY'
+import os
+import stat
+import sys
+
+parent_path, entry_name, expected_identity, expected_target = sys.argv[1:]
+expected = tuple(int(part) for part in expected_identity.split(":", 1))
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+parent_fd = os.open(parent_path, flags)
+try:
+    entry_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+    if entry_stat.st_uid != os.getuid() or not stat.S_ISLNK(entry_stat.st_mode) or (entry_stat.st_dev, entry_stat.st_ino) != expected:
+        raise RuntimeError("fixture link owner/type/identity mismatch")
+    if os.readlink(entry_name, dir_fd=parent_fd) != expected_target:
+        raise RuntimeError("fixture link target changed")
+    latest_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+    if (latest_stat.st_dev, latest_stat.st_ino) != expected:
+        raise RuntimeError("fixture link path changed before unlink")
+    os.unlink(entry_name, dir_fd=parent_fd)
+except (FileNotFoundError, NotADirectoryError, OSError, RuntimeError) as error:
+    print(f"fixture link cleanupを安全側で中止しました: {error}", file=sys.stderr)
     raise SystemExit(125)
 finally:
     os.close(parent_fd)
@@ -1233,6 +1380,302 @@ run_normal_daemon_case() {
   assert_no_generated_pngs
 }
 
+run_late_wait_refresh_case() {
+  local prefix="tsuri_title_guard_contract_late_wait_refresh_${TOKEN}"
+  local late_pid_path="$CONTRACT_ROOT/${prefix}.late.pid"
+  local log_path="$CONTRACT_ROOT/${prefix}.log"
+  local guard_pid late_pid status=0
+  env -u TSURI_GODOT_HOME \
+    GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_FAKE_LATE_DAEMON_PID_PATH="$late_pid_path" \
+    TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
+    "$GUARD" >"$log_path" 2>&1 &
+  guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then
+    cat "$log_path" >&2 || true
+    echo "late wait refresh fixtureのguard登録に失敗しました。" >&2
+    exit 125
+  fi
+  for _attempt in {1..200}; do
+    if [[ -s "$late_pid_path" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -s "$late_pid_path" || -L "$late_pid_path" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "late wait refresh fixtureのleaf準備に失敗しました。" >&2
+    exit 1
+  fi
+  late_pid="$(<"$late_pid_path")"
+  if ! kill -0 "$late_pid" 2>/dev/null; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "late wait refresh fixtureのleafがguard wait前に終了しました。" >&2
+    exit 1
+  fi
+  if ! register_test_pid "$late_pid"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "late wait refresh fixtureのleaf登録に失敗しました。" >&2
+    exit 125
+  fi
+  if wait "$guard_pid"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "late wait refresh fixtureの終了コードが不正です: $status" >&2
+    exit 1
+  fi
+  local late_registry_status=0
+  if registry_has_live_processes; then
+    echo "late wait refresh後もdetached leafが残ったためfixtureを失敗扱いにします: $late_pid" >&2
+    terminate_test_pids || true
+    exit 1
+  else
+    late_registry_status=$?
+    if [[ "$late_registry_status" -eq 125 ]]; then
+      terminate_test_pids || true
+      echo "late wait refresh後のregistry identity照合に失敗しました。" >&2
+      exit 125
+    fi
+  fi
+  clear_test_pids
+  assert_no_run_paths "$prefix"
+  assert_no_generated_pngs
+}
+
+cleanup_held_run_paths() {
+  local prefix="$1"
+  local root="" link="" candidate root_id link_id
+  for candidate in "$PRIVATE_TMP"/"${prefix}".*; do
+    if [[ -d "$candidate" && ! -L "$candidate" ]]; then
+      if [[ -n "$root" ]]; then
+        echo "保持されたrun rootが複数あります: $prefix" >&2
+        return 1
+      fi
+      root="$candidate"
+    fi
+  done
+  for candidate in "$PRIVATE_TMP"/"${prefix}_link".*; do
+    if [[ -L "$candidate" ]]; then
+      if [[ -n "$link" ]]; then
+        echo "保持されたrun linkが複数あります: $prefix" >&2
+        return 1
+      fi
+      link="$candidate"
+    fi
+  done
+  if [[ -z "$root" ]]; then
+    echo "保持されたrun rootがありません: $prefix" >&2
+    return 1
+  fi
+  root_id="$(path_identity "$root")"
+  if [[ -n "$link" ]]; then
+    if [[ "$(readlink "$link")" != "$root" ]]; then
+      echo "保持されたrun linkのtargetが不正です: $link" >&2
+      return 125
+    fi
+    link_id="$(python3 - "$link" <<'PY'
+import os
+import sys
+entry = os.lstat(sys.argv[1])
+print(f"{entry.st_dev}:{entry.st_ino}")
+PY
+)"
+    if ! remove_owned_fixture_link "$link" "$link_id" "$root"; then
+      return 125
+    fi
+  fi
+  if ! assert_no_generated_pngs_in "$root"; then
+    return 1
+  fi
+  if ! remove_owned_fixture_root "$root" "$root_id"; then
+    return 125
+  fi
+  assert_no_run_paths "$prefix"
+}
+
+run_descendant_nonconvergence_case() {
+  local prefix="tsuri_title_guard_contract_nonconvergence_${TOKEN}"
+  local hook_dir
+  hook_dir="$(create_hook_dir)"
+  local ready="$CONTRACT_ROOT/${prefix}.ready"
+  local pid_path="$CONTRACT_ROOT/${prefix}.pid"
+  local marker="$CONTRACT_ROOT/${prefix}.marker"
+  local log_path="$CONTRACT_ROOT/${prefix}.log"
+  local guard_pid status=0
+  env -u TSURI_GODOT_HOME \
+    GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_TEST_MODE=contract TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" \
+    TSURI_TITLE_GUARD_TEST_FORCE_DESCENDANT_NONCONVERGENCE=1 \
+    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 \
+    TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 TSURI_TITLE_GUARD_FAKE_HANG=1 \
+    TSURI_TITLE_GUARD_FAKE_STATIC_HANG=1 \
+    TSURI_TITLE_GUARD_FAKE_READY="$ready" TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" \
+    TSURI_TITLE_GUARD_FAKE_MARKER="$marker" TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
+    "$GUARD" >"$log_path" 2>&1 &
+  guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then
+    cat "$log_path" >&2 || true
+    echo "descendant非収束fixtureのguard登録に失敗しました。" >&2
+    exit 125
+  fi
+  for _attempt in {1..300}; do
+    if [[ -f "$ready" && -s "$pid_path" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$ready" || ! -s "$pid_path" || -L "$ready" || -L "$pid_path" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "descendant非収束fixtureのfake準備に失敗しました。" >&2
+    exit 1
+  fi
+  if ! refresh_test_pid_command 0 || ! test_pid_matches 0 || ! register_guard_tree "$guard_pid" "$pid_path"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "descendant非収束fixtureの全tree登録に失敗しました。" >&2
+    exit 125
+  fi
+  if wait "$guard_pid"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ "$status" -ne 125 ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "descendant非収束fixtureの終了コードがrc125ではありません: $status" >&2
+    exit 1
+  fi
+  if ! grep -q '設定された試行回数内に安定しませんでした' "$log_path"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "descendant非収束fixtureの専用診断がありません。" >&2
+    exit 1
+  fi
+  if ! terminate_test_pids; then
+    echo "descendant非収束fixtureの全tree回収に失敗しました。" >&2
+    exit 125
+  fi
+  cleanup_held_run_paths "$prefix"
+  /bin/rm -f -- "$ready" "$pid_path" "$marker"
+  rmdir -- "$hook_dir"
+}
+
+run_liveness_unknown_case() {
+  local negative_kind="$1"
+  local prefix="tsuri_title_guard_contract_liveness_${negative_kind}_${TOKEN}"
+  local hook_dir
+  hook_dir="$(create_hook_dir)"
+  local barrier_ready="$hook_dir/spawn.ready"
+  local barrier_release="$hook_dir/spawn.release"
+  local signal_marker="$hook_dir/signal.marker"
+  local ready="$CONTRACT_ROOT/${prefix}.ready"
+  local pid_path="$CONTRACT_ROOT/${prefix}.pid"
+  local marker="$CONTRACT_ROOT/${prefix}.marker"
+  local log_path="$CONTRACT_ROOT/${prefix}.log"
+  local guard_pid runner_pid status=0
+  env -u TSURI_GODOT_HOME \
+    GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_TEST_MODE=contract TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" \
+    TSURI_TITLE_GUARD_TEST_BARRIER_KIND=spawn TSURI_TITLE_GUARD_TEST_LIVENESS_NEGATIVE="$negative_kind" \
+    TSURI_TITLE_GUARD_COMMAND_TIMEOUT_SECONDS=5 TSURI_TITLE_GUARD_TERM_GRACE_SECONDS=2 \
+    TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 TSURI_TITLE_GUARD_FAKE_HANG=1 \
+    TSURI_TITLE_GUARD_FAKE_STATIC_HANG=1 \
+    TSURI_TITLE_GUARD_FAKE_READY="$ready" TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" \
+    TSURI_TITLE_GUARD_FAKE_MARKER="$marker" TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
+    "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
+  guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then
+    cat "$log_path" >&2 || true
+    echo "liveness ${negative_kind} fixtureのguard登録に失敗しました。" >&2
+    exit 125
+  fi
+  for _attempt in {1..300}; do
+    if [[ -f "$barrier_ready" && -f "$ready" && -s "$pid_path" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$barrier_ready" || ! -f "$ready" || ! -s "$pid_path" || -L "$barrier_ready" || -L "$ready" || -L "$pid_path" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "liveness ${negative_kind} fixtureのspawn準備に失敗しました。" >&2
+    exit 1
+  fi
+  runner_pid="$(find_child_pid "$guard_pid" 'export_command_runner.py run')"
+  if [[ -z "$runner_pid" || "$(process_parent_pid "$runner_pid" 2>/dev/null || true)" != "$guard_pid" ]] || ! kill -0 "$runner_pid" 2>/dev/null; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "liveness ${negative_kind} fixtureのrunner観測に失敗しました。" >&2
+    exit 1
+  fi
+  if ! register_guard_tree "$guard_pid" "$pid_path"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "liveness ${negative_kind} fixtureの全tree登録に失敗しました。" >&2
+    exit 125
+  fi
+  kill -TERM "$guard_pid"
+  kill -TERM "$guard_pid" 2>/dev/null || true
+  kill -TERM "$guard_pid" 2>/dev/null || true
+  for _attempt in {1..200}; do
+    if [[ -f "$signal_marker" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -f "$signal_marker" || -L "$signal_marker" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "liveness ${negative_kind} fixtureのsignal markerがありません。" >&2
+    exit 1
+  fi
+  if ! create_hook_entry "$hook_dir" spawn.release; then
+    terminate_test_pids || true
+    echo "liveness ${negative_kind} fixtureのspawn release作成に失敗しました。" >&2
+    exit 125
+  fi
+  if wait "$guard_pid"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ "$status" -ne 125 ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "liveness ${negative_kind} fixtureの終了コードがrc125ではありません: $status" >&2
+    exit 1
+  fi
+  if ! grep -q 'livenessがunknown' "$log_path"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "liveness ${negative_kind} fixtureの専用診断がありません。" >&2
+    exit 1
+  fi
+  if ! kill -0 "$runner_pid" 2>/dev/null; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "liveness ${negative_kind} fixtureが拒否前にrunnerへsignalを送信しました。" >&2
+    exit 1
+  fi
+  if ! terminate_test_pids; then
+    echo "liveness ${negative_kind} fixtureの安全回収に失敗しました。" >&2
+    exit 125
+  fi
+  cleanup_held_run_paths "$prefix"
+  /bin/rm -f -- "$barrier_ready" "$barrier_release" "$signal_marker" "$ready" "$pid_path" "$marker"
+  rmdir -- "$hook_dir"
+}
+
 run_root_created_before_id_case() {
   local signal_name="$1"
   local expected_status="$2"
@@ -1397,6 +1840,34 @@ PARALLEL_ONE_PREFIX="tsuri_title_guard_contract_parallel_one_${TOKEN}"
 PARALLEL_TWO_PREFIX="tsuri_title_guard_contract_parallel_two_${TOKEN}"
 HANG_PREFIX="tsuri_title_guard_contract_hang_${TOKEN}"
 
+case "${TSURI_TITLE_GUARD_CONTRACT_FOCUSED:-}" in
+  nonconvergence)
+    run_descendant_nonconvergence_case
+    ;;
+  liveness)
+    for liveness_kind in state_empty metadata_empty ps_failure; do
+      run_liveness_unknown_case "$liveness_kind"
+    done
+    ;;
+  late)
+    run_late_wait_refresh_case
+    ;;
+  "")
+    ;;
+  *)
+    echo "focused contract caseが不正です: ${TSURI_TITLE_GUARD_CONTRACT_FOCUSED}" >&2
+    exit 2
+    ;;
+esac
+
+if [[ -n "${TSURI_TITLE_GUARD_CONTRACT_FOCUSED:-}" ]]; then
+  if ! assert_no_current_run_roots || ! assert_no_current_run_processes; then
+    exit 1
+  fi
+  echo "title_visual_qa_guard_contract: focused ${TSURI_TITLE_GUARD_CONTRACT_FOCUSED} passed"
+  exit 0
+fi
+
 # 通常成功: run固有root内のPNG/logが成功後に全て回収される。
 run_identity_mismatch_case
 for identity_field in pid start command parent group; do
@@ -1407,6 +1878,7 @@ run_hook_negative_case symlink
 run_hook_negative_case traversal
 run_success_case "$NORMAL_PREFIX"
 run_normal_daemon_case
+run_late_wait_refresh_case
 for root_signal in HUP INT TERM; do
   case "$root_signal" in
     HUP) root_signal_status=129 ;;
