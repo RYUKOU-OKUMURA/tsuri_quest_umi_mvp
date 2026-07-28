@@ -85,3 +85,31 @@ rg -q '^title_exterior_visual_qa_persist: same-session close_fds path pass rc=12
 [[ "$same_session_status" == "0" ]]
 unlink "$same_session_log"
 echo "title_exterior_lease_negative_contract: production run_managed close_fds fallback pass"
+
+no_lease_root="$(mktemp -d /private/tmp/tsuri_title_lease_no_lease_contract.XXXXXX)"
+no_lease_pid_path="$no_lease_root/child.pid"
+no_lease_log="$no_lease_root/runner.log"
+set +e
+env -u TSURI_TITLE_GUARD_OWNER_LEASE_PATH -u TSURI_TITLE_GUARD_OWNER_LEASE_ID \
+    CHILD_PID_PATH="$no_lease_pid_path" \
+    python3 "$ROOT/tools/export_command_runner.py" run \
+    --timeout-seconds 5 --term-grace-seconds 0.1 --log "$no_lease_log" -- \
+    python3 -c 'import os,signal,subprocess,sys,time; from pathlib import Path; child=subprocess.Popen([sys.executable,"-c","import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)"], close_fds=True); Path(os.environ["CHILD_PID_PATH"]).write_text(str(child.pid), encoding="utf-8"); time.sleep(2.5)'
+no_lease_status=$?
+set -e
+cat "$no_lease_log"
+[[ "$no_lease_status" == "125" ]]
+rg -q 'cleaned surviving owned process after command exit 0' "$no_lease_log"
+no_lease_pid="$(<"$no_lease_pid_path")"
+for _no_lease_attempt in $(seq 1 100); do
+    if ! kill -0 "$no_lease_pid" 2>/dev/null; then
+        break
+    fi
+    sleep 0.02
+done
+if kill -0 "$no_lease_pid" 2>/dev/null; then
+    echo "title_exterior_lease_negative_contract: no-lease child residue: $no_lease_pid" >&2
+    exit 125
+fi
+find "$no_lease_root" -depth -delete
+echo "title_exterior_lease_negative_contract: leader-exit no-lease boundary pass"

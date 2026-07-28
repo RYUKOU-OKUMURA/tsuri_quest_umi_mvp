@@ -352,6 +352,20 @@ def _merge_process_group_members(
         saved_pids.add(identity["pid"])
 
 
+def _observe_process_exit_without_reap(process: subprocess.Popen[bytes]) -> bool | None:
+    if not all(hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT")):
+        return None
+    try:
+        result = os.waitid(
+            os.P_PID,
+            process.pid,
+            os.WEXITED | os.WNOHANG | os.WNOWAIT,
+        )
+    except (ChildProcessError, OSError):
+        return None
+    return result is not None and result.si_pid == process.pid
+
+
 def _wait_for_process_exit(
     process: subprocess.Popen[bytes],
     timeout_seconds: float,
@@ -361,6 +375,18 @@ def _wait_for_process_exit(
     deadline = time.monotonic() + timeout_seconds
     while True:
         _merge_process_group_members(process_group_id, saved_members)
+        observed_exit = _observe_process_exit_without_reap(process)
+        if observed_exit:
+            # Reserve any same-session descendants while the direct leader is
+            # still waitable. Only then reap the leader through Popen.wait().
+            _merge_process_group_members(process_group_id, saved_members)
+            return process.wait()
+        if observed_exit is False:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise subprocess.TimeoutExpired(process.args, timeout_seconds)
+            time.sleep(min(0.02, remaining))
+            continue
         return_code = process.poll()
         if return_code is not None:
             _merge_process_group_members(process_group_id, saved_members)
