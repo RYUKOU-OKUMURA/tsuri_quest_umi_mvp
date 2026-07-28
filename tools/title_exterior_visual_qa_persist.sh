@@ -457,7 +457,7 @@ collect_managed_late_descendants() {
 	[[ -n "$managed_child_pid" ]] || return 0
 	for group in "$managed_child_group" "${managed_snapshot_pgids[@]}"; do
 		[[ "$group" =~ ^[0-9]+$ ]] || continue
-		case " ${groups[*]} " in *" $group "*) continue;; esac
+		case " ${groups[*]-} " in *" $group "*) continue;; esac
 		groups+=("$group")
 		while read -r pid; do
 			[[ "$pid" =~ ^[0-9]+$ ]] || continue
