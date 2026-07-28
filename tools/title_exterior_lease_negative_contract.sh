@@ -107,6 +107,44 @@ if [[ "${1:-}" == "--term-ownership-focus" ]]; then
     exit $?
 fi
 
+identity_immutable_focus_root=""
+identity_immutable_focus_trace=""
+cleanup_identity_immutable_focus() {
+    if [[ -n "$identity_immutable_focus_trace" && -e "$identity_immutable_focus_trace" && ! -L "$identity_immutable_focus_trace" ]]; then
+        unlink "$identity_immutable_focus_trace" 2>/dev/null || true
+    fi
+    if [[ -n "$identity_immutable_focus_root" && -d "$identity_immutable_focus_root" && ! -L "$identity_immutable_focus_root" ]]; then
+        find "$identity_immutable_focus_root" -depth -delete 2>/dev/null || true
+    fi
+}
+
+run_identity_immutable_focus() {
+    local focus_status
+    identity_immutable_focus_root="$(mktemp -d /private/tmp/tsuri_title_lease_identity_immutable.XXXXXX)"
+    identity_immutable_focus_trace="$(mktemp /private/tmp/tsuri_title_b2_signal_trace.XXXXXX)"
+    unlink "$identity_immutable_focus_trace"
+    trap cleanup_identity_immutable_focus EXIT
+    set +e
+    "$ROOT/tools/title_exterior_visual_qa_persist.sh" --term-ownership-fallback-worker "$identity_immutable_focus_root" "$identity_immutable_focus_trace" immutable >"$identity_immutable_focus_root/worker.log" 2>&1
+    focus_status="$?"
+    set -e
+    cat "$identity_immutable_focus_root/worker.log"
+    [[ "$focus_status" == "0" ]] || return 125
+    rg -q '^title_exterior_visual_qa_persist: identity immutable focus pass replaced=1 signal=0$' "$identity_immutable_focus_root/worker.log" || return 125
+    [[ -f "$identity_immutable_focus_root/fallback/identity.replaced" && ! -L "$identity_immutable_focus_root/fallback/identity.replaced" ]] || return 125
+    [[ "$(<"$identity_immutable_focus_root/fallback/identity.replaced")" == "outer-record-replaced-with-decoy" ]] || return 125
+    trap - EXIT
+    cleanup_identity_immutable_focus
+    identity_immutable_focus_root=""
+    identity_immutable_focus_trace=""
+    echo "title_exterior_lease_negative_contract: identity immutable focus pass rc=0 signal=0 roots=0"
+}
+
+if [[ "${1:-}" == "--term-ownership-identity-focus" ]]; then
+    run_identity_immutable_focus
+    exit $?
+fi
+
 term_ownership_negative_focus_log=""
 term_ownership_negative_focus_result=""
 cleanup_term_ownership_negative_focus() {

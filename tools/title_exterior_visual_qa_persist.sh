@@ -57,6 +57,7 @@ managed_test_exec_observed=""
 managed_test_handoff_root_record=""
 managed_test_runner_identity_record=""
 managed_test_emergency_runner_kill_record=""
+managed_test_emergency_runner_wait_record=""
 managed_test_emergency_holder_kill_record=""
 managed_test_reservation_holder_ready=""
 managed_test_emergency_runner_attempts=""
@@ -1288,17 +1289,18 @@ emergency_reap_managed_lease_holders() {
 			[[ -n "$recheck_start" && "$recheck_start" == "$current_start" && "$recheck_group" == "$current_group" && "$recheck_command" == "$current_command" && "$recheck_parent" =~ ^[0-9]+$ && ( "$recheck_parent" == "$current_parent" || "$recheck_parent" == "1" ) ]] || return 1
 			managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 1
 			managed_lease_holder_list_contains "$holder" || continue
-			if [[ -n "$managed_test_emergency_holder_kill_record" ]]; then
-				_holder_kill_record=""
-				if [[ -s "$managed_test_emergency_holder_kill_record" ]]; then
-					_holder_kill_record="$(<"$managed_test_emergency_holder_kill_record")"
-					_holder_kill_record+=$'\n'
-				fi
-				write_owned_fixture_file "$managed_test_emergency_holder_kill_record" "${_holder_kill_record}${holder}|$recheck_start" || return 1
-			fi
 			killed_pids+=("$holder")
 			killed_starts+=("$current_start")
-			if ! kill -KILL "$holder" 2>/dev/null; then
+			if kill -KILL "$holder" 2>/dev/null; then
+				if [[ -n "$managed_test_emergency_holder_kill_record" ]]; then
+					_holder_kill_record=""
+					if [[ -s "$managed_test_emergency_holder_kill_record" ]]; then
+						_holder_kill_record="$(<"$managed_test_emergency_holder_kill_record")"
+						_holder_kill_record+=$'\n'
+					fi
+					write_owned_fixture_file "$managed_test_emergency_holder_kill_record" "${_holder_kill_record}${holder}|$recheck_start" || return 1
+				fi
+			else
 				# A failed syscall is not a license to retry. Reclassify the
 				# process first, then make a fresh lease scan the final check.
 				post_kill_start="$(process_start_identity "$holder")"
@@ -1329,6 +1331,34 @@ finish_emergency_reap_managed_runner() {
 	return 0
 }
 
+emergency_runner_retirement_ready() {
+	local pid="$1" start="$2" group="$3" state
+	if [[ -n "$start" && "$group" =~ ^[0-9]+$ ]]; then
+		managed_identity_pair_retired "$pid" "$start" "$group"
+		return $?
+	fi
+	if ! kill -0 "$pid" 2>/dev/null; then
+		return 0
+	fi
+	state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+	[[ "$state" == Z* ]]
+}
+
+emergency_reap_managed_runner_wait_if_retired() {
+	local pid="$1" start="$2" group="$3" status=0 finish_status
+	if ! emergency_runner_retirement_ready "$pid" "$start" "$group"; then
+		return 1
+	fi
+	if [[ -n "$managed_test_emergency_runner_wait_record" ]]; then
+		write_owned_fixture_file "$managed_test_emergency_runner_wait_record" "bounded-retired" || status=1
+	fi
+	wait "$pid" 2>/dev/null || true
+	finish_emergency_reap_managed_runner
+	finish_status=$?
+	[[ "$status" == "0" ]] || return 1
+	return "$finish_status"
+}
+
 managed_spawn_failure_cleanup() {
 	local reason="$1"
 	managed_cleanup_required=1
@@ -1343,7 +1373,7 @@ managed_spawn_failure_cleanup() {
 }
 
 emergency_reap_managed_runner() {
-	local pid="$managed_child_pid" start group parent state current_start current_group current_parent
+	local pid="$managed_child_pid" start="$managed_child_start" group="$managed_child_group" parent state current_start current_group current_parent current_state
 	local runner_attempts="${managed_test_emergency_runner_attempts:-$PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS}"
 	[[ "$pid" =~ ^[0-9]+$ ]] || return 1
 	if kill -0 "$pid" 2>/dev/null; then
@@ -1352,8 +1382,7 @@ emergency_reap_managed_runner() {
 			if kill -0 "$pid" 2>/dev/null; then
 				return 1
 			fi
-			wait "$pid" 2>/dev/null || true
-			finish_emergency_reap_managed_runner
+			emergency_reap_managed_runner_wait_if_retired "$pid" "$start" "$group"
 			return $?
 		fi
 		if [[ "$state" != Z* ]]; then
@@ -1377,8 +1406,7 @@ emergency_reap_managed_runner() {
 				if kill -0 "$pid" 2>/dev/null; then
 					return 1
 				fi
-				wait "$pid" 2>/dev/null || true
-				finish_emergency_reap_managed_runner
+				emergency_reap_managed_runner_wait_if_retired "$pid" "$start" "$group"
 				return $?
 			fi
 			[[ "$state" == Z* ]] && break
@@ -1395,8 +1423,7 @@ emergency_reap_managed_runner() {
 			if kill -0 "$pid" 2>/dev/null; then
 				return 1
 			fi
-			wait "$pid" 2>/dev/null || true
-			finish_emergency_reap_managed_runner
+			emergency_reap_managed_runner_wait_if_retired "$pid" "$start" "$group"
 			return $?
 		fi
 		if [[ "$state" != Z* ]]; then
@@ -1404,15 +1431,25 @@ emergency_reap_managed_runner() {
 			current_group="$(process_group_id "$pid")"
 			current_parent="$(process_parent_id "$pid")"
 			[[ -n "${start:-}" && "$current_start" == "$start" && "$current_group" == "$group" && "$current_parent" == "$$" ]] || return 1
-			if [[ -n "$managed_test_emergency_runner_kill_record" ]]; then
-				write_owned_fixture_file "$managed_test_emergency_runner_kill_record" "$pid|$start|$current_group|$current_parent" || return 1
+			if kill -KILL "$pid" 2>/dev/null; then
+				if [[ -n "$managed_test_emergency_runner_kill_record" ]]; then
+					write_owned_fixture_file "$managed_test_emergency_runner_kill_record" "$pid|$start|$current_group|$current_parent" || return 1
+				fi
+			else
+				current_start="$(process_start_identity "$pid")"
+				current_group="$(process_group_id "$pid")"
+				current_parent="$(process_parent_id "$pid")"
+				current_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+				if [[ -n "$current_start" && "$current_start" == "$start" && "$current_group" == "$group" && "$current_parent" == "$$" && "$current_state" != Z* ]]; then
+					return 1
+				fi
 			fi
-			kill -KILL "$pid" 2>/dev/null || true
 		fi
 	fi
-	# Gone and zombie are both reaped only through the shell's direct-child wait.
-	wait "$pid" 2>/dev/null || true
-	finish_emergency_reap_managed_runner
+	# Gone, zombie, or a changed start identity are the only boundaries that
+	# permit the shell-owned wait. A still-live saved identity returns 125 and
+	# preserves state rather than entering an unbounded wait.
+	emergency_reap_managed_runner_wait_if_retired "$pid" "$start" "$group"
 }
 
 seed_managed_runner_snapshot() {
@@ -3769,6 +3806,7 @@ if [[ "${1:-}" == "--outer-runner-reservation-failure-case" && "$#" -eq 1 ]]; th
 	outer_reservation_case_target_identity="$outer_reservation_case_dir/target.identity"
 	outer_reservation_case_holder_identity="$outer_reservation_case_dir/holder.identity"
 	outer_reservation_case_runner_kill="$outer_reservation_case_dir/runner.kill"
+	outer_reservation_case_runner_wait="$outer_reservation_case_dir/runner.wait"
 	outer_reservation_case_holder_kill="$outer_reservation_case_dir/holder.kill"
 	create_owned_fixture_file "$outer_reservation_case_runner_pid" ""
 	create_owned_fixture_file "$outer_reservation_case_ack" "pending"
@@ -3777,6 +3815,7 @@ if [[ "${1:-}" == "--outer-runner-reservation-failure-case" && "$#" -eq 1 ]]; th
 	create_owned_fixture_file "$outer_reservation_case_target_identity" "pending"
 	create_owned_fixture_file "$outer_reservation_case_holder_identity" "pending"
 	create_owned_fixture_file "$outer_reservation_case_runner_kill" "pending"
+	create_owned_fixture_file "$outer_reservation_case_runner_wait" "pending"
 	create_owned_fixture_file "$outer_reservation_case_holder_kill" "pending"
 	outer_reservation_case_script="$outer_reservation_case_dir/target.py"
 	cat >"$outer_reservation_case_script" <<'PY'
@@ -3849,6 +3888,7 @@ PY
 	managed_test_reservation_holder_ready="$outer_reservation_case_holder_ready"
 	managed_test_runner_identity_record="$outer_reservation_case_runner_identity"
 	managed_test_emergency_runner_kill_record="$outer_reservation_case_runner_kill"
+	managed_test_emergency_runner_wait_record="$outer_reservation_case_runner_wait"
 	managed_test_emergency_holder_kill_record="$outer_reservation_case_holder_kill"
 	managed_test_emergency_runner_attempts=0
 	managed_test_emergency_holder_attempts=40
@@ -3866,6 +3906,10 @@ PY
 	}
 	[[ "$(<"$outer_reservation_case_runner_kill")" == *"$(<"$outer_reservation_case_runner_pid")"* ]] || {
 		echo "reservation failure focus did not exercise outer runner fallback KILL" >&2
+		exit 125
+	}
+	[[ "$(<"$outer_reservation_case_runner_wait")" == "bounded-retired" ]] || {
+		echo "reservation failure focus waited without bounded retirement proof" >&2
 		exit 125
 	}
 	[[ "$(<"$outer_reservation_case_holder_kill")" == *"$(<"$outer_reservation_case_holder_pid")"* ]] || {
@@ -4178,9 +4222,11 @@ PY
 	exit "$term_worker_status"
 fi
 
-if [[ "${1:-}" == "--term-ownership-fallback-worker" && "$#" -eq 3 ]]; then
+if [[ "${1:-}" == "--term-ownership-fallback-worker" && ( "$#" -eq 3 || "$#" -eq 4 ) ]]; then
 	term_worker_root="$2"
 	term_worker_trace="$3"
+	term_worker_mode="${4:-normal}"
+	[[ "$term_worker_mode" == "normal" || "$term_worker_mode" == "immutable" ]] || exit 125
 	validate_owned_fixture_root "$term_worker_root" || exit 125
 	[[ "$term_worker_trace" == /private/tmp/tsuri_title_b2_signal_trace.* ]] || exit 125
 	[[ ! -e "$term_worker_trace" && ! -L "$term_worker_trace" ]] || exit 125
@@ -4195,17 +4241,70 @@ if [[ "${1:-}" == "--term-ownership-fallback-worker" && "$#" -eq 3 ]]; then
 	term_worker_outer_term="$term_worker_case/outer.term"
 	term_worker_inner_term="$term_worker_case/inner.term"
 	term_worker_lease="$term_worker_case/owner.lease"
+	term_worker_identity_replaced="$term_worker_case/identity.replaced"
+	term_worker_decoy_pid_file="$term_worker_case/decoy.pid"
+	term_worker_decoy_identity="$term_worker_case/decoy.identity"
+	term_worker_decoy_marker="$term_worker_case/decoy.term"
+	term_worker_decoy_script="$term_worker_case/decoy.py"
+	[[ "$term_worker_outer_pid" == "$term_worker_case/outer.pid" && "$term_worker_inner_pid" == "$term_worker_case/inner.pid" && "$term_worker_outer_identity" == "$term_worker_case/outer.identity" && "$term_worker_inner_identity" == "$term_worker_case/inner.identity" && "$term_worker_decoy_pid_file" == "$term_worker_case/decoy.pid" && "$term_worker_decoy_identity" == "$term_worker_case/decoy.identity" && "$term_worker_decoy_marker" == "$term_worker_case/decoy.term" ]] || exit 125
+	term_worker_outer_saved_pid=""
+	term_worker_outer_saved_start=""
+	term_worker_outer_saved_parent=""
+	term_worker_outer_saved_group=""
+	term_worker_inner_saved_pid=""
+	term_worker_inner_saved_start=""
+	term_worker_inner_saved_parent=""
+	term_worker_inner_saved_group=""
+	term_worker_decoy_saved_pid=""
+	term_worker_decoy_saved_start=""
+	term_worker_decoy_saved_parent=""
+	term_worker_decoy_saved_group=""
 	create_managed_lease "$term_worker_lease" || exit 125
 	create_owned_fixture_file "$term_worker_trace" "pending"
+	create_owned_fixture_file "$term_worker_outer_pid" "pending"
+	create_owned_fixture_file "$term_worker_inner_pid" "pending"
 	create_owned_fixture_file "$term_worker_outer_identity" "pending"
 	create_owned_fixture_file "$term_worker_inner_identity" "pending"
 	create_owned_fixture_file "$term_worker_outer_term" "0"
 	create_owned_fixture_file "$term_worker_inner_term" "0"
+	term_worker_set_saved_pair() {
+		local slot="$1" pid="$2" start="$3" parent="$4" group="$5"
+		case "$slot" in
+			outer)
+				term_worker_outer_saved_pid="$pid"
+				term_worker_outer_saved_start="$start"
+				term_worker_outer_saved_parent="$parent"
+				term_worker_outer_saved_group="$group";;
+			inner)
+				term_worker_inner_saved_pid="$pid"
+				term_worker_inner_saved_start="$start"
+				term_worker_inner_saved_parent="$parent"
+				term_worker_inner_saved_group="$group";;
+			decoy)
+				term_worker_decoy_saved_pid="$pid"
+				term_worker_decoy_saved_start="$start"
+				term_worker_decoy_saved_parent="$parent"
+				term_worker_decoy_saved_group="$group";;
+			*) return 1;;
+		esac
+	}
 	term_worker_reserve_pair() {
-		local pid_file="$1" identity_file="$2" expected_parent="$3" pid start parent group sample previous="" stable=0
+		local pid_file="$1" identity_file="$2" expected_parent="$3" slot="$4" pid start parent group sample previous="" stable=0 existing existing_pid existing_start existing_parent existing_group
+		case "$slot" in
+			outer) [[ -n "$term_worker_outer_saved_pid" ]] && return 0;;
+			inner) [[ -n "$term_worker_inner_saved_pid" ]] && return 0;;
+			decoy) [[ -n "$term_worker_decoy_saved_pid" ]] && return 0;;
+			*) return 1;;
+		esac
 		[[ -s "$pid_file" ]] || return 1
 		pid="$(<"$pid_file")"
 		[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+		if [[ -s "$identity_file" && "$(<"$identity_file")" != "pending" ]]; then
+			IFS='|' read -r existing_pid existing_start existing_parent existing_group <"$identity_file"
+			[[ "$existing_pid" == "$pid" && -n "$existing_start" && "$existing_parent" =~ ^[0-9]+$ && "$existing_group" =~ ^[0-9]+$ ]] || return 1
+			term_worker_set_saved_pair "$slot" "$existing_pid" "$existing_start" "$existing_parent" "$existing_group"
+			return $?
+		fi
 		for _term_worker_reserve_attempt in $(seq 1 80); do
 			start="$(process_start_identity "$pid")"
 			parent="$(process_parent_id "$pid")"
@@ -4220,6 +4319,7 @@ if [[ "${1:-}" == "--term-ownership-fallback-worker" && "$#" -eq 3 ]]; then
 				fi
 				if [[ "$stable" -ge 2 ]]; then
 					write_owned_fixture_file "$identity_file" "$pid|$start|$parent|$group" || return 1
+					term_worker_set_saved_pair "$slot" "$pid" "$start" "$parent" "$group" || return 1
 					return 0
 				fi
 			else
@@ -4230,10 +4330,8 @@ if [[ "${1:-}" == "--term-ownership-fallback-worker" && "$#" -eq 3 ]]; then
 		done
 		return 1
 	}
-	term_worker_cleanup_pair() {
-		local pid_file="$1" identity_file="$2" pid start parent group current_start current_parent current_group
-		[[ -s "$identity_file" ]] || return 0
-		IFS='|' read -r pid start parent group <"$identity_file"
+	term_worker_cleanup_saved_pair() {
+		local pid="$1" start="$2" parent="$3" group="$4" current_start current_parent current_group
 		[[ "$pid" =~ ^[0-9]+$ && -n "$start" && "$group" =~ ^[0-9]+$ ]] || return 1
 		managed_identity_pair_retired "$pid" "$start" "$group" && return 0
 		current_start="$(process_start_identity "$pid")"
@@ -4250,10 +4348,23 @@ if [[ "${1:-}" == "--term-ownership-fallback-worker" && "$#" -eq 3 ]]; then
 		trap '' HUP INT TERM
 		local status="$1"
 		set +e
-		term_worker_reserve_pair "$term_worker_outer_pid" "$term_worker_outer_identity" "$$" || status=125
-		term_worker_reserve_pair "$term_worker_inner_pid" "$term_worker_inner_identity" "${term_worker_outer_pid_value:-$managed_child_pid}" || status=125
-		term_worker_cleanup_pair "$term_worker_inner_pid" "$term_worker_inner_identity" || status=125
-		term_worker_cleanup_pair "$term_worker_outer_pid" "$term_worker_outer_identity" || status=125
+		term_worker_cleanup_saved_pair "$term_worker_inner_saved_pid" "$term_worker_inner_saved_start" "$term_worker_inner_saved_parent" "$term_worker_inner_saved_group" || status=125
+		term_worker_cleanup_saved_pair "$term_worker_outer_saved_pid" "$term_worker_outer_saved_start" "$term_worker_outer_saved_parent" "$term_worker_outer_saved_group" || status=125
+		if [[ "$term_worker_mode" == "immutable" ]]; then
+			if ! kill -0 "$term_worker_decoy_saved_pid" 2>/dev/null; then
+				status=125
+			elif [[ "$(<"$term_worker_decoy_marker")" != "0" ]]; then
+				status=125
+			fi
+			if term_worker_cleanup_saved_pair "$term_worker_decoy_saved_pid" "$term_worker_decoy_saved_start" "$term_worker_decoy_saved_parent" "$term_worker_decoy_saved_group" && managed_identity_pair_retired "$term_worker_decoy_saved_pid" "$term_worker_decoy_saved_start" "$term_worker_decoy_saved_group"; then
+				wait "$term_worker_decoy_saved_pid" 2>/dev/null || true
+			else
+				status=125
+			fi
+			if [[ "$status" == "0" ]]; then
+				echo "title_exterior_visual_qa_persist: identity immutable focus pass replaced=1 signal=0"
+			fi
+		fi
 		exec 9<&- 2>/dev/null || true
 		set -e
 		exit "$status"
@@ -4308,7 +4419,7 @@ PY
 	managed_child_pid="$!"
 	term_worker_outer_pid_value="$managed_child_pid"
 	write_owned_fixture_file "$term_worker_outer_pid" "$managed_child_pid" || exit 125
-	term_worker_reserve_pair "$term_worker_outer_pid" "$term_worker_outer_identity" "$$" || exit 125
+	term_worker_reserve_pair "$term_worker_outer_pid" "$term_worker_outer_identity" "$$" outer || exit 125
 	for _term_worker_attempt in $(seq 1 120); do
 		[[ -s "$term_worker_ready" && -s "$term_worker_inner_pid" ]] && break
 		sleep 0.02
@@ -4319,7 +4430,35 @@ PY
 	managed_child_group="$(process_group_id "$managed_child_pid")"
 	managed_child_command="$(process_command_identity "$managed_child_pid")"
 	[[ -n "$managed_child_start" && "$managed_child_parent" == "$$" && "$managed_child_group" =~ ^[0-9]+$ ]] || exit 125
-	term_worker_reserve_pair "$term_worker_inner_pid" "$term_worker_inner_identity" "$term_worker_outer_pid_value" || exit 125
+	term_worker_reserve_pair "$term_worker_inner_pid" "$term_worker_inner_identity" "$term_worker_outer_pid_value" inner || exit 125
+	if [[ "$term_worker_mode" == "immutable" ]]; then
+		create_owned_fixture_file "$term_worker_decoy_pid_file" "pending"
+		create_owned_fixture_file "$term_worker_decoy_identity" "pending"
+		create_owned_fixture_file "$term_worker_decoy_marker" "0"
+		create_owned_fixture_file "$term_worker_identity_replaced" "pending"
+		cat >"$term_worker_decoy_script" <<'PY'
+import signal
+import sys
+import time
+from pathlib import Path
+
+marker = Path(sys.argv[1])
+def on_term(_signum, _frame):
+    marker.write_text("TERM", encoding="utf-8")
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+time.sleep(30)
+PY
+		python3 "$term_worker_decoy_script" "$term_worker_decoy_marker" &
+		term_worker_decoy_pid="$!"
+		write_owned_fixture_file "$term_worker_decoy_pid_file" "$term_worker_decoy_pid" || exit 125
+		term_worker_reserve_pair "$term_worker_decoy_pid_file" "$term_worker_decoy_identity" "$$" decoy || exit 125
+		write_owned_fixture_file "$term_worker_outer_pid" "$term_worker_decoy_pid" || exit 125
+		write_owned_fixture_file "$term_worker_outer_identity" "$term_worker_decoy_pid|$term_worker_decoy_saved_start|$term_worker_decoy_saved_parent|$term_worker_decoy_saved_group" || exit 125
+		write_owned_fixture_file "$term_worker_identity_replaced" "outer-record-replaced-with-decoy" || exit 125
+		exit 0
+	fi
 	collect_managed_descendants
 	collect_managed_lease_processes || exit 125
 	PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS=4
@@ -4331,8 +4470,10 @@ PY
 	exec 9<&-
 	[[ "$term_worker_status" == "0" ]] || exit 125
 	[[ "$(<"$managed_test_outer_wait_record")" == "waited" ]] || exit 125
-	IFS='|' read -r term_worker_outer_saved_pid term_worker_outer_saved_start term_worker_outer_saved_parent term_worker_outer_saved_group <"$term_worker_outer_identity"
-	IFS='|' read -r term_worker_inner_saved_pid term_worker_inner_saved_start term_worker_inner_saved_parent term_worker_inner_saved_group <"$term_worker_inner_identity"
+	IFS='|' read -r term_worker_outer_observed_pid term_worker_outer_observed_start term_worker_outer_observed_parent term_worker_outer_observed_group <"$term_worker_outer_identity"
+	IFS='|' read -r term_worker_inner_observed_pid term_worker_inner_observed_start term_worker_inner_observed_parent term_worker_inner_observed_group <"$term_worker_inner_identity"
+	[[ "$term_worker_outer_observed_pid" == "$term_worker_outer_saved_pid" && "$term_worker_outer_observed_start" == "$term_worker_outer_saved_start" && "$term_worker_outer_observed_parent" == "$term_worker_outer_saved_parent" && "$term_worker_outer_observed_group" == "$term_worker_outer_saved_group" ]] || exit 125
+	[[ "$term_worker_inner_observed_pid" == "$term_worker_inner_saved_pid" && "$term_worker_inner_observed_start" == "$term_worker_inner_saved_start" && "$term_worker_inner_observed_parent" == "$term_worker_inner_saved_parent" && "$term_worker_inner_observed_group" == "$term_worker_inner_saved_group" ]] || exit 125
 	managed_identity_pair_retired "$term_worker_outer_saved_pid" "$term_worker_outer_saved_start" "$term_worker_outer_saved_group" || exit 125
 	managed_identity_pair_retired "$term_worker_inner_saved_pid" "$term_worker_inner_saved_start" "$term_worker_inner_saved_group" || exit 125
 	[[ -z "$managed_child_pid" && -z "$managed_lease_path" ]] || exit 125
