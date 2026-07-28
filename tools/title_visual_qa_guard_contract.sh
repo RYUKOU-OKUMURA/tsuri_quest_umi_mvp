@@ -1965,14 +1965,13 @@ run_pending_wait_focus_case() {
   if ! register_test_pid "$guard_pid" guard; then exit 125; fi
   for _attempt in {1..150}; do [[ -f "$barrier_ready" ]] && break; sleep 0.02; done
   if [[ ! -f "$barrier_ready" || -L "$barrier_ready" ]]; then cat "$log_path" >&2 || true; exit 1; fi
-  if ! refresh_guard_exec_command 0 || ! test_pid_matches 0; then terminate_test_pids || true; exit 125; fi
   for _attempt in {1..150}; do
     runner_pid="$(ps -ww -Ao pid=,ppid=,command= | awk -v parent="$guard_pid" '$2 == parent && $0 ~ /export_command_runner.py run/ {first=$1} END {if (first != "") print first}')"
     [[ -n "$runner_pid" ]] && break
     sleep 0.02
   done
   if [[ -z "$runner_pid" ]] || ! register_test_pid "$runner_pid" runner || ! test_pid_matches 1; then terminate_test_pids || true; exit 125; fi
-  if ! test_pid_matches 0; then
+  if ! refresh_guard_exec_command 0 || ! test_pid_matches 0; then
     terminate_test_pids || true
     exit 125
   fi
