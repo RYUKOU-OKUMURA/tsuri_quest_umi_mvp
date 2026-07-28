@@ -14,6 +14,7 @@ TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 title_exterior_is_owned_fixture_root() {
 	local requested="$1" canonical
@@ -271,7 +272,7 @@ release_title_exterior_evidence_lock() {
 		printf '%s owner=%s expected_pid=%s token_match=%s\n' "$(date +%s)" "$owner" "${TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-<empty>}" "$([[ "$token" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" ]] && printf yes || printf no)" >>"$TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_TRACE"
 	fi
 	if [[ "$owner" == "${TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-$$}" && "$token" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN" ]]; then
-		helper_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/title_exterior_atomic_publish.py"
+		helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
 		if ! python3 "$helper_path" release \
 			--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
 			--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
