@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
 fixture_lock_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-$ROOT}"
-if [[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && ! title_exterior_is_owned_fixture_worktree "$ROOT" "$fixture_lock_root"; then
+if [[ -z "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" && "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && ! title_exterior_is_owned_fixture_worktree "$ROOT" "$fixture_lock_root"; then
 	echo "canonical repository same-state capture cannot override the production evidence lock path" >&2
 	exit 125
 fi
@@ -14,7 +14,7 @@ EVIDENCE_DIR="$ROOT/docs/qa/evidence/title"
 CAPTURE_HARNESS_PATH="tools/title_preview.gd"
 SAME_STATE_FOCUSED="${TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED:-0}"
 WORKTREE_STATUS=""
-if [[ "$SAME_STATE_FOCUSED" == "1" ]]; then
+if [[ "$SAME_STATE_FOCUSED" == "1" && -z "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" ]]; then
 	focused_fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
 	title_exterior_is_owned_fixture_worktree "$ROOT" "$focused_fixture_root" || {
 		echo "same-state focused mode requires an owned fixture worktree" >&2
@@ -81,15 +81,27 @@ pause_marker_content=""
 capture_root=""
 capture_root_inode=""
 capture_root_reservation=""
+capture_root_anchor=""
+capture_root_anchor_inode=""
+capture_root_nonce=""
 baseline_home=""
 baseline_home_inode=""
 baseline_home_reservation=""
+baseline_home_anchor=""
+baseline_home_anchor_inode=""
+baseline_home_nonce=""
 after_home=""
 after_home_inode=""
 after_home_reservation=""
+after_home_anchor=""
+after_home_anchor_inode=""
+after_home_nonce=""
 transaction_root=""
 transaction_root_inode=""
 transaction_root_reservation=""
+transaction_root_anchor=""
+transaction_root_anchor_inode=""
+transaction_root_nonce=""
 transaction_committed=0
 stage_spawn_marker_created=0
 stage_spawn_marker_device_inode=""
@@ -128,6 +140,9 @@ active_stage_temp_target_name=""
 active_stage_temp_manifest=""
 active_stage_temp_manifest_inode=""
 active_stage_temp_identity_manifest=""
+active_stage_temp_anchor=""
+active_stage_temp_anchor_inode=""
+active_stage_temp_nonce=""
 active_stage_temp_child_pid=""
 pending_stage_temp_name=""
 pending_stage_temp_parent=""
@@ -136,6 +151,9 @@ pending_stage_temp_target_name=""
 pending_stage_temp_manifest=""
 pending_stage_temp_manifest_inode=""
 pending_stage_temp_identity_manifest=""
+pending_stage_temp_anchor=""
+pending_stage_temp_anchor_inode=""
+pending_stage_temp_nonce=""
 stage_temp_cleanup_failed=0
 active_stage_pid=""
 active_stage_launch_pid=""
@@ -145,20 +163,21 @@ active_stage_pgid=""
 active_stage_command=""
 
 cleanup_reserved_directory() {
-	local path="$1" expected_identity="${2:-}" reservation="${3:-}"
+	local path="$1" expected_identity="${2:-}" reservation="${3:-}" anchor="${4:-}" anchor_inode="${5:-}" nonce="${6:-}"
 	[[ -n "$path" ]] || return 0
 	[[ -n "$reservation" ]] || reservation="$path.reservation"
-	python3 - "$path" "$reservation" "$(id -u)" "$expected_identity" <<'PY'
+	python3 - "$path" "$reservation" "$(id -u)" "$expected_identity" "$anchor" "$anchor_inode" "$nonce" <<'PY'
 import os
 import re
 import stat
 import sys
 from pathlib import Path
 
-root_path, reservation_path, expected_uid_text, expected_identity = sys.argv[1:]
+root_path, reservation_path, expected_uid_text, expected_identity, anchor_path_text, anchor_identity_text, expected_nonce = sys.argv[1:]
 expected_uid = int(expected_uid_text)
 root = Path(root_path)
 reservation = Path(reservation_path)
+anchor = Path(anchor_path_text) if anchor_path_text else None
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -176,6 +195,9 @@ def validate_entry(fd: int, name: str, parent_fd: int, kind: str) -> os.stat_res
     if (fd == parent_fd or ident(value) != ident(path_value) or value.st_uid != expected_uid
             or value.st_nlink < 1 or path_value.st_nlink < 1):
         fail(f"{kind} fd/path identity changed")
+    if kind == "anchor" and (not stat.S_ISREG(value.st_mode)
+            or stat.S_IMODE(value.st_mode) != 0o600 or value.st_nlink != 1):
+        fail("anchor is not an owned 0600 regular file")
     if kind == "root" and (not stat.S_ISDIR(value.st_mode)
             or stat.S_IMODE(value.st_mode) != 0o700 or value.st_nlink < 2):
         fail("root is not an owned 0700 directory")
@@ -206,13 +228,40 @@ def remove_tree(dir_fd: int) -> None:
             if child_fd >= 0:
                 os.close(child_fd)
 
-if root.parent != reservation.parent or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name):
+if (root.parent != reservation.parent or anchor.parent != root.parent
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", anchor.name)
+        or not re.fullmatch(r"[0-9a-f]{32}", expected_nonce)):
     fail("root/reservation parent or basename is invalid")
 parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
 root_fd = -1
 reservation_fd = -1
+anchor_fd = -1
 try:
     parent_stat = os.fstat(parent_fd)
+    anchor_state = ""
+    anchor_root_identity = ""
+    anchor_reservation_identity = ""
+    if anchor is not None:
+        if anchor.parent != root.parent or not re.fullmatch(r"[A-Za-z0-9._-]+", anchor.name):
+            fail("anchor parent or basename is invalid")
+        if not re.fullmatch(r"[0-9]+:[0-9]+", anchor_identity_text) or not re.fullmatch(r"[0-9a-f]{32}", expected_nonce):
+            fail("anchor identity or nonce is invalid")
+        anchor_fd = os.open(anchor.name, os.O_RDONLY | nofollow | cloexec, dir_fd=parent_fd)
+        anchor_stat = validate_entry(anchor_fd, anchor.name, parent_fd, "anchor")
+        if ident(anchor_stat) != anchor_identity_text:
+            fail("anchor identity changed")
+        fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
+        if len(fields) < 3 or fields[1] != expected_nonce or fields[2] != root.name:
+            fail("anchor record is invalid")
+        anchor_state = fields[0]
+        if anchor_state == "RESERVED" and len(fields) == 5:
+            anchor_reservation_identity = fields[3]
+        elif anchor_state == "READY" and len(fields) == 6:
+            anchor_root_identity = fields[3]
+            anchor_reservation_identity = fields[4]
+        elif anchor_state != "PENDING":
+            fail("anchor state is invalid")
     try:
         reservation_fd = os.open(reservation.name, os.O_RDONLY | nofollow | cloexec, dir_fd=parent_fd)
     except FileNotFoundError:
@@ -222,6 +271,11 @@ try:
     except FileNotFoundError:
         root_fd = -1
     if root_fd < 0 and reservation_fd < 0:
+        if anchor_fd >= 0 and anchor_state == "PENDING":
+            os.unlink(anchor.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        elif anchor_fd >= 0:
+            fail("durable anchor records a missing side effect")
         raise SystemExit(0)
     record_identity = ""
     if reservation_fd >= 0:
@@ -240,6 +294,17 @@ try:
             record_identity = fields[2]
         if not re.fullmatch(r"[0-9]+:[0-9]+", record_identity or "") and fields[0] == "READY":
             fail("ready reservation identity is invalid")
+    if anchor_fd >= 0:
+        if anchor_state == "PENDING" and (root_fd >= 0 or reservation_fd >= 0):
+            fail("pending anchor unexpectedly has a side effect")
+        if anchor_state == "RESERVED":
+            if root_fd >= 0 or reservation_fd < 0 or ident(os.fstat(reservation_fd)) != anchor_reservation_identity:
+                fail("reserved anchor is not bound to the reservation")
+        if anchor_state == "READY":
+            if root_fd < 0 or reservation_fd < 0:
+                fail("ready anchor lost a bound side effect")
+            if ident(os.fstat(root_fd)) != anchor_root_identity or ident(os.fstat(reservation_fd)) != anchor_reservation_identity:
+                fail("ready anchor identity differs from the side effects")
     if root_fd >= 0:
         root_stat = validate_entry(root_fd, root.name, parent_fd, "root")
         actual_identity = ident(root_stat)
@@ -247,6 +312,8 @@ try:
             fail("root identity differs from the published identity")
         if record_identity and record_identity != actual_identity:
             fail("root identity differs from the durable reservation")
+        if anchor_root_identity and anchor_root_identity != actual_identity:
+            fail("root identity differs from the durable anchor")
         remove_tree(root_fd)
         if os.listdir(root_fd):
             fail("root is not empty after fd-relative cleanup")
@@ -264,11 +331,20 @@ try:
             fail("reservation changed before retirement")
         os.unlink(reservation.name, dir_fd=parent_fd)
         os.fsync(parent_fd)
+    if anchor_fd >= 0:
+        current_anchor = os.fstat(anchor_fd)
+        current_anchor_path = os.stat(anchor.name, dir_fd=parent_fd, follow_symlinks=False)
+        if ident(current_anchor) != anchor_identity_text or ident(current_anchor_path) != anchor_identity_text:
+            fail("anchor changed before retirement")
+        os.unlink(anchor.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
 finally:
     if root_fd >= 0:
         os.close(root_fd)
     if reservation_fd >= 0:
         os.close(reservation_fd)
+    if anchor_fd >= 0:
+        os.close(anchor_fd)
     os.close(parent_fd)
 PY
 }
@@ -372,12 +448,12 @@ early_cleanup_capture() {
 	fi
 	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
 		case "$_early_path" in
-			"$capture_root") _early_identity="$capture_root_inode"; _early_reservation="$capture_root_reservation" ;;
-			"$baseline_home") _early_identity="$baseline_home_inode"; _early_reservation="$baseline_home_reservation" ;;
-			"$after_home") _early_identity="$after_home_inode"; _early_reservation="$after_home_reservation" ;;
-			*) _early_identity=""; _early_reservation="" ;;
+			"$capture_root") _early_identity="$capture_root_inode"; _early_reservation="$capture_root_reservation"; _early_anchor="$capture_root_anchor"; _early_anchor_inode="$capture_root_anchor_inode"; _early_nonce="$capture_root_nonce" ;;
+			"$baseline_home") _early_identity="$baseline_home_inode"; _early_reservation="$baseline_home_reservation"; _early_anchor="$baseline_home_anchor"; _early_anchor_inode="$baseline_home_anchor_inode"; _early_nonce="$baseline_home_nonce" ;;
+			"$after_home") _early_identity="$after_home_inode"; _early_reservation="$after_home_reservation"; _early_anchor="$after_home_anchor"; _early_anchor_inode="$after_home_anchor_inode"; _early_nonce="$after_home_nonce" ;;
+			*) _early_identity=""; _early_reservation=""; _early_anchor=""; _early_anchor_inode=""; _early_nonce="" ;;
 		esac
-		if ! cleanup_reserved_directory "$_early_path" "$_early_identity" "$_early_reservation"; then
+		if ! cleanup_reserved_directory "$_early_path" "$_early_identity" "$_early_reservation" "$_early_anchor" "$_early_anchor_inode" "$_early_nonce"; then
 			cleanup_failed=1
 		fi
 	done
@@ -509,19 +585,25 @@ validate_pause_path gate "$early_cleanup_gate"
 validate_pause_path marker "$resource_root_marker"
 validate_pause_path gate "$resource_root_gate"
 reserve_owned_directory() {
-	local destination="$1" prefix="$2" candidate reservation candidate_inode
+	local destination="$1" prefix="$2" candidate reservation anchor nonce anchor_inode candidate_inode
 	while :; do
 		candidate="$prefix.$$.$RANDOM"
 		[[ ! -e "$candidate" && ! -L "$candidate" ]] && break
 	done
 	reservation="$candidate.reservation"
-	# The path and its durable reservation are published before either mkdir or
-	# the reservation file is created; an interrupted helper is therefore
-	# recoverable without discovering arbitrary names.
+	anchor="$candidate.anchor"
+	nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
+	[[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
 	printf -v "$destination" '%s' "$candidate"
 	printf -v "${destination}_reservation" '%s' "$reservation"
+	printf -v "${destination}_anchor" '%s' "$anchor"
+	printf -v "${destination}_nonce" '%s' "$nonce"
+	local anchor_record
+	printf -v anchor_record 'PENDING\t%s\t%s' "$nonce" "$(basename "$candidate")"
+	anchor_inode="$(title_exterior_create_durable_anchor "$anchor" "$anchor_record")" || return 125
+	printf -v "${destination}_anchor_inode" '%s' "$anchor_inode"
 	set +e
-	candidate_inode="$(TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="${TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE:-}" python3 - "$candidate" "$reservation" "$(id -u)" <<'PY'
+	candidate_inode="$(TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="${TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE:-}" python3 - "$candidate" "$reservation" "$anchor" "$nonce" "$(id -u)" <<'PY'
 import os
 import re
 import stat
@@ -531,20 +613,51 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 reservation = Path(sys.argv[2])
-uid = int(sys.argv[3])
+anchor = Path(sys.argv[3])
+nonce = sys.argv[4]
+uid = int(sys.argv[5])
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
-if root.parent != reservation.parent or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name):
+if (root.parent != reservation.parent or anchor.parent != root.parent
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", anchor.name)
+        or not re.fullmatch(r"[0-9a-f]{32}", nonce)):
     raise SystemExit(125)
 parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
 reservation_fd = -1
 root_fd = -1
+anchor_fd = -1
+
+def ident(value):
+    return f"{value.st_dev}:{value.st_ino}"
+
+def write_anchor(state, root_identity="", reservation_identity=""):
+    fields = [state, nonce, root.name]
+    if state == "RESERVED":
+        fields.append(reservation_identity)
+    elif state == "READY":
+        fields.extend([root_identity, reservation_identity, str(uid)])
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    os.write(anchor_fd, ("\t".join(fields) + "\n").encode("ascii"))
+    os.fsync(anchor_fd)
+    os.fsync(parent_fd)
 try:
+    anchor_fd = os.open(anchor.name, os.O_RDWR | nofollow | cloexec, dir_fd=parent_fd)
+    anchor_stat = os.fstat(anchor_fd)
+    anchor_path_stat = os.stat(anchor.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(anchor_stat.st_mode) or anchor_stat.st_uid != uid
+            or stat.S_IMODE(anchor_stat.st_mode) != 0o600 or anchor_stat.st_nlink != 1
+            or ident(anchor_stat) != ident(anchor_path_stat)
+            or os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n") != f"PENDING\t{nonce}\t{root.name}"):
+        raise SystemExit(125)
     reservation_fd = os.open(reservation.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600, dir_fd=parent_fd)
     os.write(reservation_fd, f"PENDING\t{root.name}\t{uid}\n".encode("ascii"))
     os.fsync(reservation_fd)
     os.fsync(parent_fd)
+    reservation_identity = ident(os.fstat(reservation_fd))
+    write_anchor("RESERVED", reservation_identity=reservation_identity)
     os.mkdir(root.name, 0o700, dir_fd=parent_fd)
     root_fd = os.open(root.name, os.O_RDONLY | directory_flag | nofollow | cloexec, dir_fd=parent_fd)
     root_stat = os.fstat(root_fd)
@@ -555,6 +668,7 @@ try:
             or identity != f"{root_path_stat.st_dev}:{root_path_stat.st_ino}"
             or root_path_stat.st_nlink < 2):
         raise SystemExit(125)
+    write_anchor("READY", root_identity=identity, reservation_identity=reservation_identity)
     gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE", "")
     if gate_name:
         gate = Path(gate_name)
@@ -580,15 +694,29 @@ finally:
         os.close(root_fd)
     if reservation_fd >= 0:
         os.close(reservation_fd)
+    if anchor_fd >= 0:
+        os.close(anchor_fd)
     os.close(parent_fd)
 PY
 )"
 	status=$?
 	set -e
 	[[ "$status" == "0" ]] || return 125
-	printf -v "${destination}_inode" '%s' "$candidate_inode"
-	[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+		printf -v "${destination}_inode" '%s' "$candidate_inode"
+		[[ "$candidate_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 }
+
+if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "reserve-root" ]]; then
+	fixture_root_path="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
+	title_exterior_is_owned_fixture_root "$fixture_root_path" || exit 125
+	reserve_owned_directory capture_root "$fixture_root_path/tsuri_title_exterior_probe" || exit 125
+	printf '%s\t%s\t%s\t%s\t%s\n' "$capture_root" "$capture_root_reservation" "$capture_root_anchor" "$capture_root_anchor_inode" "$capture_root_nonce"
+	exit 0
+fi
+if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "cleanup-root" ]]; then
+	cleanup_reserved_directory "$1" "$2" "$3" "$4" "$5" "$6"
+	exit $?
+fi
 
 prepare_resource_root_hook() {
 	[[ -n "$resource_root_marker" ]] || return 0
@@ -618,22 +746,24 @@ wait_resource_root_hook() {
 	return 125
 }
 
-if ! reserve_owned_directory capture_root "$capture_temp_parent/tsuri_title_exterior_same_state_capture"; then
-	early_cleanup_capture 125
-fi
-baseline_root="$capture_root/baseline"
-after_root="$capture_root/after"
-if ! reserve_owned_directory baseline_home "$capture_temp_parent/tsuri_title_exterior_baseline_home"; then
-	early_cleanup_capture 125
-fi
-if ! reserve_owned_directory after_home "$capture_temp_parent/tsuri_title_exterior_after_home"; then
-	early_cleanup_capture 125
-fi
-if ! prepare_resource_root_hook; then
-	early_cleanup_capture 125
-fi
-if ! wait_resource_root_hook; then
-	early_cleanup_capture 125
+if [[ -z "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" ]]; then
+	if ! reserve_owned_directory capture_root "$capture_temp_parent/tsuri_title_exterior_same_state_capture"; then
+		early_cleanup_capture 125
+	fi
+	baseline_root="$capture_root/baseline"
+	after_root="$capture_root/after"
+	if ! reserve_owned_directory baseline_home "$capture_temp_parent/tsuri_title_exterior_baseline_home"; then
+		early_cleanup_capture 125
+	fi
+	if ! reserve_owned_directory after_home "$capture_temp_parent/tsuri_title_exterior_after_home"; then
+		early_cleanup_capture 125
+	fi
+	if ! prepare_resource_root_hook; then
+		early_cleanup_capture 125
+	fi
+	if ! wait_resource_root_hook; then
+		early_cleanup_capture 125
+	fi
 fi
 transaction_parent="${TSURI_TITLE_EXTERIOR_TRANSACTION_PARENT:-/private/tmp}"
 transaction_targets=()
@@ -723,12 +853,12 @@ cleanup_early_phase_setup_failure() {
 	set +e
 	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
 		case "$_early_path" in
-			"$capture_root") _early_identity="$capture_root_inode"; _early_reservation="$capture_root_reservation" ;;
-			"$baseline_home") _early_identity="$baseline_home_inode"; _early_reservation="$baseline_home_reservation" ;;
-			"$after_home") _early_identity="$after_home_inode"; _early_reservation="$after_home_reservation" ;;
-			*) _early_identity=""; _early_reservation="" ;;
+			"$capture_root") _early_identity="$capture_root_inode"; _early_reservation="$capture_root_reservation"; _early_anchor="$capture_root_anchor"; _early_anchor_inode="$capture_root_anchor_inode"; _early_nonce="$capture_root_nonce" ;;
+			"$baseline_home") _early_identity="$baseline_home_inode"; _early_reservation="$baseline_home_reservation"; _early_anchor="$baseline_home_anchor"; _early_anchor_inode="$baseline_home_anchor_inode"; _early_nonce="$baseline_home_nonce" ;;
+			"$after_home") _early_identity="$after_home_inode"; _early_reservation="$after_home_reservation"; _early_anchor="$after_home_anchor"; _early_anchor_inode="$after_home_anchor_inode"; _early_nonce="$after_home_nonce" ;;
+			*) _early_identity=""; _early_reservation=""; _early_anchor=""; _early_anchor_inode=""; _early_nonce="" ;;
 		esac
-		if ! cleanup_reserved_directory "$_early_path" "$_early_identity" "$_early_reservation"; then
+		if ! cleanup_reserved_directory "$_early_path" "$_early_identity" "$_early_reservation" "$_early_anchor" "$_early_anchor_inode" "$_early_nonce"; then
 			cleanup_failed=1
 		fi
 	done
@@ -952,11 +1082,82 @@ finally:
 PY
 }
 
+cleanup_stage_anchor() {
+	local anchor="$1" anchor_inode="$2" nonce="$3" temp_parent="$4" temp_name="$5" temp_identity="$6"
+	[[ -n "$anchor" ]] || return 0
+	python3 - "$anchor" "$anchor_inode" "$nonce" "$temp_parent" "$temp_name" "$temp_identity" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+anchor, expected_anchor, nonce, temp_parent, temp_name, expected_temp, uid_text = sys.argv[1:]
+uid = int(uid_text)
+expected_anchor = tuple(int(part) for part in expected_anchor.split(":", 1))
+parent = Path(anchor).parent
+parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+anchor_fd = -1
+try:
+    anchor_fd = os.open(Path(anchor).name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    value = os.fstat(anchor_fd)
+    path_value = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
+    if ((value.st_dev, value.st_ino) != expected_anchor or (path_value.st_dev, path_value.st_ino) != expected_anchor
+            or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or stat.S_IMODE(value.st_mode) != 0o600
+            or value.st_nlink != 1 or path_value.st_nlink != 1):
+        raise SystemExit(125)
+    fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
+    if len(fields) < 3 or fields[1] != nonce or fields[2] != Path(temp_name).name:
+        raise SystemExit(125)
+    if fields[0] == "PENDING":
+        try:
+            os.stat(temp_name, dir_fd=os.open(temp_parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)), follow_symlinks=False)
+        except FileNotFoundError:
+            os.unlink(Path(anchor).name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            raise SystemExit(0)
+        raise SystemExit(125)
+    if fields[0] != "READY" or len(fields) != 5:
+        raise SystemExit(125)
+    if not expected_temp:
+        expected_temp = fields[3]
+    if fields[3] != expected_temp:
+        raise SystemExit(125)
+    temp_parent_fd = os.open(temp_parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    temp_fd = -1
+    try:
+        temp_fd = os.open(temp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=temp_parent_fd)
+    except FileNotFoundError:
+        os.unlink(Path(anchor).name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        raise SystemExit(0)
+    try:
+        temp = os.fstat(temp_fd)
+        temp_path = os.stat(temp_name, dir_fd=temp_parent_fd, follow_symlinks=False)
+        expected_temp_tuple = tuple(int(part) for part in expected_temp.split(":", 1))
+        if ((temp.st_dev, temp.st_ino) != expected_temp_tuple or (temp_path.st_dev, temp_path.st_ino) != expected_temp_tuple
+                or temp.st_uid != uid or not stat.S_ISREG(temp.st_mode) or temp.st_nlink < 1):
+            raise SystemExit(125)
+        os.unlink(temp_name, dir_fd=temp_parent_fd)
+        os.fsync(temp_parent_fd)
+    finally:
+        if temp_fd >= 0:
+            os.close(temp_fd)
+        os.close(temp_parent_fd)
+    os.unlink(Path(anchor).name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+finally:
+    if anchor_fd >= 0:
+        os.close(anchor_fd)
+    os.close(parent_fd)
+PY
+}
+
 cleanup_stage_temp_manifest() {
 	local manifest_path="$active_stage_temp_manifest" manifest_inode="$active_stage_temp_manifest_inode"
 	local temp_name="$active_stage_temp_name" temp_parent="$active_stage_temp_parent"
 	local temp_identity="$active_stage_temp_inode" target_name="$active_stage_temp_target_name"
 	local identity_manifest_path="$active_stage_temp_identity_manifest"
+	local anchor_path="$active_stage_temp_anchor" anchor_inode="$active_stage_temp_anchor_inode" anchor_nonce="$active_stage_temp_nonce"
 	if [[ -z "$manifest_path" && -n "$pending_stage_temp_manifest" ]]; then
 		manifest_path="$pending_stage_temp_manifest"
 		manifest_inode="$pending_stage_temp_manifest_inode"
@@ -964,11 +1165,14 @@ cleanup_stage_temp_manifest() {
 		temp_parent="$pending_stage_temp_parent"
 		temp_identity="$pending_stage_temp_inode"
 		target_name="$pending_stage_temp_target_name"
-		identity_manifest_path="$pending_stage_temp_identity_manifest"
+			identity_manifest_path="$pending_stage_temp_identity_manifest"
+			anchor_path="$pending_stage_temp_anchor"
+			anchor_inode="$pending_stage_temp_anchor_inode"
+			anchor_nonce="$pending_stage_temp_nonce"
 	fi
 	[[ -n "$manifest_path" ]] || return 0
 	[[ -n "$temp_name" && -n "$temp_parent" ]] || return 125
-	if [[ -z "$manifest_inode" || -z "$temp_identity" ]]; then
+		if [[ -z "$manifest_inode" || -z "$temp_identity" ]]; then
 		pending_stage_temp_name="$temp_name"
 		pending_stage_temp_parent="$temp_parent"
 		pending_stage_temp_inode="$temp_identity"
@@ -1037,7 +1241,12 @@ finally:
     os.close(parent_fd)
 PY
 		fi
+	if [[ -n "$anchor_path" ]]; then
+		cleanup_stage_anchor "$anchor_path" "$anchor_inode" "$anchor_nonce" "$temp_parent" "$temp_name" "$temp_identity" || return 125
+		anchor_path=""
+	fi
 		cleanup_stage_identity_manifest "$identity_manifest_path" "$temp_name" "$temp_identity" || return 125
+		cleanup_stage_anchor "$anchor_path" "$anchor_inode" "$anchor_nonce" "$temp_parent" "$temp_name" "$temp_identity" || return 125
 		active_stage_temp_name=""
 		active_stage_temp_parent=""
 		active_stage_temp_inode=""
@@ -1045,6 +1254,9 @@ PY
 		active_stage_temp_manifest=""
 		active_stage_temp_manifest_inode=""
 		active_stage_temp_identity_manifest=""
+		active_stage_temp_anchor=""
+		active_stage_temp_anchor_inode=""
+		active_stage_temp_nonce=""
 		active_stage_temp_child_pid=""
 		pending_stage_temp_name=""
 		pending_stage_temp_parent=""
@@ -1053,6 +1265,9 @@ PY
 		pending_stage_temp_manifest=""
 		pending_stage_temp_manifest_inode=""
 		pending_stage_temp_identity_manifest=""
+		pending_stage_temp_anchor=""
+		pending_stage_temp_anchor_inode=""
+		pending_stage_temp_nonce=""
 		return 0
 	fi
 	[[ -f "$manifest_path" && ! -L "$manifest_path" ]] || return 125
@@ -1349,6 +1564,7 @@ finally:
         os.close(manifest_parent_fd)
 PY
 	cleanup_stage_identity_manifest "$identity_manifest_path" "$temp_name" "$temp_identity" || return 125
+	cleanup_stage_anchor "$anchor_path" "$anchor_inode" "$anchor_nonce" "$temp_parent" "$temp_name" "$temp_identity" || return 125
 	active_stage_temp_name=""
 	active_stage_temp_parent=""
 	active_stage_temp_inode=""
@@ -1356,6 +1572,9 @@ PY
 	active_stage_temp_manifest=""
 	active_stage_temp_manifest_inode=""
 	active_stage_temp_identity_manifest=""
+	active_stage_temp_anchor=""
+	active_stage_temp_anchor_inode=""
+	active_stage_temp_nonce=""
 	active_stage_temp_child_pid=""
 	pending_stage_temp_name=""
 	pending_stage_temp_parent=""
@@ -1364,10 +1583,13 @@ PY
 	pending_stage_temp_manifest=""
 	pending_stage_temp_manifest_inode=""
 	pending_stage_temp_identity_manifest=""
+	pending_stage_temp_anchor=""
+	pending_stage_temp_anchor_inode=""
+	pending_stage_temp_nonce=""
 }
 
 prepare_stage_temp_manifest() {
-	local manifest_parent manifest_base temp_parent temp_name target_name manifest_path identity_manifest_path
+	local manifest_parent manifest_base temp_parent temp_name target_name manifest_path identity_manifest_path anchor_path anchor_inode nonce anchor_record
 	temp_parent="$(dirname "$2")"
 	temp_name=".u04_same_state_stage.$$.$RANDOM"
 	target_name="$(basename "$2")"
@@ -1377,6 +1599,9 @@ prepare_stage_temp_manifest() {
 	done
 	manifest_path="${TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST:-$capture_root/.u04_same_state_stage_manifest.$$.$RANDOM}"
 	identity_manifest_path="$manifest_path.identity"
+	anchor_path="$identity_manifest_path.anchor"
+	nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
+	[[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
 	manifest_parent="$(dirname "$manifest_path")"
 	manifest_base="$(basename "$manifest_path")"
 	[[ "$manifest_base" =~ ^[A-Za-z0-9._-]+$ && -d "$manifest_parent" && ! -L "$manifest_parent" ]] || return 125
@@ -1387,7 +1612,9 @@ prepare_stage_temp_manifest() {
 	else
 		[[ "$manifest_parent" == "$capture_root" ]] || return 125
 	fi
-	[[ ! -e "$manifest_path" && ! -L "$manifest_path" && ! -e "$identity_manifest_path" && ! -L "$identity_manifest_path" ]] || return 125
+	[[ ! -e "$manifest_path" && ! -L "$manifest_path" && ! -e "$identity_manifest_path" && ! -L "$identity_manifest_path" && ! -e "$anchor_path" && ! -L "$anchor_path" ]] || return 125
+	printf -v anchor_record 'PENDING\t%s\t%s' "$nonce" "$temp_name"
+	anchor_inode="$(title_exterior_create_durable_anchor "$anchor_path" "$anchor_record")" || return 125
 	local precreate_output precreate_status temp_identity manifest_identity
 	# Publish every basename and parent before the helper can create either
 	# artifact.  A signal or helper KILL can therefore recover temp-only,
@@ -1399,8 +1626,11 @@ prepare_stage_temp_manifest() {
 	pending_stage_temp_manifest="$manifest_path"
 	pending_stage_temp_manifest_inode=""
 	pending_stage_temp_identity_manifest="$identity_manifest_path"
+	pending_stage_temp_anchor="$anchor_path"
+	pending_stage_temp_anchor_inode="$anchor_inode"
+	pending_stage_temp_nonce="$nonce"
 	set +e
-	precreate_output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path" <<'PY'
+	precreate_output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path" "$anchor_path" "$nonce" "$anchor_inode" <<'PY'
 import os
 import re
 import stat
@@ -1411,6 +1641,9 @@ manifest = Path(sys.argv[1])
 temp_parent = Path(sys.argv[2])
 temp_name = sys.argv[3]
 identity_manifest = Path(sys.argv[4])
+anchor = Path(sys.argv[5])
+nonce = sys.argv[6]
+expected_anchor = tuple(int(part) for part in sys.argv[7].split(":", 1))
 import time
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
@@ -1428,6 +1661,7 @@ manifest_parent_fd = -1
 temp_fd = -1
 manifest_fd = -1
 identity_fd = -1
+anchor_fd = -1
 temp_identity = None
 manifest_identity = None
 success = False
@@ -1474,6 +1708,13 @@ def unlink_if_owned(fd: int, name: str, expected: str, parent_fd: int) -> bool:
 try:
     temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
     manifest_parent_fd = os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow | cloexec)
+    anchor_fd = os.open(anchor.name, os.O_RDWR | nofollow | cloexec, dir_fd=manifest_parent_fd)
+    anchor_stat = os.fstat(anchor_fd)
+    anchor_path_stat = os.stat(anchor.name, dir_fd=manifest_parent_fd, follow_symlinks=False)
+    if ((anchor_stat.st_dev, anchor_stat.st_ino) != expected_anchor
+            or (anchor_path_stat.st_dev, anchor_path_stat.st_ino) != expected_anchor
+            or os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n") != f"PENDING\t{nonce}\t{temp_name}"):
+        raise RuntimeError("same-state precreate durable anchor changed")
     temp_fd = os.open(
         temp_name,
         os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
@@ -1489,6 +1730,12 @@ try:
         or temp_stat.st_nlink != 1
     ):
         raise RuntimeError("same-state precreated temp identity is invalid")
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    os.write(anchor_fd, f"READY\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}".encode("ascii"))
+    os.fsync(anchor_fd)
+    os.fsync(manifest_parent_fd)
+    wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE")
     identity_fd = os.open(
         identity_manifest_name,
         os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
@@ -1586,6 +1833,8 @@ finally:
         os.close(identity_fd)
     if temp_fd >= 0:
         os.close(temp_fd)
+    if anchor_fd >= 0:
+        os.close(anchor_fd)
     if manifest_parent_fd >= 0:
         os.close(manifest_parent_fd)
     if temp_parent_fd >= 0:
@@ -1612,8 +1861,11 @@ PY
 		pending_stage_temp_inode="$temp_identity"
 		pending_stage_temp_target_name="$target_name"
 		pending_stage_temp_manifest="$manifest_path"
-		pending_stage_temp_manifest_inode="$manifest_identity"
-		pending_stage_temp_identity_manifest="$identity_manifest_path"
+			pending_stage_temp_manifest_inode="$manifest_identity"
+			pending_stage_temp_identity_manifest="$identity_manifest_path"
+			pending_stage_temp_anchor="$anchor_path"
+			pending_stage_temp_anchor_inode="$anchor_inode"
+			pending_stage_temp_nonce="$nonce"
 		return 125
 	fi
 	if ! wait_stage_precreate_assignment_hook; then
@@ -1622,8 +1874,11 @@ PY
 		pending_stage_temp_inode="$temp_identity"
 		pending_stage_temp_target_name="$target_name"
 		pending_stage_temp_manifest="$manifest_path"
-		pending_stage_temp_manifest_inode="$manifest_identity"
-		pending_stage_temp_identity_manifest="$identity_manifest_path"
+			pending_stage_temp_manifest_inode="$manifest_identity"
+			pending_stage_temp_identity_manifest="$identity_manifest_path"
+			pending_stage_temp_anchor="$anchor_path"
+			pending_stage_temp_anchor_inode="$anchor_inode"
+			pending_stage_temp_nonce="$nonce"
 		return 125
 	fi
 	pending_stage_temp_name="$temp_name"
@@ -1633,6 +1888,9 @@ PY
 	pending_stage_temp_manifest="$manifest_path"
 	pending_stage_temp_manifest_inode="$manifest_identity"
 	pending_stage_temp_identity_manifest="$identity_manifest_path"
+	pending_stage_temp_anchor="$anchor_path"
+	pending_stage_temp_anchor_inode="$anchor_inode"
+	pending_stage_temp_nonce="$nonce"
 	active_stage_temp_name="$pending_stage_temp_name"
 	active_stage_temp_parent="$pending_stage_temp_parent"
 	active_stage_temp_inode="$pending_stage_temp_inode"
@@ -1640,6 +1898,9 @@ PY
 	active_stage_temp_manifest="$pending_stage_temp_manifest"
 	active_stage_temp_manifest_inode="$pending_stage_temp_manifest_inode"
 	active_stage_temp_identity_manifest="$pending_stage_temp_identity_manifest"
+	active_stage_temp_anchor="$pending_stage_temp_anchor"
+	active_stage_temp_anchor_inode="$pending_stage_temp_anchor_inode"
+	active_stage_temp_nonce="$pending_stage_temp_nonce"
 	pending_stage_temp_name=""
 	pending_stage_temp_parent=""
 	pending_stage_temp_inode=""
@@ -1647,7 +1908,28 @@ PY
 	pending_stage_temp_manifest=""
 	pending_stage_temp_manifest_inode=""
 	pending_stage_temp_identity_manifest=""
+	pending_stage_temp_anchor=""
+	pending_stage_temp_anchor_inode=""
+	pending_stage_temp_nonce=""
 }
+
+if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "precreate" ]]; then
+	prepare_stage_temp_manifest "$1" "$2"
+	exit $?
+fi
+if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "cleanup-precreate" ]]; then
+	active_stage_temp_name="$1"
+	active_stage_temp_parent="$2"
+	active_stage_temp_inode="$3"
+	active_stage_temp_manifest="$4"
+	active_stage_temp_manifest_inode="$5"
+	active_stage_temp_identity_manifest="$6"
+	active_stage_temp_anchor="$7"
+	active_stage_temp_anchor_inode="$8"
+	active_stage_temp_nonce="$9"
+	cleanup_stage_temp_manifest
+	exit $?
+fi
 
 register_stage_child() {
 	local pid="$1" current_start current_parent current_pgid current_command previous_start="" previous_parent="" previous_pgid=""
@@ -2451,17 +2733,17 @@ cleanup_capture() {
 			echo "same-state rollback failed; preserving recovery transaction root: $transaction_root" >&2
 		fi
 	fi
-	if ! cleanup_reserved_directory "$capture_root" "$capture_root_inode" "$capture_root_reservation"; then
+	if ! cleanup_reserved_directory "$capture_root" "$capture_root_inode" "$capture_root_reservation" "$capture_root_anchor" "$capture_root_anchor_inode" "$capture_root_nonce"; then
 		exit_status=125
 	fi
-	if ! cleanup_reserved_directory "$baseline_home" "$baseline_home_inode" "$baseline_home_reservation"; then
+	if ! cleanup_reserved_directory "$baseline_home" "$baseline_home_inode" "$baseline_home_reservation" "$baseline_home_anchor" "$baseline_home_anchor_inode" "$baseline_home_nonce"; then
 		exit_status=125
 	fi
-	if ! cleanup_reserved_directory "$after_home" "$after_home_inode" "$after_home_reservation"; then
+	if ! cleanup_reserved_directory "$after_home" "$after_home_inode" "$after_home_reservation" "$after_home_anchor" "$after_home_anchor_inode" "$after_home_nonce"; then
 		exit_status=125
 	fi
 	if [[ "$rollback_failed" != "1" && -n "$transaction_root" ]]; then
-		if ! cleanup_reserved_directory "$transaction_root" "$transaction_root_inode" "$transaction_root_reservation"; then
+		if ! cleanup_reserved_directory "$transaction_root" "$transaction_root_inode" "$transaction_root_reservation" "$transaction_root_anchor" "$transaction_root_anchor_inode" "$transaction_root_nonce"; then
 			exit_status=125
 		fi
 	fi

@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+python_bin="$(python3 -c 'import sys; print(sys.executable)')"
+[[ -x "$python_bin" ]] || exit 125
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_atomic_mutex_contract.XXXXXX)"
 lock_dir="$fixture_root/tsuri_title_exterior_evidence_publish.lock"
 mutex_path="$lock_dir.mutex"
@@ -25,22 +27,99 @@ new_start=""
 new_group=""
 new_parent=""
 new_command=""
+harness_cleanup_allowed=0
+
+snapshot_namespace() {
+    local root="$1" output="$2"
+    python3 - "$root" "$output" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+output = Path(sys.argv[2])
+rows = []
+for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+    current_path = Path(current)
+    dirs[:] = sorted(dirs)
+    files[:] = sorted(files)
+    for name in dirs + files:
+        path = current_path / name
+        value = os.lstat(path)
+        kind = "d" if stat.S_ISDIR(value.st_mode) else "l" if stat.S_ISLNK(value.st_mode) else "f" if stat.S_ISREG(value.st_mode) else "?"
+        relative = path.relative_to(root).as_posix()
+        rows.append(f"{relative}\t{kind}\t{value.st_dev}:{value.st_ino}\t{value.st_uid}\t{stat.S_IMODE(value.st_mode):04o}\t{value.st_nlink}")
+output.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="ascii")
+PY
+}
+
+assert_namespace_unchanged() {
+    local before="$1" root="$2"
+    python3 - "$before" "$root" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+before = {line.split("\t", 1)[0] for line in Path(sys.argv[1]).read_text(encoding="ascii").splitlines() if line}
+root = Path(sys.argv[2])
+after = set()
+for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+    current_path = Path(current)
+    dirs[:] = sorted(dirs)
+    files[:] = sorted(files)
+    for name in dirs + files:
+        after.add((current_path / name).relative_to(root).as_posix())
+unknown = sorted(after - before)
+if unknown:
+    print("unknown namespace residue: " + ",".join(unknown), file=sys.stderr)
+    raise SystemExit(125)
+PY
+}
+
+record_owned_process() {
+    local prefix="$1" pid="$2" sample_start sample_parent sample_group previous=""
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 125
+    for _stable_try in $(seq 1 200); do
+        sample_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
+        sample_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+        sample_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
+        if [[ -n "$sample_start" && "$sample_parent" == "$$" && -n "$sample_group" && "$sample_start" == "$previous" ]]; then
+            printf -v "${prefix}_start" '%s' "$sample_start"
+            printf -v "${prefix}_parent" '%s' "$sample_parent"
+            printf -v "${prefix}_group" '%s' "$sample_group"
+            printf -v "${prefix}_command" '%s' "$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/[[:space:]][[:space:]]*/ /g;s/ *$//')"
+            return 0
+        fi
+        previous="$sample_start"
+        sleep 0.01
+    done
+    return 125
+}
+
+assert_owned_group_gone() {
+    local pid="$1" group="$2"
+    [[ "$pid" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ ]] || return 125
+    ps -Ao pid=,ppid=,pgid=,lstart=,command= | awk -v pid="$pid" -v group="$group" '$1 == pid || $3 == group {print; found=1} END {exit found ? 1 : 0}'
+}
 terminate_owned() {
     local pid="$1" start="$2" group="$3" parent="$4" command="$5" current
     [[ "$pid" =~ ^[0-9]+$ ]] || return 0
     kill -0 "$pid" 2>/dev/null || return 0
-    current="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
-    [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" && "$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')" == "$command" ]] || return 125
+    current="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
+    [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" ]] || return 125
     kill -TERM "$pid" 2>/dev/null || true
     for _wait in $(seq 1 100); do
-        kill -0 "$pid" 2>/dev/null || return 0
+        if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" 2>/dev/null || true; return 0; fi
+        [[ "$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')" == Z ]] && { wait "$pid" 2>/dev/null || true; return 0; }
         sleep 0.02
     done
     current="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
-    [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" && "$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')" == "$command" ]] || return 125
+    [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" ]] || return 125
     kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
-    ! kill -0 "$pid" 2>/dev/null
+    ! kill -0 "$pid" 2>/dev/null && ! ps -Ao pid=,ppid=,pgid= | awk -v group="$group" '$3 == group {found=1} END {exit found ? 1 : 0}'
 }
 cleanup() {
     local exit_status="$?"
@@ -53,8 +132,11 @@ cleanup() {
     if [[ -n "$new_pid" ]] && ! terminate_owned "$new_pid" "$new_start" "$new_group" "$new_parent" "$new_command"; then
         cleanup_failed=1
     fi
-    if [[ -d "$fixture_root" && ! -L "$fixture_root" ]]; then
+    if [[ "$harness_cleanup_allowed" == "1" && -d "$fixture_root" && ! -L "$fixture_root" ]]; then
         find "$fixture_root" -depth -delete || cleanup_failed=1
+    elif [[ -d "$fixture_root" ]]; then
+        echo "contract assertions did not authorize harness cleanup; retaining fixture root: $fixture_root" >&2
+        cleanup_failed=1
     fi
     [[ ! -e "$fixture_root" && ! -L "$fixture_root" ]] || cleanup_failed=1
     [[ "$cleanup_failed" == "0" ]] || exit_status=125
@@ -64,6 +146,211 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# E6a durable-identity focused layout matrix (all paths are lstat'ed before
+# any producer is started; the harness root is not a producer-owned root):
+#
+# case                  producer root / parent FD       gate/entry parent     proof owner
+# root-replacement      /private/tmp/tsuri_title_*      root parent FD        uid,0700,not-symlink
+# barrier-replacement   same run root / temp parent FD  same run root         uid,0600,not-symlink
+# lock-replacement      same run root / fixture FD      same run root         uid,0600,not-symlink
+# precreate-replacement same run root / manifest FD     same run root         uid,0600,not-symlink
+# unknown/live          shared harness fixture only    no production gate     snapshot/group scan
+#
+# Assertions below are deliberately before the producer gates are consumed.
+# Harness cleanup is authorized only after each namespace/process assertion.
+assert_new_case_root_layout() {
+    local root="$1" prefix="$2"
+    python3 - "$root" "$prefix" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+prefix = sys.argv[2]
+uid = int(sys.argv[3])
+value = os.lstat(root)
+if (
+    root.parent != Path("/private/tmp")
+    or not root.name.startswith(prefix)
+    or not stat.S_ISDIR(value.st_mode)
+    or stat.S_IMODE(value.st_mode) != 0o700
+    or value.st_uid != uid
+    or value.st_nlink < 2
+    or root.resolve(strict=True) != root
+):
+    raise SystemExit(125)
+PY
+}
+
+assert_new_case_gate_layout() {
+    local path="$1" root="$2"
+    python3 - "$path" "$root" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+root = Path(sys.argv[2])
+uid = int(sys.argv[3])
+value = os.lstat(path)
+if (
+    path.parent != root
+    or not stat.S_ISREG(value.st_mode)
+    or value.st_uid != uid
+    or value.st_nlink != 1
+    or stat.S_IMODE(value.st_mode) & 0o022
+    or path.is_symlink()
+):
+    raise SystemExit(125)
+PY
+}
+
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; then
+    run_new_root_replacement() {
+        local case_root gate child helper_rc root="" candidate
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_root.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_root.
+        gate="$case_root/new-root.gate"; : >"$gate"
+        assert_new_case_gate_layout "$gate" "$case_root"
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" \
+            TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" \
+            TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="$gate" TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=reserve-root \
+            TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR=/private/tmp/tsuri_title_exterior_evidence_publish.lock \
+            bash "$ROOT/tools/title_exterior_same_state_capture.sh" >"$case_root/out" 2>"$case_root/err" &
+        child=$!
+        for _wait in $(seq 1 200); do [[ -s "$gate" ]] && break; sleep .02; done
+        helper_rc="$(<"$gate")"; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
+        for candidate in "$case_root"/tsuri_title_exterior_probe.*; do [[ -d "$candidate" ]] && root="$candidate"; done
+        [[ -n "$root" ]] || return 125
+        local reservation="$root.reservation" anchor="$root.anchor" root_inode anchor_inode nonce cleanup_rc replacement_inode
+        root_inode="$(stat -f '%d:%i' "$root")"; anchor_inode="$(stat -f '%d:%i' "$anchor")"; nonce="$(awk -F '\t' 'NR==1 {print $2}' "$anchor")"
+        rmdir "$root"; mkdir "$root"; chmod 700 "$root"
+        set +e
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" \
+            TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=cleanup-root \
+            TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR=/private/tmp/tsuri_title_exterior_evidence_publish.lock \
+            bash "$ROOT/tools/title_exterior_same_state_capture.sh" "$root" "$root_inode" "$reservation" "$anchor" "$anchor_inode" "$nonce"
+        cleanup_rc=$?
+        set -e
+        replacement_inode="$(stat -f '%d:%i' "$root")"
+        [[ "$cleanup_rc" == 125 && "$replacement_inode" != "$root_inode" && -e "$anchor" && -e "$reservation" ]] || return 125
+        rmdir "$root"; unlink "$anchor"; unlink "$reservation"; unlink "$case_root/out"; unlink "$case_root/err"
+        [[ -z "$(find "$case_root" -mindepth 1 -maxdepth 1 -print -quit)" ]] || return 125
+        rmdir "$case_root"
+        printf 'new-root-replacement: rc=125 replacement=retained anchor=retained residue=0\n'
+    }
+
+    run_new_barrier_replacement() {
+        local case_root marker temp anchor gate gate_file child helper_rc anchor_inode nonce replacement_inode cleanup_rc
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_barrier.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_barrier.
+        marker="$case_root/marker"; temp="$case_root/temp"; anchor="$temp.anchor"; gate="$case_root/gate"; gate_file="$case_root/gate-file"; : >"$gate"; : >"$gate_file"
+        assert_new_case_gate_layout "$gate" "$case_root"
+        assert_new_case_gate_layout "$gate_file" "$case_root"
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_BARRIER_TEMP_PATH="$temp" TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE="$gate" \
+            bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$gate_file" >"$case_root/out" 2>"$case_root/err" &
+        child=$!; for _wait in $(seq 1 200); do [[ -s "$gate" ]] && break; sleep .02; done; helper_rc="$(<"$gate")"; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
+        anchor_inode="$(stat -f '%d:%i' "$anchor")"; nonce="$(awk -F '\t' 'NR==1 {print $2}' "$anchor")"; unlink "$temp"; : >"$temp"; chmod 600 "$temp"; replacement_inode="$(stat -f '%d:%i' "$temp")"
+        set +e
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" bash -c 'source "$1"; title_exterior_barrier_marker_pending=1; title_exterior_barrier_marker_path="$2"; title_exterior_barrier_marker_tmp="$3"; title_exterior_barrier_marker_anchor="$4"; title_exterior_barrier_marker_anchor_inode="$5"; title_exterior_barrier_marker_nonce="$6"; title_exterior_cleanup_pending_barrier_marker' bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$marker" "$temp" "$anchor" "$anchor_inode" "$nonce" >/dev/null 2>"$case_root/cleanup.err"
+        cleanup_rc=$?; set -e
+        [[ "$cleanup_rc" == 125 && "$(stat -f '%d:%i' "$temp")" == "$replacement_inode" && -e "$anchor" && ! -e "$marker" ]] || return 125
+        unlink "$temp"; unlink "$anchor"; unlink "$gate_file"; unlink "$case_root/out"; unlink "$case_root/err"; unlink "$case_root/cleanup.err"; rmdir "$case_root"
+        printf 'new-barrier-replacement: rc=125 replacement=retained marker=0 residue=0\n'
+    }
+
+    run_new_lock_replacement() {
+        local case_root lock gate child helper_pid anchor="" candidate staging nonce anchor_inode replacement_inode rollback_rc
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_lock.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_lock.
+        lock="$case_root/tsuri_title_exterior_evidence_publish.lock"; gate="$case_root/gate"; : >"$gate"
+        assert_new_case_gate_layout "$gate" "$case_root"
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock" TSURI_TITLE_EXTERIOR_LOCK_AFTER_STAGING_CREATE_GATE="$gate" bash -c 'source "$1"; acquire_title_exterior_evidence_lock' bash "$ROOT/tools/title_exterior_evidence_lock.sh" >"$case_root/out" 2>"$case_root/err" &
+        child=$!; for _wait in $(seq 1 200); do [[ -s "$gate" ]] && break; sleep .02; done; helper_pid="$(<"$gate")"; kill -KILL "$helper_pid"; sleep .05; kill -KILL "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; unlink "$gate"
+        for candidate in "$case_root"/.*.anchor; do [[ -f "$candidate" ]] && anchor="$candidate"; done; [[ -n "$anchor" ]] || return 125
+        staging="${anchor%.anchor}"; nonce="$(awk -F '\t' 'NR==1 {print $2}' "$anchor")"; anchor_inode="$(stat -f '%d:%i' "$anchor")"; unlink "$staging"; : >"$staging"; chmod 600 "$staging"; replacement_inode="$(stat -f '%d:%i' "$staging")"
+        set +e
+        python3 "$ROOT/tools/title_exterior_atomic_publish.py" rollback-acquire --lock-path "$lock" --token-path "$lock.owner_token" --mutex-path "$lock.mutex" --owner-pid "$$" --owner-nonce "$nonce" --staging-anchor "$anchor" --staging-anchor-identity "$anchor_inode" >/dev/null 2>"$case_root/rollback.err"
+        rollback_rc=$?; set -e
+        [[ "$rollback_rc" == 125 && "$(stat -f '%d:%i' "$staging")" == "$replacement_inode" && -e "$anchor" ]] || return 125
+        for candidate in "$staging" "$anchor" "$lock.owner_token" "$lock" "$lock.mutex" "$case_root/out" "$case_root/err" "$case_root/rollback.err"; do
+            if [[ -e "$candidate" || -L "$candidate" ]]; then unlink "$candidate"; fi
+        done
+        [[ -z "$(find "$case_root" -mindepth 1 -maxdepth 1 -print -quit)" ]] || return 125
+        rmdir "$case_root"
+        printf 'new-lock-replacement: rc=125 replacement=retained anchor=retained residue=0\n'
+    }
+
+    run_new_precreate_replacement() {
+        local case_root source_path target_path manifest anchor gate child helper_rc anchor_inode nonce temp_name temp temp_identity replacement_anchor_inode replacement_temp_inode cleanup_rc
+        case_root="$(mktemp -d /private/tmp/tsuri_title_e6a_new_precreate.XXXXXX)"
+        assert_new_case_root_layout "$case_root" tsuri_title_e6a_new_precreate.
+        source_path="$case_root/source.txt"; target_path="$case_root/target.txt"; manifest="$case_root/precreate.manifest"; anchor="$manifest.identity.anchor"; gate="$case_root/gate"; printf 'source\n' >"$source_path"; printf 'target\n' >"$target_path"; : >"$gate"
+        assert_new_case_gate_layout "$gate" "$case_root"
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST="$manifest" TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE="$gate" TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=precreate TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR=/private/tmp/tsuri_title_exterior_evidence_publish.lock bash "$ROOT/tools/title_exterior_same_state_capture.sh" "$source_path" "$target_path" >"$case_root/out" 2>"$case_root/err" &
+        child=$!; for _wait in $(seq 1 200); do [[ -s "$gate" ]] && break; sleep .02; done; helper_rc="$(<"$gate")"; kill -KILL "$helper_rc"; unlink "$gate"; wait "$child" 2>/dev/null || true
+        anchor_inode="$(stat -f '%d:%i' "$anchor")"; nonce="$(awk -F '\t' 'NR==1 {print $2}' "$anchor")"; temp_name="$(awk -F '\t' 'NR==1 {print $3}' "$anchor")"; temp="$case_root/$temp_name"; temp_identity="$(awk -F '\t' 'NR==1 {print $4}' "$anchor")"; unlink "$anchor"; unlink "$temp"; : >"$anchor"; chmod 600 "$anchor"; : >"$temp"; chmod 600 "$temp"; replacement_anchor_inode="$(stat -f '%d:%i' "$anchor")"; replacement_temp_inode="$(stat -f '%d:%i' "$temp")"
+        set +e
+        env TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$case_root" TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$case_root" TSURI_TITLE_EXTERIOR_RESOURCE_PROBE=cleanup-precreate TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR=/private/tmp/tsuri_title_exterior_evidence_publish.lock bash "$ROOT/tools/title_exterior_same_state_capture.sh" "$temp_name" "$case_root" "$temp_identity" "$manifest" "" "$manifest.identity" "$anchor" "$anchor_inode" "$nonce" >/dev/null 2>"$case_root/cleanup.err"
+        cleanup_rc=$?; set -e
+        [[ "$helper_rc" =~ ^[0-9]+$ && "$cleanup_rc" == 125 && "$(stat -f '%d:%i' "$anchor")" == "$replacement_anchor_inode" && "$(stat -f '%d:%i' "$temp")" == "$replacement_temp_inode" && ! -e "$manifest" ]] || return 125
+        for candidate in "$source_path" "$target_path" "$anchor" "$temp" "$case_root/out" "$case_root/err" "$case_root/cleanup.err"; do [[ -e "$candidate" ]] && unlink "$candidate"; done; rmdir "$case_root"
+        printf 'new-precreate-replacement: rc=125 replacement=retained manifest=0 residue=0\n'
+    }
+
+    run_new_unknown_namespace() {
+        local case_root="$fixture_root/new-unknown-namespace" before
+        mkdir "$case_root"; before="$(mktemp /private/tmp/tsuri_title_e6a_snapshot.XXXXXX)"; snapshot_namespace "$fixture_root" "$before"; printf 'unexpected\n' >"$case_root/unknown.namespace"
+        set +e; assert_namespace_unchanged "$before" "$fixture_root"; local assertion_rc=$?; set -e
+        [[ "$assertion_rc" == 125 ]] || return 125
+        unlink "$case_root/unknown.namespace"; snapshot_namespace "$fixture_root" "$before"; unlink "$before"; rmdir "$case_root"
+        printf 'new-unknown-namespace: rc=125 residue-detected=1 residue=0\n'
+    }
+
+    run_new_live_group() {
+        local case_root="$fixture_root/new-live-group" child_status=0 python_bin
+        mkdir "$case_root"
+        # macOS installations do not uniformly ship an external setsid.  The
+        # owned fixture creates the session/group in Python before spawning its
+        # direct child, then the contract authenticates the stable PID/start/
+        # PPID/PGID handshake and scans the whole group before harness cleanup.
+        python_bin="$(python3 -c 'import sys; print(sys.executable)')" || return 125
+        [[ -x "$python_bin" ]] || return 125
+        "$python_bin" - "$case_root/out" <<'PY' &
+import os
+import subprocess
+import sys
+
+os.setsid()
+with open(sys.argv[1], "wb") as output:
+    child = subprocess.Popen(["sleep", "30"], stdout=output, stderr=output)
+    child.wait()
+PY
+        new_pid=$!; record_owned_process new "$new_pid" || return 125
+        set +e; assert_owned_group_gone "$new_pid" "$new_group"; local live_rc=$?; set -e
+        [[ "$live_rc" == 1 ]] || return 125
+        kill -TERM -- "-$new_group" 2>/dev/null || true; wait "$new_pid" 2>/dev/null || child_status=$?; assert_owned_group_gone "$new_pid" "$new_group" || return 125; new_pid=""
+        unlink "$case_root/out"; rmdir "$case_root"
+        printf 'new-live-group: rc=125 live-detected=1 process-group=0 residue=0\n'
+    }
+
+    if [[ "${TSURI_ATOMIC_MUTEX_CONTRACT_CASE:-}" == "live-group" ]]; then
+        run_new_live_group
+        harness_cleanup_allowed=1
+        exit 0
+    fi
+    run_new_root_replacement
+    run_new_barrier_replacement
+    run_new_lock_replacement
+    run_new_precreate_replacement
+    run_new_unknown_namespace
+    run_new_live_group
+    harness_cleanup_allowed=1
+    exit 0
+fi
 
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_stage_minimal$'; then
     # Concern E3: 協調helperのchild identity cleanupと、signalのinterrupt/commit線形化を固定する。
@@ -512,7 +799,7 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_resource_acquisition$'; 
         TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED=1 \
         TSURI_TITLE_EXTERIOR_CAPTURE_TEMP_PARENT="$fixture_root" \
         TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_path" \
-            python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
+            "$python_bin" - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
 import os
 import signal
 import sys
@@ -524,10 +811,7 @@ os.execv(sys.argv[1], [sys.argv[1]])
 PY
         child_pid=$!
         old_pid="$child_pid"
-        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
-        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
-        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
-        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        record_owned_process old "$child_pid" || return 125
         for _wait in $(seq 1 200); do [[ -s "$root_gate_path" ]] && break; sleep 0.02; done
         [[ -s "$root_gate_path" && ! -L "$root_gate_path" ]] || return 1
         gate_pid="$(<"$root_gate_path")"
@@ -535,6 +819,7 @@ PY
         kill -KILL "$gate_pid"
         unlink "$root_gate_path"
         wait "$child_pid" 2>/dev/null || child_status=$?
+        assert_owned_group_gone "$child_pid" "$old_group" || return 125
         old_pid=""
         [[ "$child_status" == 125 ]] || return 1
         [[ ! -e "$marker_path" && ! -L "$marker_path" ]] || return 1
@@ -572,15 +857,13 @@ PY
             bash -c 'source "$1"; title_exterior_prepare_barrier_marker "$2" "$3"' bash "$helper_path" "$marker_path" "$fixture_root/e6a-barrier-$kind.gate-file" >"$case_root/helper.log" 2>&1 &
         child_pid=$!
         old_pid="$child_pid"
-        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
-        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
-        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
-        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        record_owned_process old "$child_pid" || return 125
         for _wait in $(seq 1 200); do [[ -s "$active_gate" ]] && break; sleep 0.02; done
         gate_pid="$(<"$active_gate")"
         [[ "$gate_pid" =~ ^[0-9]+$ ]] || return 1
         kill -KILL "$gate_pid"
         wait "$child_pid" 2>/dev/null || child_status=$?
+        assert_owned_group_gone "$child_pid" "$old_group" || return 125
         old_pid=""
         [[ "$child_status" == "$expected_status" ]] || return 1
         if [[ -e "$marker_path" || -L "$marker_path" ]]; then
@@ -640,15 +923,13 @@ PY
                 --mutex-path "$mutex_path" --owner-pid "$$" --owner-nonce "$owner_nonce" >"$output_path" 2>"$case_root/helper.log" &
         child_pid=$!
         old_pid="$child_pid"
-        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
-        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
-        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
-        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        record_owned_process old "$child_pid" || return 125
         for _wait in $(seq 1 200); do [[ -s "$gate_path" ]] && break; sleep 0.02; done
         gate_pid="$(<"$gate_path")"
         [[ "$gate_pid" =~ ^[0-9]+$ ]] || return 1
         kill -KILL "$gate_pid"
         wait "$child_pid" 2>/dev/null || child_status=$?
+        assert_owned_group_gone "$child_pid" "$old_group" || return 125
         old_pid=""
         [[ "$child_status" == 137 ]] || return 1
         python3 "$helper_path" rollback-acquire --lock-path "$lock_path" --token-path "$token_path" \
@@ -691,15 +972,13 @@ PY
             bash -c 'source "$1"; acquire_title_exterior_evidence_lock' bash "$ROOT/tools/title_exterior_evidence_lock.sh" >"$case_root/output" 2>"$case_root/helper.log" &
         child_pid=$!
         old_pid="$child_pid"
-        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
-        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
-        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
-        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        record_owned_process old "$child_pid" || return 125
         for _wait in $(seq 1 200); do [[ -s "$gate_path" ]] && break; sleep 0.02; done
         gate_pid="$(<"$gate_path")"
         [[ "$gate_pid" =~ ^[0-9]+$ ]] || return 1
         kill -KILL "$gate_pid"
         wait "$child_pid" 2>/dev/null || child_status=$?
+        assert_owned_group_gone "$child_pid" "$old_group" || return 125
         old_pid=""
         [[ "$child_status" == 125 ]] || return 1
         [[ ! -e "$lock_path" && ! -e "$lock_path.owner_token" ]] || return 1
@@ -748,7 +1027,7 @@ PY
         TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE:-}" \
         TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE="${TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE:-}" \
         TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_PARTIAL_MODE="$partial_mode" \
-            python3 - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
+            "$python_bin" - "$product_worktree/tools/title_exterior_same_state_capture.sh" >"$product_log" 2>&1 <<'PY' &
 import os
 import signal
 import sys
@@ -760,16 +1039,14 @@ os.execv(sys.argv[1], [sys.argv[1]])
 PY
         child_pid=$!
         old_pid="$child_pid"
-        old_start="$(ps -o lstart= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
-        old_group="$(ps -o pgid= -p "$child_pid" | tr -d ' ')"
-        old_parent="$(ps -o ppid= -p "$child_pid" | tr -d ' ')"
-        old_command="$(ps -o command= -p "$child_pid" | sed 's/^ *//;s/ *$//')"
+        record_owned_process old "$child_pid" || return 125
         for _wait in $(seq 1 300); do [[ -s "$gate_path" ]] && break; sleep 0.02; done
         [[ -s "$gate_path" ]] || return 1
         helper_pid="$(<"$gate_path")"
         [[ "$helper_pid" =~ ^[0-9]+$ ]] || return 1
         kill -KILL "$helper_pid"
         wait "$child_pid" 2>/dev/null || child_status=$?
+        assert_owned_group_gone "$child_pid" "$old_group" || return 125
         old_pid=""
         [[ "$child_status" == 125 ]] || return 1
         [[ "$(<"$target_path")" == 'old evidence' ]] || return 1
@@ -797,6 +1074,7 @@ PY
     run_e6a_precreate_case partial
     run_e6a_precreate_case manifest-only
     printf 'e6a-resource-acquisition: roots=0 barrier-partial=0 lock-pair-partial=0 token-only=0 precreate-partial=0 process=0\n'
+    harness_cleanup_allowed=1
     exit 0
 fi
 
@@ -860,7 +1138,8 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=product_boot_ancestor_swap$'
     unlink "$boot_gate"
     product_status=0
     wait "$product_pid" || product_status=$?
-    old_pid=""
+        assert_owned_group_gone "$child_pid" "$old_group" || return 125
+        old_pid=""
     set -e
 
     [[ "$product_status" == 125 ]]

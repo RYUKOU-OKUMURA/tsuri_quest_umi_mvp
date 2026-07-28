@@ -14,6 +14,8 @@ TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_TOKEN_PATH=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_MUTEX_PATH=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE="${TITLE_EXTERIOR_EVIDENCE_LOCK_DIR}.owner_token"
@@ -51,12 +53,89 @@ title_exterior_is_owned_fixture_worktree() {
 	esac
 }
 
+title_exterior_create_durable_anchor() {
+	local anchor="$1" record="$2" output
+	[[ -n "$anchor" && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
+	if ! (set -C; : >"$anchor"); then
+		return 125
+	fi
+	chmod 600 "$anchor" || return 125
+	printf '%s\n' "$record" >"$anchor" || return 125
+	output="$(python3 - "$anchor" "$record" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected = sys.argv[2]
+uid = int(sys.argv[3])
+parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+fd = -1
+try:
+    fd = os.open(path.name, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    value = os.fstat(fd)
+    path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(value.st_mode) or value.st_uid != uid or stat.S_IMODE(value.st_mode) != 0o600
+            or value.st_nlink != 1 or path_value.st_nlink != 1
+            or (value.st_dev, value.st_ino) != (path_value.st_dev, path_value.st_ino)
+            or os.pread(fd, 4096, 0).decode("ascii").rstrip("\n") != expected):
+        raise SystemExit(125)
+    os.fsync(fd)
+    os.fsync(parent_fd)
+    print(f"{value.st_dev}:{value.st_ino}")
+finally:
+    if fd >= 0:
+        os.close(fd)
+    os.close(parent_fd)
+PY
+)" || return 125
+	[[ "$output" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	printf '%s\n' "$output"
+}
+
+title_exterior_remove_durable_anchor() {
+	local anchor="$1" expected_inode="$2" record="$3"
+	[[ -n "$anchor" && "$expected_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	python3 - "$anchor" "$expected_inode" "$record" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected = tuple(int(part) for part in sys.argv[2].split(":", 1))
+record = sys.argv[3]
+uid = int(sys.argv[4])
+parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+fd = -1
+try:
+    fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    value = os.fstat(fd)
+    path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if ((value.st_dev, value.st_ino) != expected or (path_value.st_dev, path_value.st_ino) != expected
+            or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or stat.S_IMODE(value.st_mode) != 0o600
+            or value.st_nlink != 1 or path_value.st_nlink != 1
+            or os.pread(fd, 4096, 0).decode("ascii").rstrip("\n") != record):
+        raise SystemExit(125)
+    os.unlink(path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+finally:
+    if fd >= 0:
+        os.close(fd)
+    os.close(parent_fd)
+PY
+}
+
 title_exterior_barrier_marker_inode=""
 title_exterior_barrier_marker_owner=""
 title_exterior_barrier_marker_content=""
 title_exterior_barrier_marker_pending=0
 title_exterior_barrier_marker_path=""
 title_exterior_barrier_marker_tmp=""
+title_exterior_barrier_marker_anchor=""
+title_exterior_barrier_marker_anchor_inode=""
+title_exterior_barrier_marker_nonce=""
 
 title_exterior_remove_pending_barrier_path() {
 	local marker="$1" expected_uid="$2" helper_path
@@ -117,6 +196,20 @@ title_exterior_cleanup_pending_barrier_marker() {
 	local cleanup_failed=0 expected_uid
 	[[ "$title_exterior_barrier_marker_pending" == "1" ]] || return 0
 	expected_uid="$(id -u)"
+	if [[ -n "$title_exterior_barrier_marker_anchor" ]]; then
+		if ! title_exterior_remove_barrier_entries_from_anchor \
+			"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
+			"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$expected_uid"; then
+			return 125
+		fi
+		title_exterior_barrier_marker_pending=0
+		title_exterior_barrier_marker_path=""
+		title_exterior_barrier_marker_tmp=""
+		title_exterior_barrier_marker_anchor=""
+		title_exterior_barrier_marker_anchor_inode=""
+		title_exterior_barrier_marker_nonce=""
+		return 0
+	fi
 	if [[ -n "$title_exterior_barrier_marker_path" ]]; then
 		if [[ -L "$title_exterior_barrier_marker_path" || ! -e "$title_exterior_barrier_marker_path" ]]; then
 			cleanup_failed=1
@@ -139,6 +232,59 @@ title_exterior_cleanup_pending_barrier_marker() {
 	[[ "$cleanup_failed" == "0" ]]
 }
 
+title_exterior_remove_barrier_entries_from_anchor() {
+	local anchor="$1" anchor_inode="$2" nonce="$3" temp="$4" marker="$5" uid="$6"
+	python3 - "$anchor" "$anchor_inode" "$nonce" "$temp" "$marker" "$uid" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+anchor, expected_anchor, nonce, temp, marker, uid_text = sys.argv[1:]
+uid = int(uid_text)
+anchor_path = Path(anchor)
+expected_anchor = tuple(int(part) for part in expected_anchor.split(":", 1))
+parent_fd = os.open(anchor_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+anchor_fd = -1
+try:
+    anchor_fd = os.open(anchor_path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    a = os.fstat(anchor_fd)
+    ap = os.stat(anchor_path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if ((a.st_dev, a.st_ino) != expected_anchor or (ap.st_dev, ap.st_ino) != expected_anchor
+            or not stat.S_ISREG(a.st_mode) or a.st_uid != uid or stat.S_IMODE(a.st_mode) != 0o600
+            or a.st_nlink != 1 or ap.st_nlink != 1):
+        raise SystemExit(125)
+    fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
+    if len(fields) != 5 or fields[0] != "READY" or fields[1] != nonce or fields[2] != Path(temp).name:
+        raise SystemExit(125)
+    expected_entry = tuple(int(part) for part in fields[3].split(":", 1))
+    for entry in (marker, temp):
+        if not entry:
+            continue
+        path = Path(entry)
+        fd = -1
+        try:
+            fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+            value = os.fstat(fd)
+            path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if ((value.st_dev, value.st_ino) != expected_entry or (path_value.st_dev, path_value.st_ino) != expected_entry
+                    or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or value.st_nlink < 1):
+                raise SystemExit(125)
+            os.unlink(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    os.unlink(anchor_path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+finally:
+    if anchor_fd >= 0:
+        os.close(anchor_fd)
+    os.close(parent_fd)
+PY
+}
+
 title_exterior_acknowledge_barrier_marker() {
 	title_exterior_barrier_marker_pending=0
 }
@@ -157,8 +303,8 @@ title_exterior_wait_barrier_creation_gate() {
 }
 
 title_exterior_create_barrier_temp() {
-	local temp_path="$1" content="$2" output
-	output="$(python3 - "$temp_path" "$content" <<'PY'
+	local temp_path="$1" content="$2" anchor_path="$3" nonce="$4" anchor_inode="$5" output
+	output="$(python3 - "$temp_path" "$content" "$anchor_path" "$nonce" "$anchor_inode" <<'PY'
 import os
 import stat
 import sys
@@ -166,9 +312,21 @@ import time
 from pathlib import Path
 
 path = Path(sys.argv[1])
+content = sys.argv[2]
+anchor = Path(sys.argv[3])
+nonce = sys.argv[4]
+expected_anchor = tuple(int(part) for part in sys.argv[5].split(":", 1))
 parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
 fd = -1
+anchor_fd = -1
 try:
+    anchor_fd = os.open(anchor.name, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+    anchor_stat = os.fstat(anchor_fd)
+    anchor_path_stat = os.stat(anchor.name, dir_fd=parent_fd, follow_symlinks=False)
+    if ((anchor_stat.st_dev, anchor_stat.st_ino) != expected_anchor
+            or (anchor_path_stat.st_dev, anchor_path_stat.st_ino) != expected_anchor
+            or os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n") != f"PENDING\t{nonce}\t{path.name}"):
+        raise SystemExit(125)
     fd = os.open(
         path.name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -183,6 +341,10 @@ try:
         or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
     ):
         raise SystemExit(125)
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    os.write(anchor_fd, f"READY\t{nonce}\t{path.name}\t{fd_stat.st_dev}:{fd_stat.st_ino}\t{content}".encode("ascii"))
+    os.fsync(anchor_fd)
     os.fsync(parent_fd)
     gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE", "")
     if gate_name:
@@ -198,17 +360,19 @@ try:
             os.close(gate_fd)
         while gate.exists() or gate.is_symlink():
             time.sleep(0.05)
-    os.write(fd, (sys.argv[2] + "\n").encode("ascii"))
+    os.write(fd, (content + "\n").encode("ascii"))
     os.fsync(fd)
     print(f"{fd_stat.st_dev}:{fd_stat.st_ino}")
 finally:
     if fd >= 0:
         os.close(fd)
+    if anchor_fd >= 0:
+        os.close(anchor_fd)
     os.close(parent_fd)
 PY
 )" || return 125
 	[[ "$output" =~ ^[0-9]+:[0-9]+$ ]] || return 125
-	title_exterior_barrier_marker_inode="$output"
+		title_exterior_barrier_marker_inode="$output"
 }
 
 title_exterior_prepare_barrier_marker() {
@@ -241,15 +405,29 @@ title_exterior_prepare_barrier_marker() {
 	done
 	title_exterior_barrier_marker_pending=1
 	title_exterior_barrier_marker_content="$$"
-	title_exterior_create_barrier_temp "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_content" || return 125
+	title_exterior_barrier_marker_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
+	[[ "$title_exterior_barrier_marker_nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
+	title_exterior_barrier_marker_anchor="${title_exterior_barrier_marker_tmp}.anchor"
+	local anchor_record
+	printf -v anchor_record 'PENDING\t%s\t%s' "$title_exterior_barrier_marker_nonce" "$(basename "$title_exterior_barrier_marker_tmp")"
+	title_exterior_barrier_marker_anchor_inode="$(title_exterior_create_durable_anchor "$title_exterior_barrier_marker_anchor" "$anchor_record")" || return 125
+	title_exterior_create_barrier_temp "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_content" \
+		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_anchor_inode" || return 125
 	title_exterior_barrier_marker_owner="$(stat -f '%Su' "$title_exterior_barrier_marker_tmp" 2>/dev/null || true)"
 	[[ -n "$title_exterior_barrier_marker_inode" && "$title_exterior_barrier_marker_owner" == "$(id -un)" ]] || return 1
 	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE || return 1
 	ln "$title_exterior_barrier_marker_tmp" "$marker" || return 1
 	[[ "$(stat -f '%d:%i' "$marker" 2>/dev/null || true)" == "$title_exterior_barrier_marker_inode" ]] || return 1
 	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE || return 1
-	unlink "$title_exterior_barrier_marker_tmp" || return 1
+	title_exterior_remove_barrier_entries_from_anchor \
+		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
+		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "" "$(id -u)" || return 125
+	# The marker remains published; the helper above only retires the temporary
+	# hardlink and its lease, after verifying the exact shared inode.
 	title_exterior_barrier_marker_tmp=""
+	title_exterior_barrier_marker_anchor=""
+	title_exterior_barrier_marker_anchor_inode=""
+	title_exterior_barrier_marker_nonce=""
 }
 
 title_exterior_remove_barrier_marker() {
@@ -370,11 +548,15 @@ rollback_title_exterior_evidence_lock_acquire() {
 	if python3 "$helper_path" rollback-acquire \
 			--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
 			--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
-			--mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" \
-			--owner-pid "$$" \
-			--owner-nonce "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE" >/dev/null; then
-		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE=""
-		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH=""
+				--mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" \
+				--owner-pid "$$" \
+				--owner-nonce "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE" \
+				--staging-anchor "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR" \
+				--staging-anchor-identity "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE" >/dev/null; then
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE=""
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH=""
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR=""
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE=""
 		return 0
 	fi
 	echo "外装evidence lock取得結果のhelper rollbackに失敗しました。lock/tokenを残してrc125にします" >&2
@@ -394,7 +576,7 @@ lock_matches_snapshot() {
 
 acquire_title_exterior_evidence_lock() {
 	local attempts=0 acquire_status helper_path acquire_output
-	local acquired_first_line acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra parsed_output
+	local acquired_first_line acquired_pid acquired_token acquired_inode acquired_token_inode acquired_extra parsed_output staging_anchor_record
 	helper_path="$TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR/title_exterior_atomic_publish.py"
 	validate_title_exterior_evidence_lock_path
 	if [[ "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD:-0}" == "1" ]] && lock_matches_owner; then
@@ -405,16 +587,24 @@ acquire_title_exterior_evidence_lock() {
 		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_PATH="$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR"
 		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_TOKEN_PATH="$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE"
 		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_MUTEX_PATH="$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH"
-		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
-		[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE" =~ ^[0-9a-f]{32}$ ]] || return 125
-		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH="$(dirname "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE")/.${TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE##*/}.${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE}.pending"
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
+			[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE" =~ ^[0-9a-f]{32}$ ]] || return 125
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH="$(dirname "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE")/.${TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE##*/}.${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE}.pending"
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR="${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH}.anchor"
+			printf -v staging_anchor_record 'PENDING\t%s\t%s' "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE" "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH##*/}"
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE="$(title_exterior_create_durable_anchor \
+				"$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR" \
+				"$staging_anchor_record")" || return 125
+			[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE" =~ ^[0-9]+:[0-9]+$ ]] || return 125
 		set +e
 		acquire_output="$(python3 "$helper_path" try-acquire \
 			--lock-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
 				--token-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_TOKEN_FILE" \
 				--mutex-path "$TITLE_EXTERIOR_EVIDENCE_LOCK_MUTEX_PATH" \
 				--owner-pid "$$" \
-				--owner-nonce "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE")"
+				--owner-nonce "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE" \
+				--staging-anchor "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR" \
+				--staging-anchor-identity "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE")"
 		acquire_status=$?
 		set -e
 		if [[ "$acquire_status" == "0" ]]; then
@@ -428,8 +618,18 @@ acquire_title_exterior_evidence_lock() {
 			return 125
 		fi
 		TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
+		printf -v staging_anchor_record 'PENDING\t%s\t%s' "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE" "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH##*/}"
+		if ! title_exterior_remove_durable_anchor \
+			"$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR" \
+			"$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE" \
+			"$staging_anchor_record"; then
+			echo "外装evidence lock競合後のstaging leaseを安全に回収できません" >&2
+			return 125
+		fi
 		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE=""
-		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH=""
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH=""
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR=""
+			TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE=""
 		attempts=$((attempts + 1))
 		if [[ "$attempts" -ge 600 ]]; then
 			echo "外装evidence publish lockを取得できませんでした: $TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" >&2
@@ -464,8 +664,10 @@ acquire_title_exterior_evidence_lock() {
 	fi
 	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRED=1
 	TITLE_EXTERIOR_EVIDENCE_LOCK_ACQUIRE_PENDING=0
-	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE=""
-	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH=""
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_NONCE=""
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_PATH=""
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR=""
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_STAGING_ANCHOR_INODE=""
 	# A standalone helper may arrive with stale inherited lock variables from a
 	# caller that previously owned this path.  Once shlock has granted this
 	# process the lock, publish-time checks must use the new local owner/token.
