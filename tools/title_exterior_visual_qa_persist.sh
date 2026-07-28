@@ -41,6 +41,18 @@ managed_test_shell_exec=0
 managed_test_force_reservation_failure=0
 managed_test_empty_snapshot=0
 managed_test_runner_pid_record=""
+managed_test_reservation_failure_ack=""
+managed_test_reservation_failure_gate=""
+managed_test_exec_gate=""
+managed_test_reservation_ack=""
+managed_test_exec_observed=""
+managed_test_handoff_root_record=""
+managed_test_runner_identity_record=""
+managed_test_emergency_runner_kill_record=""
+managed_test_emergency_holder_kill_record=""
+managed_test_reservation_holder_ready=""
+managed_test_emergency_runner_attempts=""
+managed_test_emergency_holder_attempts=""
 restore_barrier_marker_created=0
 restore_barrier_marker_inode=""
 restore_barrier_marker_owner=""
@@ -62,9 +74,13 @@ persist_tracked_paths+=(
 )
 
 early_cleanup_persist() {
-  local exit_status="${1:-$?}"
-  local process_cleanup_status=0
-  trap - EXIT HUP INT TERM
+	local exit_status="${1:-$?}"
+	local process_cleanup_status=0
+	if [[ "$managed_spawn_in_progress" == "1" ]]; then
+		[[ "$managed_signal_pending" == "0" ]] && managed_signal_pending="$exit_status"
+		return 0
+	fi
+	trap - EXIT HUP INT TERM
   if [[ -n "$managed_child_pid" || -n "$managed_lease_path" ]]; then
     set +e
     terminate_managed_child
@@ -442,6 +458,21 @@ process_group_id() {
 process_command_identity() {
 	local pid="$1"
 	ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true
+}
+
+record_owned_process_identity() {
+	local pid_file="$1" identity_file="$2" pid start parent group state
+	[[ -s "$pid_file" ]] || return 1
+	pid="$(<"$pid_file")"
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+	[[ -n "$state" && "$state" != Z* ]] || return 1
+	start="$(process_start_identity "$pid")"
+	parent="$(process_parent_id "$pid")"
+	group="$(process_group_id "$pid")"
+	[[ -n "$start" && "$parent" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ ]] || return 1
+	write_owned_fixture_file "$identity_file" "$pid|$start|$parent|$group"
 }
 
 create_managed_lease() {
@@ -876,7 +907,26 @@ managed_runner_live() {
 reserve_managed_runner_identity() {
 	local pid="$1" start group parent command sample previous_sample="" stable_count=0
 	[[ "$pid" =~ ^[0-9]+$ ]] || return 1
-	[[ "$managed_test_force_reservation_failure" == "0" ]] || return 1
+	if [[ "$managed_test_force_reservation_failure" != "0" ]]; then
+		if [[ -n "$managed_test_reservation_holder_ready" ]]; then
+			for _reservation_holder_attempt in $(seq 1 120); do
+				[[ -e "$managed_test_reservation_holder_ready" && ! -L "$managed_test_reservation_holder_ready" ]] && break
+				sleep 0.05
+			done
+			[[ -e "$managed_test_reservation_holder_ready" && ! -L "$managed_test_reservation_holder_ready" ]] || return 1
+		fi
+		if [[ -n "$managed_test_reservation_failure_ack" ]]; then
+			write_owned_fixture_file "$managed_test_reservation_failure_ack" "critical-reservation-window" || return 1
+		fi
+		if [[ -n "$managed_test_reservation_failure_gate" ]]; then
+			for _reservation_gate_attempt in $(seq 1 120); do
+				[[ -e "$managed_test_reservation_failure_gate" && ! -L "$managed_test_reservation_failure_gate" ]] && break
+				sleep 0.05
+			done
+			[[ -e "$managed_test_reservation_failure_gate" && ! -L "$managed_test_reservation_failure_gate" ]] || return 1
+		fi
+		return 1
+	fi
 	for _reserve_attempt in $(seq 1 120); do
 		if ! kill -0 "$pid" 2>/dev/null; then
 			sleep 0.01
@@ -910,8 +960,82 @@ reserve_managed_runner_identity() {
 	return 1
 }
 
+emergency_reap_managed_lease_holders() {
+	local holder current_start recheck_start index seen
+	local holder_attempts="${managed_test_emergency_holder_attempts:-$PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS}"
+	local -a killed_pids=() killed_starts=()
+	if [[ ! "$holder_attempts" =~ ^[0-9]+$ || "$holder_attempts" -le 0 ]]; then
+		return 1
+	fi
+	for _lease_attempt in $(seq 1 "$holder_attempts"); do
+		managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 1
+		[[ -z "$managed_lease_holder_pids" ]] && return 0
+		while IFS= read -r holder; do
+			[[ "$holder" =~ ^[0-9]+$ ]] || continue
+			current_start="$(process_start_identity "$holder")"
+			if [[ -z "$current_start" ]]; then
+				kill -0 "$holder" 2>/dev/null && return 1
+				continue
+			fi
+			seen=0
+			for index in "${!killed_pids[@]}"; do
+				if [[ "${killed_pids[$index]}" == "$holder" ]]; then
+					[[ "${killed_starts[$index]}" == "$current_start" ]] || return 1
+					seen=1
+					break
+				fi
+			done
+			[[ "$seen" == "1" ]] && continue
+			# Re-scan immediately before the only permitted fallback signal. The
+			# lease scanner proves UID/regular-file/FD ownership; start identity
+			# closes the PID-reuse boundary. No TERM is sent to lease holders.
+			managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 1
+			managed_lease_holder_list_contains "$holder" || continue
+			recheck_start="$(process_start_identity "$holder")"
+			[[ -n "$recheck_start" && "$recheck_start" == "$current_start" ]] || return 1
+			if [[ -n "$managed_test_emergency_holder_kill_record" ]]; then
+				_holder_kill_record=""
+				if [[ -s "$managed_test_emergency_holder_kill_record" ]]; then
+					_holder_kill_record="$(<"$managed_test_emergency_holder_kill_record")"
+					_holder_kill_record+=$'\n'
+				fi
+				write_owned_fixture_file "$managed_test_emergency_holder_kill_record" "${_holder_kill_record}${holder}|$recheck_start" || return 1
+			fi
+			killed_pids+=("$holder")
+			killed_starts+=("$current_start")
+			kill -KILL "$holder" 2>/dev/null || true
+		done <<<"$managed_lease_holder_pids"
+		sleep 0.05
+	done
+	managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 1
+	[[ -z "$managed_lease_holder_pids" ]]
+}
+
+finish_emergency_reap_managed_runner() {
+	kill -0 "$managed_child_pid" 2>/dev/null && return 1
+	if [[ -n "$managed_lease_path" ]]; then
+		emergency_reap_managed_lease_holders
+		return $?
+	fi
+	return 0
+}
+
+managed_spawn_failure_cleanup() {
+	local reason="$1"
+	managed_cleanup_required=1
+	echo "$reason" >&2
+	if emergency_reap_managed_runner && clear_managed_child_state; then
+		managed_cleanup_required=0
+		managed_spawn_in_progress=0
+		return 0
+	fi
+	echo "persist runner spawn cleanup could not prove runner/lease holder absence; preserving recovery state" >&2
+	return 1
+}
+
 emergency_reap_managed_runner() {
 	local pid="$managed_child_pid" start group parent state current_start current_group current_parent
+	local runner_attempts="${managed_test_emergency_runner_attempts:-$PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS}"
 	[[ "$pid" =~ ^[0-9]+$ ]] || return 1
 	if kill -0 "$pid" 2>/dev/null; then
 		state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
@@ -920,8 +1044,8 @@ emergency_reap_managed_runner() {
 				return 1
 			fi
 			wait "$pid" 2>/dev/null || true
-			! kill -0 "$pid" 2>/dev/null
-			return
+			finish_emergency_reap_managed_runner
+			return $?
 		fi
 		if [[ "$state" != Z* ]]; then
 			start="$(process_start_identity "$pid")"
@@ -934,26 +1058,28 @@ emergency_reap_managed_runner() {
 	# TERM is advisory. Poll without blocking so a TERM-ignore runner cannot
 	# hold the wrapper until its command timeout; every live observation must
 	# still prove the saved direct-child boundary before KILL is considered.
-	for _emergency_attempt in $(seq 1 "$PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS"); do
-		if ! kill -0 "$pid" 2>/dev/null; then
-			break
-		fi
-		state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
-		if [[ -z "$state" ]]; then
-			if kill -0 "$pid" 2>/dev/null; then
-				return 1
+	if [[ "$runner_attempts" =~ ^[0-9]+$ && "$runner_attempts" -gt 0 ]]; then
+		for _emergency_attempt in $(seq 1 "$runner_attempts"); do
+			if ! kill -0 "$pid" 2>/dev/null; then
+				break
 			fi
-			wait "$pid" 2>/dev/null || true
-			! kill -0 "$pid" 2>/dev/null
-			return
-		fi
-		[[ "$state" == Z* ]] && break
-		current_start="$(process_start_identity "$pid")"
-		current_group="$(process_group_id "$pid")"
-		current_parent="$(process_parent_id "$pid")"
-		[[ -n "$start" && "$current_start" == "$start" && "$current_group" == "$group" && "$current_parent" == "$$" ]] || return 1
-		sleep 0.05
-	done
+			state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+			if [[ -z "$state" ]]; then
+				if kill -0 "$pid" 2>/dev/null; then
+					return 1
+				fi
+				wait "$pid" 2>/dev/null || true
+				finish_emergency_reap_managed_runner
+				return $?
+			fi
+			[[ "$state" == Z* ]] && break
+			current_start="$(process_start_identity "$pid")"
+			current_group="$(process_group_id "$pid")"
+			current_parent="$(process_parent_id "$pid")"
+			[[ -n "$start" && "$current_start" == "$start" && "$current_group" == "$group" && "$current_parent" == "$$" ]] || return 1
+			sleep 0.05
+		done
+	fi
 	if kill -0 "$pid" 2>/dev/null; then
 		state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
 		if [[ -z "$state" ]]; then
@@ -961,20 +1087,23 @@ emergency_reap_managed_runner() {
 				return 1
 			fi
 			wait "$pid" 2>/dev/null || true
-			! kill -0 "$pid" 2>/dev/null
-			return
+			finish_emergency_reap_managed_runner
+			return $?
 		fi
 		if [[ "$state" != Z* ]]; then
 			current_start="$(process_start_identity "$pid")"
 			current_group="$(process_group_id "$pid")"
 			current_parent="$(process_parent_id "$pid")"
 			[[ -n "${start:-}" && "$current_start" == "$start" && "$current_group" == "$group" && "$current_parent" == "$$" ]] || return 1
+			if [[ -n "$managed_test_emergency_runner_kill_record" ]]; then
+				write_owned_fixture_file "$managed_test_emergency_runner_kill_record" "$pid|$start|$current_group|$current_parent" || return 1
+			fi
 			kill -KILL "$pid" 2>/dev/null || true
 		fi
 	fi
 	# Gone and zombie are both reaped only through the shell's direct-child wait.
 	wait "$pid" 2>/dev/null || true
-	! kill -0 "$pid" 2>/dev/null
+	finish_emergency_reap_managed_runner
 }
 
 seed_managed_runner_snapshot() {
@@ -1164,6 +1293,12 @@ run_managed() {
 		echo "persist runner run-owned lease could not be created" >&2
 		return 125
 	}
+	if [[ -n "$managed_test_handoff_root_record" ]]; then
+		write_owned_fixture_file "$managed_test_handoff_root_record" "$managed_handoff_root" || {
+			managed_cleanup_required=1
+			return 125
+		}
+	fi
 	if [[ -n "${TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD:-}" ]]; then
 		append_owned_fixture_record "$TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD" "$managed_child_log" || {
 			managed_cleanup_required=1
@@ -1178,10 +1313,17 @@ run_managed() {
 		--log "$managed_child_log" --echo -- "$@"
 	)
 	if [[ "$managed_test_shell_exec" == "1" ]]; then
-		TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$managed_handoff_record" \
-		TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$managed_lease_path" \
-		TSURI_TITLE_GUARD_OWNER_LEASE_ID="$managed_lease_identity" \
-		sh -c 'exec "$@"' persist-title-exterior-runner-shell "${runner_args[@]}" &
+		if [[ -n "$managed_test_exec_gate" ]]; then
+			TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$managed_handoff_record" \
+			TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$managed_lease_path" \
+			TSURI_TITLE_GUARD_OWNER_LEASE_ID="$managed_lease_identity" \
+			sh -c 'gate="$1"; shift; while [ ! -f "$gate" ]; do sleep 0.01; done; exec "$@"' persist-title-exterior-runner-shell "$managed_test_exec_gate" "${runner_args[@]}" &
+		else
+			TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$managed_handoff_record" \
+			TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$managed_lease_path" \
+			TSURI_TITLE_GUARD_OWNER_LEASE_ID="$managed_lease_identity" \
+			sh -c 'exec "$@"' persist-title-exterior-runner-shell "${runner_args[@]}" &
+		fi
 	else
 		TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$managed_handoff_record" \
 		TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$managed_lease_path" \
@@ -1191,27 +1333,53 @@ run_managed() {
 	managed_child_pid=$!
 	if [[ -n "$managed_test_runner_pid_record" ]]; then
 		if ! write_owned_fixture_file "$managed_test_runner_pid_record" "$managed_child_pid"; then
-			managed_cleanup_required=1
-			managed_spawn_in_progress=0
-			if emergency_reap_managed_runner; then
-				clear_managed_child_state
-			else
-				echo "persist runner PID record write failure could not safely reap its direct child; preserving recovery state" >&2
-			fi
+			managed_spawn_failure_cleanup "persist runner PID record write failed during critical spawn reservation" || true
 			return 125
 		fi
 	fi
 	if ! reserve_managed_runner_identity "$managed_child_pid"; then
-		managed_cleanup_required=1
-		managed_spawn_in_progress=0
-		echo "persist runner identity could not be reserved with two stable start/PPID/PGID samples" >&2
-		if emergency_reap_managed_runner; then
-			clear_managed_child_state
-			managed_cleanup_required=0
-		else
-			echo "persist runner reservation failure could not safely reap its direct child" >&2
-		fi
+		managed_spawn_failure_cleanup "persist runner identity could not be reserved with two stable start/PPID/PGID samples" || true
 		return 125
+	fi
+	if [[ -n "$managed_test_runner_identity_record" ]]; then
+		write_owned_fixture_file "$managed_test_runner_identity_record" "$managed_child_pid|$managed_child_start|$managed_child_parent|$managed_child_group" || {
+			managed_spawn_failure_cleanup "persist runner identity record could not be recorded" || true
+			return 125
+		}
+	fi
+	if [[ -n "$managed_test_reservation_ack" ]]; then
+		write_owned_fixture_file "$managed_test_reservation_ack" "$managed_child_pid|$managed_child_start|$managed_child_parent|$managed_child_group|$managed_child_command" || {
+			managed_spawn_failure_cleanup "persist runner reservation ACK could not be recorded" || true
+			return 125
+		}
+	fi
+	if [[ -n "$managed_test_exec_gate" ]]; then
+		test_reserved_command="$managed_child_command"
+		create_owned_fixture_file "$managed_test_exec_gate" "release" || {
+			managed_spawn_failure_cleanup "persist runner exec gate could not be released" || true
+			return 125
+		}
+		test_exec_observed=0
+		for _exec_transition_attempt in $(seq 1 120); do
+			if managed_runner_live "$managed_child_pid"; then
+				test_current_command="$(process_command_identity "$managed_child_pid")"
+				if [[ -n "$test_current_command" && "$test_current_command" != "$test_reserved_command" && "$test_current_command" == *export_command_runner.py* ]]; then
+					if [[ -n "$managed_test_exec_observed" ]]; then
+						write_owned_fixture_file "$managed_test_exec_observed" "$test_reserved_command => $test_current_command" || {
+							managed_spawn_failure_cleanup "persist runner exec transition observation could not be recorded" || true
+							return 125
+						}
+					fi
+					test_exec_observed=1
+					break
+				fi
+			fi
+			sleep 0.05
+		done
+		if [[ "$test_exec_observed" != "1" ]]; then
+			managed_spawn_failure_cleanup "persist runner shell-to-exec transition was not observed after gate release" || true
+			return 125
+		fi
 	fi
 	managed_spawn_in_progress=0
 	managed_handoff_seen=0
@@ -1422,20 +1590,197 @@ PY
 if [[ "${1:-}" == "--outer-runner-identity-focus" && "$#" -eq 1 ]]; then
 	outer_identity_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_outer_runner_identity_focus.XXXXXX)"
 	validate_owned_fixture_root "$outer_identity_focus_root" || exit 125
+	focus_signal_recorded_identity() {
+		local identity_file="$1" pid start parent group current_start current_group state
+		[[ -s "$identity_file" ]] || return 0
+		IFS='|' read -r pid start parent group <"$identity_file"
+		[[ "$pid" =~ ^[0-9]+$ && -n "$start" && "$group" =~ ^[0-9]+$ ]] || return 1
+		kill -0 "$pid" 2>/dev/null || return 0
+		current_start="$(process_start_identity "$pid")"
+		current_group="$(process_group_id "$pid")"
+		if [[ -z "$current_start" || -z "$current_group" ]]; then
+			return 1
+		fi
+		# A live numeric PID with a different saved start/PGID is a reuse, not an
+		# owned survivor. Do not signal it and do not let it block root cleanup.
+		[[ "$current_start" == "$start" && "$current_group" == "$group" ]] || return 0
+		kill -TERM "$pid" 2>/dev/null || true
+		for _focus_term_attempt in $(seq 1 40); do
+			kill -0 "$pid" 2>/dev/null || return 0
+			state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+			[[ "$state" == Z* ]] && sleep 0.05 || sleep 0.05
+		done
+		if kill -0 "$pid" 2>/dev/null; then
+			current_start="$(process_start_identity "$pid")"
+			current_group="$(process_group_id "$pid")"
+			[[ -n "$current_start" && "$current_start" == "$start" && "$current_group" == "$group" ]] || return 1
+			kill -KILL "$pid" 2>/dev/null || true
+		fi
+		for _focus_kill_attempt in $(seq 1 120); do
+			kill -0 "$pid" 2>/dev/null || return 0
+			sleep 0.05
+		done
+		return 1
+	}
+	focus_cleanup_case_recorded_processes() {
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid
+		for role in holder target runner; do
+			pid_file="$case_dir/$role.pid"
+			identity_file="$case_dir/$role.identity"
+			if [[ -s "$pid_file" ]]; then
+				pid="$(<"$pid_file")"
+				[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+				if [[ -s "$identity_file" && "$(<"$identity_file")" != "pending" ]]; then
+					focus_signal_recorded_identity "$identity_file" || return 1
+				elif kill -0 "$pid" 2>/dev/null; then
+					# A live PID without a saved identity is never signalable. Preserve
+					# the exact owned root for diagnosis instead of guessing ownership.
+					return 1
+				fi
+			fi
+		done
+		return 0
+	}
+	focus_assert_case_processes_gone() {
+		local case_key="$1" case_dir="$outer_identity_focus_root/$1" role pid_file identity_file pid saved_start saved_group current_start current_group
+		for role in runner target holder; do
+			pid_file="$case_dir/$role.pid"
+			identity_file="$case_dir/$role.identity"
+			[[ -s "$pid_file" ]] || continue
+			pid="$(<"$pid_file")"
+			[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+			if kill -0 "$pid" 2>/dev/null; then
+				[[ -s "$identity_file" && "$(<"$identity_file")" != "pending" ]] || return 1
+				IFS='|' read -r _saved_pid saved_start _saved_parent saved_group <"$identity_file"
+				current_start="$(process_start_identity "$pid")"
+				current_group="$(process_group_id "$pid")"
+				[[ -n "$current_start" && -n "$current_group" ]] || return 1
+				[[ "$current_start" == "$saved_start" && "$current_group" == "$saved_group" ]] && return 1
+			fi
+		done
+	}
+	focus_write_case_trace() {
+		local case_key="$1" phase trace_path trace_value=""
+		trace_path="$outer_identity_focus_root/$case_key.parent.trace"
+		[[ -e "$trace_path" ]] || return 1
+		[[ -s "$trace_path" ]] && trace_value="$(<"$trace_path")$'\n'"
+		write_owned_fixture_file "$trace_path" "${trace_value}$(date +%s)|$phase"
+	}
+	focus_finish_case() {
+		local case_key="$1" case_status="$2" expected_status="$3"
+		if [[ "$case_status" == "$expected_status" ]] && focus_assert_case_processes_gone "$case_key"; then
+			return "$case_status"
+		fi
+		focus_cleanup_case_recorded_processes "$case_key" || return 125
+		focus_assert_case_processes_gone "$case_key" || return 125
+		[[ "$case_status" == "$expected_status" ]] && return "$case_status"
+		return 125
+	}
+	run_outer_identity_case_bounded() {
+		local case_name="$1" case_key case_record case_log expected_status
+		local case_pid case_start case_parent case_state current_start current_parent case_status=125 finish_status
+		case "$case_name" in
+			--outer-runner-identity-exec-case) case_key=exec; expected_status=143;;
+			--outer-runner-empty-snapshot-case) case_key=empty; expected_status=143;;
+			--outer-runner-reservation-failure-case) case_key=reservation; expected_status=0;;
+			*) return 125;;
+		esac
+		case_record="$outer_identity_focus_root/$case_key.wrapper.pid"
+		case_log="$outer_identity_focus_root/$case_key.log"
+		create_owned_fixture_file "$outer_identity_focus_root/$case_key.parent.trace" "start" || return 125
+		TSURI_TITLE_EXTERIOR_FOCUS_ROOT="$outer_identity_focus_root" bash "$0" "$case_name" >"$case_log" 2>&1 &
+		case_pid=$!
+		focus_write_case_trace "$case_key" "spawned:$case_pid" || return 125
+		create_owned_fixture_file "$case_record" "$case_pid" || {
+			wait "$case_pid" 2>/dev/null || true
+			return 125
+		}
+		case_start="$(process_start_identity "$case_pid")"
+		case_parent="$(process_parent_id "$case_pid")"
+		if [[ -z "$case_start" || "$case_parent" != "$$" ]]; then
+			focus_write_case_trace "$case_key" "wrapper-identity-failed" || true
+			wait "$case_pid" 2>/dev/null || true
+			return 125
+		fi
+		focus_write_case_trace "$case_key" "wrapper-identity:$case_start:$case_parent" || return 125
+		for _case_attempt in $(seq 1 240); do
+			if ! kill -0 "$case_pid" 2>/dev/null; then
+				wait "$case_pid" 2>/dev/null
+				case_status=$?
+				focus_write_case_trace "$case_key" "wrapper-gone:$case_status" || true
+				focus_finish_case "$case_key" "$case_status" "$expected_status"
+				finish_status=$?
+				focus_write_case_trace "$case_key" "finish:$finish_status" || true
+				return "$finish_status"
+			fi
+			case_state="$(ps -o stat= -p "$case_pid" 2>/dev/null | tr -d ' ' || true)"
+			if [[ "$case_state" == Z* ]]; then
+				wait "$case_pid" 2>/dev/null
+				case_status=$?
+				focus_write_case_trace "$case_key" "wrapper-zombie:$case_status" || true
+				focus_finish_case "$case_key" "$case_status" "$expected_status"
+				finish_status=$?
+				focus_write_case_trace "$case_key" "finish:$finish_status" || true
+				return "$finish_status"
+			fi
+			sleep 0.05
+		done
+		# Timeout cleanup first revalidates the shell case PID, then waits/reaps
+		# that known job. Its recorded runner/target/holder identities are cleaned
+		# separately below; a case wrapper alone is not an ownership boundary for
+		# those descendants.
+		focus_write_case_trace "$case_key" "case-timeout" || true
+		current_start="$(process_start_identity "$case_pid")"
+		current_parent="$(process_parent_id "$case_pid")"
+		if [[ "$current_start" == "$case_start" && "$current_parent" == "$$" ]]; then
+			kill -TERM "$case_pid" 2>/dev/null || true
+			for _case_term_attempt in $(seq 1 120); do
+				kill -0 "$case_pid" 2>/dev/null || break
+				case_state="$(ps -o stat= -p "$case_pid" 2>/dev/null | tr -d ' ' || true)"
+				[[ "$case_state" == Z* ]] && break
+				sleep 0.05
+			done
+			if kill -0 "$case_pid" 2>/dev/null; then
+				current_start="$(process_start_identity "$case_pid")"
+				current_parent="$(process_parent_id "$case_pid")"
+				if [[ "$current_start" == "$case_start" && "$current_parent" == "$$" ]]; then
+					kill -KILL "$case_pid" 2>/dev/null || true
+				fi
+			fi
+		fi
+		wait "$case_pid" 2>/dev/null || true
+		focus_write_case_trace "$case_key" "timeout-wrapper-reaped" || true
+		focus_cleanup_case_recorded_processes "$case_key" || return 125
+		focus_write_case_trace "$case_key" "timeout-recorded-cleanup" || true
+		focus_assert_case_processes_gone "$case_key" || return 125
+		return 125
+	}
+	focus_assert_outer_identity_residue_zero() {
+		local case_name handoff_record residue_path
+		for case_name in exec empty reservation; do
+			focus_assert_case_processes_gone "$case_name" || return 1
+			handoff_record="$outer_identity_focus_root/$case_name/handoff.root"
+			[[ -s "$handoff_record" ]] || return 1
+			[[ "$(<"$handoff_record")" != "pending" && ! -e "$(<"$handoff_record")" ]] || return 1
+		done
+		residue_path="$(find "$outer_identity_focus_root" -type f \( -name 'owner.lease' -o -name 'handoff.json' -o -name 'tsuri_title_exterior_visual_qa_persist_child.*' \) -print -quit)"
+		[[ -z "$residue_path" ]]
+	}
 	outer_identity_focus_status=0
 	set +e
-	TSURI_TITLE_EXTERIOR_FOCUS_ROOT="$outer_identity_focus_root" bash "$0" --outer-runner-identity-exec-case
+	run_outer_identity_case_bounded --outer-runner-identity-exec-case
 	outer_identity_exec_status=$?
-	TSURI_TITLE_EXTERIOR_FOCUS_ROOT="$outer_identity_focus_root" bash "$0" --outer-runner-empty-snapshot-case
+	run_outer_identity_case_bounded --outer-runner-empty-snapshot-case
 	outer_identity_empty_status=$?
-	TSURI_TITLE_EXTERIOR_FOCUS_ROOT="$outer_identity_focus_root" bash "$0" --outer-runner-reservation-failure-case
+	run_outer_identity_case_bounded --outer-runner-reservation-failure-case
 	outer_identity_reservation_status=$?
 	set -e
-	if [[ "$outer_identity_exec_status" != "0" || "$outer_identity_empty_status" != "143" || "$outer_identity_reservation_status" != "0" ]]; then
+	if [[ "$outer_identity_exec_status" != "143" || "$outer_identity_empty_status" != "143" || "$outer_identity_reservation_status" != "0" ]] || ! focus_assert_outer_identity_residue_zero; then
 		echo "outer runner identity focus failed: exec=$outer_identity_exec_status empty=$outer_identity_empty_status reservation=$outer_identity_reservation_status" >&2
+		echo "outer runner identity focus preserved owned root for diagnosis: $outer_identity_focus_root" >&2
 		outer_identity_focus_status=125
 	fi
-	if [[ -d "$outer_identity_focus_root" && ! -L "$outer_identity_focus_root" ]]; then
+	if [[ "$outer_identity_focus_status" == "0" && -d "$outer_identity_focus_root" && ! -L "$outer_identity_focus_root" ]]; then
 		find "$outer_identity_focus_root" -depth -delete
 	fi
 	[[ "$outer_identity_focus_status" == "0" ]] || exit "$outer_identity_focus_status"
@@ -1452,7 +1797,18 @@ if [[ "${1:-}" == "--outer-runner-identity-exec-case" && "$#" -eq 1 ]]; then
 	outer_identity_case_ready="$outer_identity_case_dir/ready"
 	outer_identity_case_pid="$outer_identity_case_dir/target.pid"
 	outer_identity_case_runner_pid="$outer_identity_case_dir/runner.pid"
+	outer_identity_case_reservation_ack="$outer_identity_case_dir/reservation.ack"
+	outer_identity_case_exec_gate="$outer_identity_case_dir/exec.gate"
+	outer_identity_case_exec_observed="$outer_identity_case_dir/exec.observed"
+	outer_identity_case_handoff_root="$outer_identity_case_dir/handoff.root"
+	outer_identity_case_runner_identity="$outer_identity_case_dir/runner.identity"
+	outer_identity_case_target_identity="$outer_identity_case_dir/target.identity"
 	create_owned_fixture_file "$outer_identity_case_runner_pid" "pending"
+	create_owned_fixture_file "$outer_identity_case_reservation_ack" "pending"
+	create_owned_fixture_file "$outer_identity_case_exec_observed" "pending"
+	create_owned_fixture_file "$outer_identity_case_handoff_root" "pending"
+	create_owned_fixture_file "$outer_identity_case_runner_identity" "pending"
+	create_owned_fixture_file "$outer_identity_case_target_identity" "pending"
 	cat >"$outer_identity_case_script" <<'PY'
 import os
 import pathlib
@@ -1468,14 +1824,28 @@ signal.signal(signal.SIGTERM, signal.SIG_IGN)
 time.sleep(30)
 PY
 	outer_identity_case_cleanup() {
-		local status="${1:-$?}" cleanup_status=0
+		local status="${1:-$?}" cleanup_status=0 ack_value observed_value handoff_root_value
 		trap - EXIT HUP INT TERM
 		set +e
+		if [[ -n "${outer_identity_case_killer:-}" ]]; then
+			wait "$outer_identity_case_killer" 2>/dev/null || true
+		fi
 		if [[ -n "$managed_child_pid" || -n "$managed_lease_path" ]]; then
 			terminate_managed_child
 			cleanup_status=$?
 		fi
 		[[ "$cleanup_status" == "0" ]] || status=125
+		ack_value="$(<"$outer_identity_case_reservation_ack")"
+		observed_value="$(<"$outer_identity_case_exec_observed")"
+		handoff_root_value="$(<"$outer_identity_case_handoff_root")"
+		[[ "$ack_value" == *persist-title-exterior-runner-shell* || "$ack_value" == *"sh -c"* ]] || status=125
+		[[ "$observed_value" == *export_command_runner.py* && "$observed_value" != "pending" ]] || status=125
+		[[ -n "$handoff_root_value" && ! -e "$handoff_root_value" ]] || status=125
+		if [[ -s "$outer_identity_case_pid" ]]; then
+			outer_identity_case_target_pid="$(<"$outer_identity_case_pid")"
+			kill -0 "$outer_identity_case_target_pid" 2>/dev/null && status=125
+		fi
+		[[ -z "$managed_child_pid" && -z "$managed_lease_path" ]] || status=125
 		exit "$status"
 	}
 	trap 'outer_identity_case_cleanup 129' HUP
@@ -1486,43 +1856,34 @@ PY
 		outer_identity_case_runner_value=""
 		for _outer_identity_attempt in $(seq 1 250); do
 			outer_identity_case_runner_value="$(<"$outer_identity_case_runner_pid")"
-			if [[ -s "$outer_identity_case_ready" && "$outer_identity_case_runner_value" =~ ^[0-9]+$ ]]; then
+			outer_identity_case_observed_value="$(<"$outer_identity_case_exec_observed")"
+			if [[ -s "$outer_identity_case_ready" && "$outer_identity_case_runner_value" =~ ^[0-9]+$ && "$outer_identity_case_observed_value" == *export_command_runner.py* ]]; then
 				break
 			fi
 			sleep 0.02
 		done
-		[[ -s "$outer_identity_case_ready" && "$outer_identity_case_runner_value" =~ ^[0-9]+$ ]] || exit 125
-		kill -TERM "$outer_identity_case_runner_value"
+		[[ -s "$outer_identity_case_ready" && "$outer_identity_case_runner_value" =~ ^[0-9]+$ && "$outer_identity_case_observed_value" == *export_command_runner.py* ]] || exit 125
+		record_owned_process_identity "$outer_identity_case_pid" "$outer_identity_case_target_identity" || exit 125
+		kill -TERM "$$"
 	) &
 	outer_identity_case_killer=$!
 	managed_test_shell_exec=1
 	managed_test_runner_pid_record="$outer_identity_case_runner_pid"
+	managed_test_runner_identity_record="$outer_identity_case_runner_identity"
+	managed_test_reservation_ack="$outer_identity_case_reservation_ack"
+	managed_test_exec_gate="$outer_identity_case_exec_gate"
+	managed_test_exec_observed="$outer_identity_case_exec_observed"
+	managed_test_handoff_root_record="$outer_identity_case_handoff_root"
 	set +e
 	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$outer_identity_case_dir" \
 	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=8 \
 	run_managed python3 "$outer_identity_case_script" "$outer_identity_case_ready" "$outer_identity_case_pid"
 	outer_identity_case_status=$?
 	set -e
-	wait "$outer_identity_case_killer" 2>/dev/null || outer_identity_case_status=125
-	[[ "$outer_identity_case_status" == "143" ]] || {
-		echo "outer runner shell->exec focus expected rc143, got $outer_identity_case_status" >&2
-		exit 125
-	}
-	[[ -s "$outer_identity_case_ready" && -s "$outer_identity_case_pid" ]] || {
-		echo "outer runner shell->exec focus did not reach the exec'd command" >&2
-		exit 125
-	}
-	outer_identity_case_target_pid="$(<"$outer_identity_case_pid")"
-	if kill -0 "$outer_identity_case_target_pid" 2>/dev/null; then
-		echo "outer runner shell->exec focus left a target process: $outer_identity_case_target_pid" >&2
-		exit 125
-	fi
-	[[ -z "$managed_child_pid" && -z "$managed_lease_path" ]] || {
-		echo "outer runner shell->exec focus retained managed state after reap" >&2
-		exit 125
-	}
-	trap - EXIT HUP INT TERM
-	exit 0
+	# The wrapper-side TERM trap owns terminate_managed_child; the case exits
+	# through that trap with the expected signal status after its assertions.
+	wait "$outer_identity_case_killer" 2>/dev/null || true
+	exit 125
 fi
 
 if [[ "${1:-}" == "--outer-runner-empty-snapshot-case" && "$#" -eq 1 ]]; then
@@ -1534,7 +1895,13 @@ if [[ "${1:-}" == "--outer-runner-empty-snapshot-case" && "$#" -eq 1 ]]; then
 	outer_empty_case_ready="$outer_empty_case_dir/ready"
 	outer_empty_case_pid="$outer_empty_case_dir/target.pid"
 	outer_empty_case_runner_pid="$outer_empty_case_dir/runner.pid"
+	outer_empty_case_handoff_root="$outer_empty_case_dir/handoff.root"
+	outer_empty_case_runner_identity="$outer_empty_case_dir/runner.identity"
+	outer_empty_case_target_identity="$outer_empty_case_dir/target.identity"
 	create_owned_fixture_file "$outer_empty_case_runner_pid" "pending"
+	create_owned_fixture_file "$outer_empty_case_handoff_root" "pending"
+	create_owned_fixture_file "$outer_empty_case_runner_identity" "pending"
+	create_owned_fixture_file "$outer_empty_case_target_identity" "pending"
 	cat >"$outer_empty_case_script" <<'PY'
 import os
 import pathlib
@@ -1548,7 +1915,7 @@ signal.signal(signal.SIGTERM, signal.SIG_IGN)
 time.sleep(30)
 PY
 	outer_empty_case_cleanup() {
-		local status="${1:-$?}" cleanup_status=0
+		local status="${1:-$?}" cleanup_status=0 handoff_root_value
 		trap - EXIT HUP INT TERM
 		set +e
 		if [[ -n "${outer_empty_case_killer:-}" ]]; then
@@ -1559,6 +1926,8 @@ PY
 			cleanup_status=$?
 		fi
 		[[ "$cleanup_status" == "0" ]] || status=125
+		handoff_root_value="$(<"$outer_empty_case_handoff_root")"
+		[[ -n "$handoff_root_value" && ! -e "$handoff_root_value" ]] || status=125
 		if [[ -s "$outer_empty_case_pid" ]]; then
 			outer_empty_case_target_pid="$(<"$outer_empty_case_pid")"
 			kill -0 "$outer_empty_case_target_pid" 2>/dev/null && status=125
@@ -1580,12 +1949,15 @@ PY
 			sleep 0.02
 		done
 		[[ -s "$outer_empty_case_ready" && "$outer_empty_case_runner_value" =~ ^[0-9]+$ ]] || exit 125
+		record_owned_process_identity "$outer_empty_case_pid" "$outer_empty_case_target_identity" || exit 125
 		kill -TERM "$$"
 	) &
 	outer_empty_case_killer=$!
 	managed_test_shell_exec=1
 	managed_test_empty_snapshot=1
 	managed_test_runner_pid_record="$outer_empty_case_runner_pid"
+	managed_test_runner_identity_record="$outer_empty_case_runner_identity"
+	managed_test_handoff_root_record="$outer_empty_case_handoff_root"
 	set +e
 	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$outer_empty_case_dir" \
 	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=8 \
@@ -1620,34 +1992,129 @@ if [[ "${1:-}" == "--outer-runner-reservation-failure-case" && "$#" -eq 1 ]]; th
 	outer_reservation_case_dir="$outer_reservation_case_root/reservation"
 	mkdir -m 700 "$outer_reservation_case_dir"
 	outer_reservation_case_runner_pid="$outer_reservation_case_dir/runner.pid"
+	outer_reservation_case_target_pid="$outer_reservation_case_dir/target.pid"
+	outer_reservation_case_holder_pid="$outer_reservation_case_dir/holder.pid"
+	outer_reservation_case_holder_ready="$outer_reservation_case_dir/holder.ready"
+	outer_reservation_case_ack="$outer_reservation_case_dir/reservation.ack"
+	outer_reservation_case_gate="$outer_reservation_case_dir/reservation.gate"
+	outer_reservation_case_handoff_root="$outer_reservation_case_dir/handoff.root"
+	outer_reservation_case_runner_identity="$outer_reservation_case_dir/runner.identity"
+	outer_reservation_case_target_identity="$outer_reservation_case_dir/target.identity"
+	outer_reservation_case_holder_identity="$outer_reservation_case_dir/holder.identity"
+	outer_reservation_case_runner_kill="$outer_reservation_case_dir/runner.kill"
+	outer_reservation_case_holder_kill="$outer_reservation_case_dir/holder.kill"
 	create_owned_fixture_file "$outer_reservation_case_runner_pid" ""
+	create_owned_fixture_file "$outer_reservation_case_ack" "pending"
+	create_owned_fixture_file "$outer_reservation_case_handoff_root" "pending"
+	create_owned_fixture_file "$outer_reservation_case_runner_identity" "pending"
+	create_owned_fixture_file "$outer_reservation_case_target_identity" "pending"
+	create_owned_fixture_file "$outer_reservation_case_holder_identity" "pending"
+	create_owned_fixture_file "$outer_reservation_case_runner_kill" "pending"
+	create_owned_fixture_file "$outer_reservation_case_holder_kill" "pending"
+	outer_reservation_case_script="$outer_reservation_case_dir/target.py"
+	cat >"$outer_reservation_case_script" <<'PY'
+import pathlib
+import signal
+import subprocess
+import sys
+import time
+
+target_pid_path = pathlib.Path(sys.argv[1])
+holder_pid_path = pathlib.Path(sys.argv[2])
+holder_ready_path = pathlib.Path(sys.argv[3])
+holder_code = (
+    "import pathlib,signal,sys,time,os; "
+    "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8'); "
+    "pathlib.Path(sys.argv[2]).write_text('ready', encoding='utf-8'); "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+)
+target_pid_path.write_text(str(__import__('os').getpid()), encoding='utf-8')
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+subprocess.Popen(
+    [sys.executable, "-c", holder_code, str(holder_pid_path), str(holder_ready_path)],
+    start_new_session=True,
+    close_fds=False,
+)
+deadline = time.monotonic() + 5
+while not holder_ready_path.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+if not holder_ready_path.exists():
+    raise SystemExit(125)
+time.sleep(30)
+PY
 	outer_reservation_case_cleanup() {
-		local status="${1:-$?}" cleanup_status=0
+		local status="${1:-$?}" cleanup_status=0 handoff_root_value
 		trap - EXIT HUP INT TERM
 		set +e
+		if [[ -n "${outer_reservation_case_killer:-}" ]]; then
+			wait "$outer_reservation_case_killer" 2>/dev/null || true
+		fi
 		if [[ -n "$managed_child_pid" || -n "$managed_lease_path" ]]; then
 			terminate_managed_child
 			cleanup_status=$?
 		fi
 		[[ "$cleanup_status" == "0" ]] || status=125
+		handoff_root_value="$(<"$outer_reservation_case_handoff_root")"
+		[[ -n "$handoff_root_value" && ! -e "$handoff_root_value" ]] || status=125
 		exit "$status"
 	}
-	trap 'outer_reservation_case_cleanup 129' HUP
-	trap 'outer_reservation_case_cleanup 130' INT
-	trap 'outer_reservation_case_cleanup 143' TERM
+	trap 'early_cleanup_persist 129' HUP
+	trap 'early_cleanup_persist 130' INT
+	trap 'early_cleanup_persist 143' TERM
 	trap outer_reservation_case_cleanup EXIT
+	(
+		for _reservation_focus_attempt in $(seq 1 120); do
+			[[ "$(<"$outer_reservation_case_ack")" == "critical-reservation-window" ]] && break
+			sleep 0.05
+		done
+		[[ "$(<"$outer_reservation_case_ack")" == "critical-reservation-window" ]] || exit 125
+		record_owned_process_identity "$outer_reservation_case_runner_pid" "$outer_reservation_case_runner_identity" || exit 125
+		record_owned_process_identity "$outer_reservation_case_target_pid" "$outer_reservation_case_target_identity" || exit 125
+		record_owned_process_identity "$outer_reservation_case_holder_pid" "$outer_reservation_case_holder_identity" || exit 125
+		kill -TERM "$$"
+		create_owned_fixture_file "$outer_reservation_case_gate" "release"
+	) &
+	outer_reservation_case_killer=$!
 	managed_test_force_reservation_failure=1
 	managed_test_runner_pid_record="$outer_reservation_case_runner_pid"
+	managed_test_reservation_failure_ack="$outer_reservation_case_ack"
+	managed_test_reservation_failure_gate="$outer_reservation_case_gate"
+	managed_test_reservation_holder_ready="$outer_reservation_case_holder_ready"
+	managed_test_runner_identity_record="$outer_reservation_case_runner_identity"
+	managed_test_emergency_runner_kill_record="$outer_reservation_case_runner_kill"
+	managed_test_emergency_holder_kill_record="$outer_reservation_case_holder_kill"
+	managed_test_emergency_runner_attempts=0
+	managed_test_emergency_holder_attempts=40
+	managed_test_handoff_root_record="$outer_reservation_case_handoff_root"
 	set +e
 	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$outer_reservation_case_dir" \
 	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=4 \
-	run_managed python3 -c 'import time; time.sleep(0.2)'
+	run_managed python3 "$outer_reservation_case_script" "$outer_reservation_case_target_pid" "$outer_reservation_case_holder_pid" "$outer_reservation_case_holder_ready"
 	outer_reservation_case_status=$?
 	set -e
+	wait "$outer_reservation_case_killer" 2>/dev/null || outer_reservation_case_status=125
 	[[ "$outer_reservation_case_status" == "125" ]] || {
-		echo "reservation failure focus expected rc125, got $outer_reservation_case_status" >&2
+		 echo "reservation failure focus expected rc125, got $outer_reservation_case_status" >&2
 		exit 125
 	}
+	[[ "$(<"$outer_reservation_case_runner_kill")" == *"$(<"$outer_reservation_case_runner_pid")"* ]] || {
+		echo "reservation failure focus did not exercise outer runner fallback KILL" >&2
+		exit 125
+	}
+	[[ "$(<"$outer_reservation_case_holder_kill")" == *"$(<"$outer_reservation_case_holder_pid")"* ]] || {
+		echo "reservation failure focus did not exercise lease holder KILL-only fallback" >&2
+		exit 125
+	}
+	for _reservation_gone_attempt in $(seq 1 40); do
+		kill -0 "$(<"$outer_reservation_case_target_pid")" 2>/dev/null || break
+		sleep 0.05
+	done
+	for _reservation_holder_gone_attempt in $(seq 1 40); do
+		kill -0 "$(<"$outer_reservation_case_holder_pid")" 2>/dev/null || break
+		sleep 0.05
+	done
+	! kill -0 "$(<"$outer_reservation_case_target_pid")" 2>/dev/null || exit 125
+	! kill -0 "$(<"$outer_reservation_case_holder_pid")" 2>/dev/null || exit 125
 	[[ -z "$managed_child_pid" && -z "$managed_lease_path" ]] || {
 		echo "reservation failure focus retained direct-child state" >&2
 		exit 125
@@ -1657,6 +2124,12 @@ if [[ "${1:-}" == "--outer-runner-reservation-failure-case" && "$#" -eq 1 ]]; th
 fi
 
 if [[ "${1:-}" == "--production-detached-focus" && "$#" -eq 1 ]]; then
+	# Keep the production detached self-test dispatch connected to the outer
+	# runner identity proof without expanding the normal persist path.
+	if ! bash "$0" --outer-runner-identity-focus; then
+		echo "production detached focus prerequisite outer-runner identity focus failed" >&2
+		exit 125
+	fi
 	production_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_detached_focus.XXXXXX)"
 	production_focus_script="$production_focus_root/double_fork.py"
 	production_focus_ready="$production_focus_root/ready"
