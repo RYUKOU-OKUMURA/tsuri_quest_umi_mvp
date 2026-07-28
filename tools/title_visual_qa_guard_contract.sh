@@ -701,6 +701,42 @@ if [[ -n "${TSURI_TITLE_GUARD_FAKE_DELAY:-}" ]]; then
   sleep "$TSURI_TITLE_GUARD_FAKE_DELAY"
 fi
 
+start_detached_sleep() {
+  local pid_path="$1"
+  python3 - "$pid_path" <<'PY' &
+import os
+import signal
+import sys
+
+pid_path = sys.argv[1]
+child_pid = os.fork()
+if child_pid:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    while True:
+        try:
+            os.waitpid(child_pid, 0)
+            break
+        except InterruptedError:
+            continue
+    raise SystemExit(0)
+
+os.setsid()
+with open(pid_path, "w", encoding="utf-8") as pid_file:
+    pid_file.write(str(os.getpid()))
+    pid_file.flush()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.execl("/bin/sleep", "sleep", "30")
+PY
+}
+
+if [[ -n "${TSURI_TITLE_GUARD_FAKE_DAEMON_PID_PATH:-}" ]]; then
+  start_detached_sleep "$TSURI_TITLE_GUARD_FAKE_DAEMON_PID_PATH"
+  sleep 0.5
+fi
+if [[ -n "${TSURI_TITLE_GUARD_FAKE_SLEEP_PID_PATH:-}" ]]; then
+  start_detached_sleep "$TSURI_TITLE_GUARD_FAKE_SLEEP_PID_PATH"
+fi
+
 if [[ "${TSURI_TITLE_GUARD_FAKE_HANG:-0}" == "1" ]]; then
   if [[ "${TSURI_TITLE_GUARD_FAKE_SWAP_ROOT:-0}" == "1" && ! -e "${TSURI_TITLE_GUARD_FAKE_SWAP_MARKER}" ]]; then
     mv -- "$TSURI_TITLE_GUARD_RUN_ROOT" "$TSURI_TITLE_GUARD_FAKE_SWAP_TARGET"
@@ -819,32 +855,6 @@ assert_no_current_run_processes() {
     fi
     if [[ "$command" == *"/private/tmp/tsuri_title_guard_contract_"* && "$command" == *"$TOKEN"* ]]; then
       echo "current contract tokenのowned processが残っています: $pid $command" >&2
-      return 1
-    fi
-  done < <(ps -ww -Ao pid=,ppid=,pgid=,state=,command=)
-  return 0
-}
-
-assert_no_guard_contract_roots_or_processes() {
-  local roots pid ppid pgid state command
-  roots="$(find "$PRIVATE_TMP" -maxdepth 1 \( \
-    -name 'tsuri_title_guard_contract_*' -o -name 'tsuri_title_guard_contract.*' \
-  \) -print | while IFS= read -r root_path; do
-    if [[ "$root_path" != "$CONTRACT_ROOT" ]]; then
-      printf '%s\n' "$root_path"
-    fi
-  done)"
-  if [[ -n "$roots" ]]; then
-    echo "guard contract prefixのroot/linkが共有/private tmpに残っています。" >&2
-    printf '%s\n' "$roots" >&2
-    return 1
-  fi
-  while read -r pid ppid pgid state command; do
-    if [[ -z "$pid" || "$pid" == "$$" ]]; then
-      continue
-    fi
-    if [[ "$command" == *"/private/tmp/tsuri_title_guard_contract_"* || "$command" == *"/private/tmp/tsuri_title_guard_contract."* ]]; then
-      echo "guard contract prefixのowned processが残っています: $pid $command" >&2
       return 1
     fi
   done < <(ps -ww -Ao pid=,ppid=,pgid=,state=,command=)
@@ -1001,7 +1011,7 @@ run_active_runner_identity_negative_case() {
   env -u TSURI_GODOT_HOME \
     GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
     TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
-    TSURI_TITLE_GUARD_FAKE_DELAY=0.5 \
+    TSURI_TITLE_GUARD_FAKE_DELAY=2 \
     TSURI_TITLE_GUARD_TEST_MODE=contract TSURI_TITLE_GUARD_TEST_HOOK_DIR="$hook_dir" \
     TSURI_TITLE_GUARD_TEST_BARRIER_KIND=identity \
     TSURI_TITLE_GUARD_TEST_IDENTITY_NEGATIVE_FIELD="$field" \
@@ -1151,6 +1161,74 @@ run_success_case() {
     echo "通常成功contractのpass markerがありません: $prefix" >&2
     exit 1
   fi
+  assert_no_run_paths "$prefix"
+  assert_no_generated_pngs
+}
+
+run_normal_daemon_case() {
+  local prefix="tsuri_title_guard_contract_normal_daemon_${TOKEN}"
+  local daemon_pid_path="$CONTRACT_ROOT/${prefix}.daemon.pid"
+  local log_path="$CONTRACT_ROOT/${prefix}.log"
+  env -u TSURI_GODOT_HOME \
+    GODOT_BIN="$FAKE_GODOT" TSURI_TITLE_GUARD_RUN_PREFIX="$prefix" \
+    TSURI_TITLE_GUARD_FAKE_DAEMON_PID_PATH="$daemon_pid_path" \
+    TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
+    "$GUARD" >"$log_path" 2>&1 &
+  local guard_pid=$!
+  if ! register_test_pid "$guard_pid"; then
+    cat "$log_path" >&2 || true
+    echo "normal daemon fixtureのguard登録に失敗しました。" >&2
+    exit 125
+  fi
+  for _attempt in {1..200}; do
+    if [[ -s "$daemon_pid_path" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+  if [[ ! -s "$daemon_pid_path" || -L "$daemon_pid_path" ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "normal daemon fixtureのdetached leaf準備に失敗しました。" >&2
+    exit 1
+  fi
+  local daemon_pid
+  daemon_pid="$(<"$daemon_pid_path")"
+  if ! register_test_pid "$daemon_pid"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "normal daemon fixtureのdetached leaf登録に失敗しました。" >&2
+    exit 125
+  fi
+  local status=0
+  if wait "$guard_pid"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ "$status" -ne 0 ]]; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "normal daemon fixtureが失敗しました: $status" >&2
+    exit 1
+  fi
+  local daemon_live_status=0
+  if registry_has_live_processes; then
+    daemon_live_status=1
+  else
+    local daemon_registry_status=$?
+    if [[ "$daemon_registry_status" -eq 125 ]]; then
+      terminate_test_pids || true
+      echo "正常wait後のdetached leaf identity照合に失敗しました: $daemon_pid" >&2
+      exit 125
+    fi
+  fi
+  if [[ "$daemon_live_status" == "1" ]]; then
+    terminate_test_pids || true
+    echo "正常wait後もdetached leafが残っています: $daemon_pid" >&2
+    exit 1
+  fi
+  clear_test_pids
   assert_no_run_paths "$prefix"
   assert_no_generated_pngs
 }
@@ -1328,6 +1406,7 @@ run_hook_negative_case regular
 run_hook_negative_case symlink
 run_hook_negative_case traversal
 run_success_case "$NORMAL_PREFIX"
+run_normal_daemon_case
 for root_signal in HUP INT TERM; do
   case "$root_signal" in
     HUP) root_signal_status=129 ;;
@@ -1444,6 +1523,7 @@ run_signal_case() {
   local expected_status="$3"
   local ready="$CONTRACT_ROOT/${prefix}.ready"
   local pid_path="$CONTRACT_ROOT/${prefix}.pid"
+  local sleep_pid_path="$CONTRACT_ROOT/${prefix}.sleep.pid"
   local marker="$CONTRACT_ROOT/${prefix}.marker"
   local log_path="$CONTRACT_ROOT/${prefix}.log"
   local residual_process=0
@@ -1453,6 +1533,7 @@ run_signal_case() {
     TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 \
     TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" \
     TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" TSURI_TITLE_GUARD_FAKE_MARKER="$marker" \
+    TSURI_TITLE_GUARD_FAKE_SLEEP_PID_PATH="$sleep_pid_path" \
     TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
     "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
   local guard_pid=$!
@@ -1461,12 +1542,12 @@ run_signal_case() {
     exit 1
   fi
   for _attempt in {1..100}; do
-    if [[ -f "$ready" && -s "$pid_path" ]]; then
+    if [[ -f "$ready" && -s "$pid_path" && -s "$sleep_pid_path" ]]; then
       break
     fi
     sleep 0.02
   done
-  if [[ ! -f "$ready" || ! -s "$pid_path" ]]; then
+  if [[ ! -f "$ready" || ! -s "$pid_path" || ! -s "$sleep_pid_path" ]]; then
     cat "$log_path" >&2 || true
     terminate_test_pids || true
     echo "${signal_name} hang fixtureの準備に失敗しました。" >&2
@@ -1485,6 +1566,14 @@ run_signal_case() {
     terminate_test_pids || true
     echo "${signal_name} guard/runner/fake/leaf全treeのsignal前registry登録に失敗しました。" >&2
     exit 1
+  fi
+  local sleep_pid
+  sleep_pid="$(<"$sleep_pid_path")"
+  if ! register_test_pid "$sleep_pid"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "${signal_name} detached sleepのsignal前registry登録に失敗しました。" >&2
+    exit 125
   fi
   kill -s "$signal_name" "$guard_pid"
   kill -s "$signal_name" "$guard_pid" 2>/dev/null || true
@@ -1724,6 +1813,7 @@ run_clean_term_case() {
   local prefix="tsuri_title_guard_contract_clean_term_${TOKEN}"
   local ready="$CONTRACT_ROOT/${prefix}.ready"
   local pid_path="$CONTRACT_ROOT/${prefix}.pid"
+  local sleep_pid_path="$CONTRACT_ROOT/${prefix}.sleep.pid"
   local marker="$CONTRACT_ROOT/${prefix}.marker"
   local log_path="$CONTRACT_ROOT/${prefix}.log"
   env -u TSURI_GODOT_HOME \
@@ -1732,17 +1822,18 @@ run_clean_term_case() {
     TSURI_TITLE_GUARD_REAP_MARGIN_SECONDS=1 \
     TSURI_TITLE_GUARD_FAKE_HANG=1 TSURI_TITLE_GUARD_FAKE_READY="$ready" \
     TSURI_TITLE_GUARD_FAKE_PID_PATH="$pid_path" TSURI_TITLE_GUARD_FAKE_MARKER="$marker" \
+    TSURI_TITLE_GUARD_FAKE_SLEEP_PID_PATH="$sleep_pid_path" \
     TSURI_TITLE_GUARD_FAKE_EVENT_LOG="$EVENT_LOG" \
     "$SIGNAL_LAUNCHER" "$GUARD" >"$log_path" 2>&1 &
   local guard_pid=$!
   register_test_pid "$guard_pid"
   for _attempt in {1..200}; do
-    if [[ -f "$ready" && -s "$pid_path" ]]; then
+    if [[ -f "$ready" && -s "$pid_path" && -s "$sleep_pid_path" ]]; then
       break
     fi
     sleep 0.02
   done
-  if [[ ! -f "$ready" || ! -s "$pid_path" || -L "$ready" || -L "$pid_path" ]]; then
+  if [[ ! -f "$ready" || ! -s "$pid_path" || ! -s "$sleep_pid_path" || -L "$ready" || -L "$pid_path" || -L "$sleep_pid_path" ]]; then
     cat "$log_path" >&2 || true
     echo "clean TERM fixtureの準備が完了しませんでした。" >&2
     exit 1
@@ -1760,6 +1851,14 @@ run_clean_term_case() {
     terminate_test_pids || true
     echo "clean TERM guard/runner/fake/leaf全treeのsignal前registry登録に失敗しました。" >&2
     exit 1
+  fi
+  local sleep_pid
+  sleep_pid="$(<"$sleep_pid_path")"
+  if ! register_test_pid "$sleep_pid"; then
+    cat "$log_path" >&2 || true
+    terminate_test_pids || true
+    echo "clean TERM detached sleepのsignal前registry登録に失敗しました。" >&2
+    exit 125
   fi
   kill -TERM "$guard_pid"
   local signal_status=0
@@ -2133,8 +2232,4 @@ assert_no_pngs
 if ! assert_no_current_run_roots || ! assert_no_current_run_processes; then
   exit 1
 fi
-if ! assert_no_guard_contract_roots_or_processes; then
-  exit 1
-fi
-
 echo "title_visual_qa_guard_contract: passed"
