@@ -59,6 +59,7 @@ trap 'exit 143' TERM
 printf '%s\n' old >"$source_path"
 printf '%s\n' before >"$target_path"
 printf '%s\n' gate >"$gate"
+printf '%s\n' gate >"$new_gate"
 
 export TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_DIR="$lock_dir"
 export TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1
