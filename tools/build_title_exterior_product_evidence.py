@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Build persistent icon shrink evidence and validate the real boot capture."""
+"""Build persistent icon shrink evidence and validate the real boot capture.
+
+Stable-directory checks cover cooperating helpers inside an owned, run-specific
+fixture root; arbitrary noncooperating same-UID final-syscall mutators are
+outside this contract boundary.
+"""
 
 from __future__ import annotations
 
@@ -151,6 +156,75 @@ def _assert_evidence_dir_identity(
         raise RuntimeError("product evidence output directory ancestor identity changed before or after publish") from error
 
 
+def _open_verified_boot_capture(
+    directory_fd: int,
+    boot_name: str,
+) -> tuple[int, os.stat_result]:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    boot_fd = -1
+    try:
+        boot_fd = os.open(
+            boot_name,
+            os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=directory_fd,
+        )
+        fd_stat = os.fstat(boot_fd)
+        path_stat = os.stat(boot_name, dir_fd=directory_fd, follow_symlinks=False)
+        fd_mode = stat.S_IMODE(fd_stat.st_mode)
+        if (
+            not stat.S_ISREG(fd_stat.st_mode)
+            or fd_stat.st_uid != os.getuid()
+            or fd_mode & 0o022
+            or not stat.S_ISREG(path_stat.st_mode)
+            or path_stat.st_uid != os.getuid()
+            or stat.S_IMODE(path_stat.st_mode) != fd_mode
+            or (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino)
+        ):
+            raise RuntimeError("boot capture FD/path identity or mode changed")
+        return boot_fd, fd_stat
+    except Exception:
+        if boot_fd >= 0:
+            os.close(boot_fd)
+        raise
+
+
+def _pause_before_boot_validation() -> tuple[Path, os.stat_result] | None:
+    marker_name = os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_BOOT_MARKER", "")
+    if not marker_name:
+        return None
+    marker = Path(os.path.abspath(marker_name))
+    gate = Path(os.path.abspath(os.environ.get("TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_BOOT_GATE", "")))
+    fixture_root_name = os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")
+    fixture_root = Path(os.path.abspath(fixture_root_name))
+    if (
+        not _is_owned_fixture_root(fixture_root)
+        or marker.parent != fixture_root
+        or gate.parent != fixture_root
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", marker.name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name)
+        or marker.exists()
+        or marker.is_symlink()
+        or not gate.is_file()
+        or gate.is_symlink()
+    ):
+        raise RuntimeError("product boot validation pause files are invalid")
+    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    marker_stat = marker.lstat()
+    try:
+        for _ in range(600):
+            if not gate.exists() and not gate.is_symlink():
+                return marker, marker_stat
+            time.sleep(0.05)
+        raise RuntimeError("product boot validation pause gate timed out")
+    except Exception:
+        try:
+            safe_remove_marker(marker, f"{marker_stat.st_dev}:{marker_stat.st_ino}", os.getuid(), b"")
+        except (OSError, LockBoundaryError):
+            pass
+        raise
+
+
 def _create_temp_in_dir(directory_fd: int) -> tuple[int, str]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     for _ in range(100):
@@ -266,6 +340,9 @@ def main() -> int:
     temp_fd, temp_basename = _create_temp_in_dir(evidence_dir_fd)
     preserve_temp = False
     barrier_info: tuple[Path, os.stat_result] | None = None
+    boot_barrier_info: tuple[Path, os.stat_result] | None = None
+    boot_fd = -1
+    boot_validated = False
     try:
         with os.fdopen(temp_fd, "wb") as temp_stream:
             temp_fd = -1
@@ -312,6 +389,29 @@ def main() -> int:
         if barrier_info is not None:
             safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")
             barrier_info = None
+        boot_barrier_info = _pause_before_boot_validation()
+        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
+        boot_fd, _boot_stat = _open_verified_boot_capture(
+            evidence_dir_fd,
+            "2026-07-27_u04_boot_splash_runtime.png",
+        )
+        try:
+            _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
+            with os.fdopen(os.dup(boot_fd), "rb") as boot_stream:
+                with Image.open(boot_stream) as opened_capture:
+                    capture = opened_capture.convert("RGB")
+            _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
+        finally:
+            os.close(boot_fd)
+            boot_fd = -1
+        if capture.size != (1280, 720):
+            raise AssertionError(f"boot splash capture must be 1280x720: {capture.size}")
+        expected = splash.resize((1280, 720), Image.Resampling.LANCZOS)
+        difference = _mean_difference(capture, expected)
+        if difference > 18.0:
+            raise AssertionError(f"boot splash capture does not match configured product splash: mean difference={difference:.2f}")
+        _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
+        boot_validated = True
         temp_basename = ""
     except LockBoundaryError as error:
         preserve_temp = True
@@ -325,6 +425,14 @@ def main() -> int:
                 safe_remove_marker(barrier_info[0], f"{barrier_info[1].st_dev}:{barrier_info[1].st_ino}", os.getuid(), b"")
             except (OSError, LockBoundaryError):
                 pass
+        if boot_barrier_info is not None:
+            safe_remove_marker(
+                boot_barrier_info[0],
+                f"{boot_barrier_info[1].st_dev}:{boot_barrier_info[1].st_ino}",
+                os.getuid(),
+                b"",
+            )
+            boot_barrier_info = None
         if temp_basename and not preserve_temp:
             try:
                 os.unlink(temp_basename, dir_fd=evidence_dir_fd)
@@ -332,19 +440,12 @@ def main() -> int:
                 pass
         if temp_fd >= 0:
             os.close(temp_fd)
+        if boot_fd >= 0:
+            os.close(boot_fd)
+        if boot_validated:
+            _assert_evidence_dir_identity(evidence_dir_fd, evidence_dir, evidence_dir_chain)
         os.close(evidence_dir_fd)
 
-    boot_capture = evidence_dir / "2026-07-27_u04_boot_splash_runtime.png"
-    if not boot_capture.is_file():
-        raise AssertionError(f"real boot splash capture missing: {boot_capture}")
-    with Image.open(boot_capture) as opened_capture:
-        capture = opened_capture.convert("RGB")
-    if capture.size != (1280, 720):
-        raise AssertionError(f"boot splash capture must be 1280x720: {capture.size}")
-    expected = splash.resize((1280, 720), Image.Resampling.LANCZOS)
-    difference = _mean_difference(capture, expected)
-    if difference > 18.0:
-        raise AssertionError(f"boot splash capture does not match configured product splash: mean difference={difference:.2f}")
     print("title_exterior_product_evidence: icon 128/64/32px shrink and real boot splash capture pass")
     print("title_exterior_product_evidence: source/product scales icon=0.8166x splash=1.1483x")
     return 0

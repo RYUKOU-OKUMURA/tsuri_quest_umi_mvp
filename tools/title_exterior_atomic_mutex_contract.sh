@@ -56,6 +56,80 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=product_boot_ancestor_swap$'; then
+    # Concern D: 協調helperが所有するrun固有fixture内で、product検証後のancestor差替えをfail-closedにする。
+    product_worktree="$fixture_root/product-worktree"
+    product_evidence="$product_worktree/fixture-evidence/title"
+    external_root="$fixture_root/external"
+    external_evidence="$external_root/title"
+    product_target="$product_evidence/2026-07-27_u04_product_icon_shrink.png"
+    boot_target="$product_evidence/2026-07-27_u04_boot_splash_runtime.png"
+    external_product="$external_evidence/2026-07-27_u04_product_icon_shrink.png"
+    external_boot="$external_evidence/2026-07-27_u04_boot_splash_runtime.png"
+    boot_marker="$fixture_root/product-before-boot.marker"
+    boot_gate="$fixture_root/product-before-boot.gate"
+    product_log="$fixture_root/product.log"
+    original_evidence="$fixture_root/original-evidence"
+
+    mkdir -p "$product_worktree/tools" "$product_worktree/assets/product" "$product_evidence" "$external_evidence"
+    cp "$ROOT/tools/build_title_exterior_product_evidence.py" "$product_worktree/tools/build_title_exterior_product_evidence.py"
+    cp "$ROOT/tools/title_exterior_atomic_publish.py" "$product_worktree/tools/title_exterior_atomic_publish.py"
+    cp "$ROOT/assets/product/tsuri_quest_product_icon.png" "$product_worktree/assets/product/tsuri_quest_product_icon.png"
+    cp "$ROOT/assets/product/tsuri_quest_product_splash.png" "$product_worktree/assets/product/tsuri_quest_product_splash.png"
+    cp "$ROOT/docs/qa/evidence/title/2026-07-27_u04_boot_splash_runtime.png" "$boot_target"
+    printf 'external-product-sentinel\n' > "$external_product"
+    printf 'external-boot-sentinel\n' > "$external_boot"
+    external_product_inode="$(stat -f '%d:%i' "$external_product")"
+    external_boot_inode="$(stat -f '%d:%i' "$external_boot")"
+    : > "$boot_gate"
+
+    set +e
+    TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE=1 \
+    TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT="$fixture_root" \
+    TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_BOOT_MARKER="$boot_marker" \
+    TSURI_TITLE_EXTERIOR_PRODUCT_BEFORE_BOOT_GATE="$boot_gate" \
+        python3 "$product_worktree/tools/build_title_exterior_product_evidence.py" "$product_evidence" > "$product_log" 2>&1 &
+    product_pid=$!
+    old_pid="$product_pid"
+    old_start="$(ps -o lstart= -p "$product_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+    old_group="$(ps -o pgid= -p "$product_pid" 2>/dev/null | tr -d ' ')"
+    old_parent="$(ps -o ppid= -p "$product_pid" 2>/dev/null | tr -d ' ')"
+    old_command="$(ps -o command= -p "$product_pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+    marker_seen=1
+    for _wait in $(seq 1 200); do
+        if [[ -f "$boot_marker" && ! -L "$boot_marker" ]]; then
+            marker_seen=0
+            break
+        fi
+        kill -0 "$product_pid" 2>/dev/null || break
+        sleep 0.02
+    done
+    if [[ "$marker_seen" != 0 ]]; then
+        wait "$product_pid"
+        product_status=$?
+        set -e
+        printf '%s\n' "$(<"$product_log")" >&2
+        exit "$product_status"
+    fi
+    mv "$product_worktree/fixture-evidence" "$original_evidence"
+    ln -s "$external_root" "$product_worktree/fixture-evidence"
+    unlink "$boot_gate"
+    product_status=0
+    wait "$product_pid" || product_status=$?
+    old_pid=""
+    set -e
+
+    [[ "$product_status" == 125 ]]
+    [[ "$(stat -f '%d:%i' "$external_product")" == "$external_product_inode" ]]
+    [[ "$(stat -f '%d:%i' "$external_boot")" == "$external_boot_inode" ]]
+    cmp -s <(printf 'external-product-sentinel\n') "$external_product"
+    cmp -s <(printf 'external-boot-sentinel\n') "$external_boot"
+    ! rg -q 'real boot splash capture pass' "$product_log"
+    ! kill -0 "$product_pid" 2>/dev/null
+    printf 'product-boot-ancestor-swap: rc=%s external-publish=0 mixed-product-boot=0 process=0\n' "$product_status"
+    exit 0
+fi
+
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=marker_quarantine_minimal$'; then
     # Focused Concern C contract for one cooperating helper-owned fixture root.
     python3 - "$ROOT/tools/title_exterior_atomic_publish.py" "$fixture_root" <<'PY'
