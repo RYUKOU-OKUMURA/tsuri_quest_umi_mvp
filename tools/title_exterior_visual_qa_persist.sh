@@ -20,9 +20,13 @@ managed_snapshot_ppids=()
 managed_snapshot_pgids=()
 managed_snapshot_starts=()
 managed_snapshot_commands=()
+managed_snapshot_lease_derived=()
 managed_child_log=""
 managed_handoff_record=""
 managed_handoff_root=""
+managed_lease_path=""
+managed_lease_identity=""
+managed_lease_holder_pids=""
 managed_direct_root_fixture=0
 PERSIST_RUNNER_TERM_GRACE_SECONDS=4
 PERSIST_RUNNER_CLEANUP_WAIT_ATTEMPTS=120
@@ -55,12 +59,26 @@ persist_tracked_paths+=(
 
 early_cleanup_persist() {
   local exit_status="${1:-$?}"
+  local process_cleanup_status=0
   trap - EXIT HUP INT TERM
+  if [[ -n "$managed_child_pid" || -n "$managed_lease_path" ]]; then
+    set +e
+    terminate_managed_child
+    process_cleanup_status=$?
+    set -e
+    if [[ "$process_cleanup_status" != "0" ]]; then
+      echo "persist early cleanup failed; preserving process recovery state" >&2
+      exit 125
+    fi
+  fi
   if [[ -n "$managed_child_log" && -e "$managed_child_log" && ! -L "$managed_child_log" ]]; then
     unlink "$managed_child_log"
   fi
   if [[ -n "$managed_handoff_record" && -e "$managed_handoff_record" && ! -L "$managed_handoff_record" ]]; then
     unlink "$managed_handoff_record"
+  fi
+  if [[ -n "$managed_lease_path" && -e "$managed_lease_path" && ! -L "$managed_lease_path" ]]; then
+    unlink "$managed_lease_path"
   fi
   if [[ -n "$managed_handoff_root" && -d "$managed_handoff_root" && ! -L "$managed_handoff_root" ]]; then
     find "$managed_handoff_root" -depth -delete
@@ -420,6 +438,58 @@ process_command_identity() {
 	ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true
 }
 
+create_managed_lease() {
+	local lease_path="$1"
+	managed_lease_identity="$(python3 - "$lease_path" <<'PY'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, flags, 0o600)
+try:
+    value = os.fstat(fd)
+    if value.st_uid != os.getuid() or not stat.S_ISREG(value.st_mode):
+        raise SystemExit(125)
+    print(f"{value.st_dev}:{value.st_ino}")
+finally:
+    os.close(fd)
+PY
+  )" || return 1
+  [[ "$managed_lease_identity" =~ ^[0-9]+:[0-9]+$ ]]
+}
+
+scan_managed_lease_holders() {
+	[[ -n "$managed_lease_path" && -n "$managed_lease_identity" ]] || return 125
+	python3 "$ROOT/tools/export_command_runner.py" lease-holders \
+		--path "$managed_lease_path" --identity "$managed_lease_identity"
+}
+
+managed_lease_holder_list_contains() {
+	local sought_pid="$1" holder
+	while IFS= read -r holder; do
+		[[ "$holder" == "$sought_pid" ]] && return 0
+	done <<<"$managed_lease_holder_pids"
+	return 1
+}
+
+collect_managed_lease_processes() {
+	local holder existing_index
+	managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 125
+	while IFS= read -r holder; do
+		[[ "$holder" =~ ^[0-9]+$ ]] || continue
+		[[ "$holder" == "$$" || "$holder" == "$managed_child_pid" ]] && continue
+		snapshot_managed_process "$holder"
+		existing_index="$(snapshot_index_for_pid "$holder" || true)"
+		if [[ ! "$existing_index" =~ ^[0-9]+$ ]]; then
+			kill -0 "$holder" 2>/dev/null || continue
+			return 125
+		fi
+		managed_snapshot_lease_derived[$existing_index]=1
+	done <<<"$managed_lease_holder_pids"
+}
+
 snapshot_managed_process() {
 	local pid="$1" parent group start command existing
 	[[ "$pid" =~ ^[0-9]+$ ]] || return 0
@@ -438,6 +508,7 @@ snapshot_managed_process() {
 	managed_snapshot_pgids+=("$group")
 	managed_snapshot_starts+=("$start")
 	managed_snapshot_commands+=("$command")
+	managed_snapshot_lease_derived+=("0")
 }
 
 collect_managed_descendants() {
@@ -448,6 +519,7 @@ collect_managed_descendants() {
 	managed_snapshot_pgids=()
 	managed_snapshot_starts=()
 	managed_snapshot_commands=()
+	managed_snapshot_lease_derived=()
 	[[ -n "$managed_child_pid" ]] || return 0
 	snapshot_managed_process "$managed_child_pid"
 	frontier=("$managed_child_pid")
@@ -608,9 +680,21 @@ snapshot_current_chain_is_owned() {
 	snapshot_current_chain_is_owned "$parent_index" "$((depth + 1))"
 }
 
+managed_lease_snapshot_is_owned() {
+	local index="$1" pid current_start
+	pid="${managed_snapshot_pids[$index]}"
+	managed_lease_holder_list_contains "$pid" || return 1
+	current_start="$(process_start_identity "$pid")"
+	[[ -n "$current_start" && "$current_start" == "${managed_snapshot_starts[$index]}" ]]
+}
+
 snapshot_process_identity_is_owned() {
 	local index="$1" pid current_parent expected_parent
 	pid="${managed_snapshot_pids[$index]}"
+	if [[ "${managed_snapshot_lease_derived[$index]:-0}" == "1" ]]; then
+		managed_lease_snapshot_is_owned "$index"
+		return
+	fi
 	snapshot_basic_identity_is_owned "$index" || return 1
 	current_parent="$(process_parent_id "$pid")"
 	expected_parent="${managed_snapshot_ppids[$index]}"
@@ -637,6 +721,9 @@ snapshot_process_identity_is_owned() {
 
 kill_verified_managed_processes() {
 	local index pid
+	if [[ -n "$managed_lease_path" ]]; then
+		managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 1
+	fi
 	# Descendants first; no PGID-wide fallback is permitted after the grace.
 	for ((index=${#managed_snapshot_pids[@]} - 1; index >= 0; index--)); do
 		pid="${managed_snapshot_pids[$index]}"
@@ -673,6 +760,9 @@ managed_process_identity_state() {
 # preserve recovery material rather than silently leaving an unknown process.
 managed_process_tree_state() {
 	local index identity_state saw_verified=1
+	if [[ -n "$managed_lease_path" ]]; then
+		managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 2
+	fi
 	for index in "${!managed_snapshot_pids[@]}"; do
 		if managed_process_identity_state "$index"; then
 			saw_verified=0
@@ -696,6 +786,9 @@ clear_managed_child_state() {
 	if [[ -n "$managed_handoff_record" && -e "$managed_handoff_record" && ! -L "$managed_handoff_record" ]]; then
 		unlink "$managed_handoff_record"
 	fi
+	if [[ -n "$managed_lease_path" && -e "$managed_lease_path" && ! -L "$managed_lease_path" ]]; then
+		unlink "$managed_lease_path"
+	fi
 	if [[ -n "$managed_handoff_root" && -d "$managed_handoff_root" && ! -L "$managed_handoff_root" ]]; then
 		find "$managed_handoff_root" -depth -delete
 	fi
@@ -709,9 +802,13 @@ clear_managed_child_state() {
 	managed_snapshot_pgids=()
 	managed_snapshot_starts=()
 	managed_snapshot_commands=()
+	managed_snapshot_lease_derived=()
 	managed_child_log=""
 	managed_handoff_record=""
 	managed_handoff_root=""
+	managed_lease_path=""
+	managed_lease_identity=""
+	managed_lease_holder_pids=""
 	managed_late_unverified=0
 	managed_late_unverified_pids=()
 }
@@ -747,13 +844,32 @@ managed_runner_live() {
 	[[ -n "$process_state" && "$process_state" != Z* ]]
 }
 
+signal_managed_lease_processes() {
+	local signum="$1" index pid
+	[[ -n "$managed_lease_path" ]] || return 0
+	managed_lease_holder_pids="$(scan_managed_lease_holders)" || return 1
+	for index in "${!managed_snapshot_pids[@]}"; do
+		[[ "${managed_snapshot_lease_derived[$index]:-0}" == "1" ]] || continue
+		pid="${managed_snapshot_pids[$index]}"
+		managed_lease_holder_list_contains "$pid" || continue
+		managed_lease_snapshot_is_owned "$index" || return 1
+		kill -"$signum" "$pid" 2>/dev/null || true
+	done
+}
+
 terminate_managed_child() {
 	local attempt state
+	if [[ -n "$managed_lease_path" ]]; then
+		collect_managed_lease_processes || {
+			echo "persist cleanup could not verify the run-owned lease holders" >&2
+			return 1
+		}
+	fi
 	if [[ "$managed_late_unverified" == "1" ]]; then
 		echo "persist cleanup retains recovery state for live same-PGID process with unverifiable ownership: ${managed_late_unverified_pids[*]}" >&2
 		return 1
 	fi
-	if [[ -z "$managed_child_pid" ]]; then
+	if [[ -z "$managed_child_pid" && "${#managed_snapshot_pids[@]}" -eq 0 ]]; then
 		if [[ "$managed_cleanup_required" == "1" ]]; then
 			echo "persist cleanup has an unresolved managed child setup failure; preserving recovery state" >&2
 			return 1
@@ -779,15 +895,21 @@ terminate_managed_child() {
 	if [[ "${TSURI_TITLE_EXTERIOR_TEST_FORCE_IDENTITY_MISMATCH:-0}" == "1" && "${#managed_snapshot_starts[@]}" -gt 0 ]]; then
 		managed_snapshot_starts[0]="forced-unverified-start-identity"
 	fi
-	if managed_process_identity_state 0; then
-		kill -TERM "$managed_child_pid" 2>/dev/null || true
-	else
-		state=$?
-		if [[ "$state" == "2" ]]; then
-			echo "persist cleanup found a live outer runner with an unverifiable identity; preserving recovery state" >&2
-			return 1
+	if [[ -n "$managed_child_pid" ]]; then
+		if managed_process_identity_state 0; then
+			kill -TERM "$managed_child_pid" 2>/dev/null || true
+		else
+			state=$?
+			if [[ "$state" == "2" ]]; then
+				echo "persist cleanup found a live outer runner with an unverifiable identity; preserving recovery state" >&2
+				return 1
+			fi
+			echo "persist cleanup skipped TERM for an unverified or already-exited outer runner" >&2
 		fi
-		echo "persist cleanup skipped TERM for an unverified or already-exited outer runner" >&2
+	fi
+	if ! signal_managed_lease_processes TERM; then
+		echo "persist cleanup refused TERM for an unverifiable lease holder" >&2
+		return 1
 	fi
 	# inner same-state/boot runners each have a 1s grace plus their KILL/reap
 	# window. The outer runner therefore gets 4s, and this wrapper waits 6s
@@ -811,7 +933,7 @@ terminate_managed_child() {
 		return 1
 	fi
 	kill_verified_managed_processes
-	if kill -0 "$managed_child_pid" 2>/dev/null; then
+	if [[ -n "$managed_child_pid" ]] && kill -0 "$managed_child_pid" 2>/dev/null; then
 		wait "$managed_child_pid" 2>/dev/null || true
 	fi
 	for attempt in $(seq 1 40); do
@@ -852,6 +974,12 @@ run_managed() {
 	managed_child_log="$(mktemp "$child_log_dir/tsuri_title_exterior_visual_qa_persist_child.XXXXXX")"
 	managed_handoff_root="$(mktemp -d /private/tmp/tsuri_title_persist_handoff.XXXXXX)"
 	managed_handoff_record="$managed_handoff_root/handoff.json"
+	managed_lease_path="$managed_handoff_root/owner.lease"
+	create_managed_lease "$managed_lease_path" || {
+		managed_cleanup_required=1
+		echo "persist runner run-owned lease could not be created" >&2
+		return 125
+	}
 	if [[ -n "${TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD:-}" ]]; then
 		append_owned_fixture_record "$TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD" "$managed_child_log" || {
 			managed_cleanup_required=1
@@ -860,6 +988,8 @@ run_managed() {
 	fi
 	managed_spawn_in_progress=1
 	TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$managed_handoff_record" \
+	TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$managed_lease_path" \
+	TSURI_TITLE_GUARD_OWNER_LEASE_ID="$managed_lease_identity" \
 	python3 "$ROOT/tools/export_command_runner.py" run \
 	    --timeout-seconds "${TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS:-1800}" \
 	    --term-grace-seconds "$PERSIST_RUNNER_TERM_GRACE_SECONDS" \
@@ -903,13 +1033,25 @@ import sys
 print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
 PY
 			)"
-			handoff_command="$(python3 - "$managed_handoff_record" command <<'PY'
+		handoff_command="$(python3 - "$managed_handoff_record" command <<'PY'
 import json
 import sys
 print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
 PY
 			)"
-			if [[ "$handoff_pid" =~ ^[0-9]+$ && "$handoff_pgid" =~ ^[0-9]+$ && "$handoff_ppid" == "$managed_child_pid" && "$(process_start_identity "$handoff_pid")" == "$handoff_start" && "$(process_group_id "$handoff_pid")" == "$handoff_pgid" && "$(process_parent_id "$handoff_pid")" == "$handoff_ppid" && "$(process_command_identity "$handoff_pid")" == "$handoff_command" ]]; then
+			handoff_lease="$(python3 - "$managed_handoff_record" lease <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
+PY
+			)"
+			handoff_lease_id="$(python3 - "$managed_handoff_record" lease_id <<'PY'
+import json
+import sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))
+PY
+			)"
+			if [[ "$handoff_pid" =~ ^[0-9]+$ && "$handoff_pgid" =~ ^[0-9]+$ && "$handoff_ppid" == "$managed_child_pid" && "$handoff_lease" == "$managed_lease_path" && "$handoff_lease_id" == "$managed_lease_identity" && "$(process_start_identity "$handoff_pid")" == "$handoff_start" && "$(process_group_id "$handoff_pid")" == "$handoff_pgid" && "$(process_parent_id "$handoff_pid")" == "$handoff_ppid" && "$(process_command_identity "$handoff_pid")" == "$handoff_command" ]]; then
 				snapshot_managed_process "$handoff_pid"
 				managed_handoff_seen=1
 				break
@@ -944,6 +1086,11 @@ PY
 	# preserves a late-cleanup diagnosis even when the runner exits rc125 and
 	# cannot be rediscovered after it reparents its children.
 	collect_managed_descendants
+	if ! collect_managed_lease_processes; then
+		child_status=125
+		managed_keep_state=1
+		echo "persist runner lease handshake could not be verified; retaining recovery state" >&2
+	fi
 	if wait "$managed_child_pid"; then
 	  child_status=0
 	else
@@ -952,6 +1099,11 @@ PY
 	# The runner may have exited and reparented a delayed/double-fork child.
 	# Re-discover by the saved process groups even when the runner PID is gone;
 	# a one-shot parent walk alone cannot provide this late-writer protection.
+	if ! collect_managed_lease_processes; then
+		child_status=125
+		managed_keep_state=1
+		echo "persist runner lease holder scan failed after wait; retaining recovery state" >&2
+	fi
 	if ! collect_managed_late_descendants; then
 		child_status=125
 		managed_keep_state=1
@@ -998,7 +1150,17 @@ PY
 		else
 			managed_snapshot_state=$?
 		fi
-		[[ "$managed_snapshot_state" == "1" ]] || managed_keep_state=1
+		if [[ "$managed_snapshot_state" == "0" ]]; then
+			child_status=125
+			managed_keep_state=1
+			if printf '%s\n' "${managed_snapshot_lease_derived[@]-}" | rg -q '^1$'; then
+				echo "persist runner detected a live lease-derived detached process after wait; retaining recovery state" >&2
+			else
+				echo "persist runner left a live owned process after wait; retaining recovery state" >&2
+			fi
+		elif [[ "$managed_snapshot_state" != "1" ]]; then
+			managed_keep_state=1
+		fi
 	fi
 	if [[ "$child_status" == "125" && "${#managed_snapshot_pids[@]}" -eq 0 ]]; then
 		managed_cleanup_required=1
@@ -1023,6 +1185,8 @@ PY
 		managed_snapshot_pgids=()
 		managed_snapshot_starts=()
 		managed_snapshot_commands=()
+		managed_snapshot_lease_derived=()
+		managed_snapshot_lease_derived=()
 		if [[ -n "$managed_child_log" && -e "$managed_child_log" ]]; then
 			unlink "$managed_child_log"
 		fi
@@ -1031,6 +1195,18 @@ PY
 			unlink "$managed_handoff_record"
 		fi
 		managed_handoff_record=""
+		if [[ -n "$managed_lease_path" && -e "$managed_lease_path" && ! -L "$managed_lease_path" ]]; then
+			unlink "$managed_lease_path"
+		fi
+		managed_lease_path=""
+		managed_lease_identity=""
+		managed_lease_holder_pids=""
+		if [[ -n "$managed_lease_path" && -e "$managed_lease_path" && ! -L "$managed_lease_path" ]]; then
+			unlink "$managed_lease_path"
+		fi
+		managed_lease_path=""
+		managed_lease_identity=""
+		managed_lease_holder_pids=""
 		if [[ -n "$managed_handoff_root" && -d "$managed_handoff_root" ]]; then
 			find "$managed_handoff_root" -depth -delete
 		fi
@@ -1041,6 +1217,84 @@ PY
 	fi
 	return "$child_status"
 }
+
+if [[ "${1:-}" == "--production-detached-focus" && "$#" -eq 1 ]]; then
+	production_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_detached_focus.XXXXXX)"
+	production_focus_script="$production_focus_root/double_fork.py"
+	production_focus_ready="$production_focus_root/ready"
+	production_focus_pid="$production_focus_root/pid"
+	production_focus_status=125
+	cat >"$production_focus_script" <<'PY'
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+ready_path = Path(sys.argv[1])
+pid_path = Path(sys.argv[2])
+if os.fork():
+    raise SystemExit(0)
+os.setsid()
+if os.fork():
+    os._exit(0)
+pid_path.write_text(str(os.getpid()), encoding="utf-8")
+ready_path.write_text("ready", encoding="utf-8")
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+while True:
+    time.sleep(1.0)
+PY
+	cleanup_production_focus() {
+		local exit_status="$?" cleanup_status=0
+		trap - EXIT HUP INT TERM
+		set +e
+		if [[ -n "$managed_child_pid" || -n "$managed_lease_path" ]]; then
+			terminate_managed_child
+			cleanup_status=$?
+		fi
+		if [[ "$cleanup_status" != "0" ]]; then
+			exit_status=125
+			echo "production detached focus cleanup failed; preserving recovery state" >&2
+			exit "$exit_status"
+		fi
+		if [[ -d "$production_focus_root" && ! -L "$production_focus_root" ]]; then
+			find "$production_focus_root" -depth -delete
+		fi
+		exit "$exit_status"
+	}
+	trap cleanup_production_focus EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	set +e
+	TSURI_TITLE_EXTERIOR_CHILD_LOG_DIR="$production_focus_root" \
+	TSURI_TITLE_EXTERIOR_CHILD_TIMEOUT_SECONDS=5 \
+	TSURI_TITLE_EXTERIOR_CHILD_LOG_RECORD="$production_focus_root/child-log-record" \
+	run_managed python3 "$production_focus_script" "$production_focus_ready" "$production_focus_pid"
+	production_focus_status=$?
+	set -e
+	[[ -s "$production_focus_ready" && -s "$production_focus_pid" ]] || {
+		echo "production detached focus did not reach the PPID1 holder" >&2
+		exit 125
+	}
+	[[ "$production_focus_status" == "125" ]] || {
+		echo "production detached focus expected rc125, got $production_focus_status" >&2
+		exit 1
+	}
+	for _production_attempt in $(seq 1 100); do
+		production_focus_pid_value="$(<"$production_focus_pid")"
+		if ! kill -0 "$production_focus_pid_value" 2>/dev/null; then
+			break
+		fi
+		sleep 0.02
+	done
+	if kill -0 "$production_focus_pid_value" 2>/dev/null; then
+		echo "production detached focus left a live PID: $production_focus_pid_value" >&2
+		exit 125
+	fi
+	echo "title_exterior_visual_qa_persist: production detached lease path pass rc=$production_focus_status"
+	exit 0
+fi
 
 if [[ "${1:-}" == "--late-descendant-focus" && "$#" -eq 1 ]]; then
 	# Narrow test-only selector. It never enters evidence publish and uses only
