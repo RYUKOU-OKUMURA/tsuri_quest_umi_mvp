@@ -727,7 +727,7 @@ refresh_active_runner_descendants_once() {
 }
 
 terminate_active_runner_descendants() {
-  local index process_id process_group attempt remaining=0
+  local index process_id process_group attempt remaining=0 lease_status=0 process_liveness=""
   if ! discover_all_active_runner_descendants; then
     echo "registered descendantの安定snapshotまたはidentity照合に失敗しました。" >&2
     return 125
@@ -735,7 +735,6 @@ terminate_active_runner_descendants() {
   for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
     process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
     if kill -0 "$process_id" 2>/dev/null; then
-      local process_liveness
       process_liveness="$(process_liveness_state "$process_id")"
       if [[ "$process_liveness" == "unknown" ]]; then
         echo "runner descendantのlivenessがunknownのためsignalを拒否しました: $process_id" >&2
@@ -744,8 +743,19 @@ terminate_active_runner_descendants() {
       if [[ "$process_liveness" == "gone" || "$process_liveness" == "zombie" ]]; then
         continue
       fi
-      if [[ "${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]:-0}" == "1" ]] && ! verify_owned_lease_process "$process_id"; then
-        return 125
+      if [[ "${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]:-0}" == "1" ]]; then
+        lease_status=0
+        verify_owned_lease_process "$process_id" || lease_status=$?
+        case "$lease_status" in
+          0) ;;
+          1)
+            echo "lease-derived descendantがsignal前にleaseを失ったためsignalを拒否しました: $process_id" >&2
+            return 125
+            ;;
+          *)
+            return 125
+            ;;
+        esac
       fi
       if ! active_runner_descendant_matches "$index"; then
         echo "runner descendantのstart identity/command/PPID/PGID照合に失敗したためsignalを拒否しました: $process_id" >&2
@@ -767,7 +777,6 @@ terminate_active_runner_descendants() {
     for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
       process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
       if kill -0 "$process_id" 2>/dev/null; then
-        local process_liveness
         process_liveness="$(process_liveness_state "$process_id")"
         if [[ "$process_liveness" == "unknown" ]]; then
           echo "runner descendant cleanup中のlivenessがunknownのためsignalを拒否しました: $process_id" >&2
@@ -792,8 +801,23 @@ terminate_active_runner_descendants() {
   for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
     process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
     if kill -0 "$process_id" 2>/dev/null; then
-      if [[ "${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]:-0}" == "1" ]] && ! verify_owned_lease_process "$process_id"; then
-        return 125
+      if [[ "${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]:-0}" == "1" ]]; then
+        lease_status=0
+        verify_owned_lease_process "$process_id" || lease_status=$?
+        case "$lease_status" in
+          0) ;;
+          1)
+            process_liveness="$(process_liveness_state "$process_id")"
+            if [[ "$process_liveness" == "gone" || "$process_liveness" == "zombie" ]]; then
+              continue
+            fi
+            echo "lease-derived descendantのKILL前にleaseが失われたためsignalを拒否しました: $process_id" >&2
+            return 125
+            ;;
+          *)
+            return 125
+            ;;
+        esac
       fi
       if ! active_runner_descendant_matches "$index"; then
         echo "runner descendantのKILL前identity照合に失敗しました: $process_id" >&2
@@ -815,7 +839,6 @@ terminate_active_runner_descendants() {
     for index in "${!ACTIVE_RUNNER_DESCENDANT_PIDS[@]}"; do
       process_id="${ACTIVE_RUNNER_DESCENDANT_PIDS[$index]}"
       if kill -0 "$process_id" 2>/dev/null; then
-        local process_liveness
         process_liveness="$(process_liveness_state "$process_id")"
         if [[ "$process_liveness" == "unknown" ]]; then
           echo "runner descendant KILL後のlivenessがunknownのためcleanupを拒否しました: $process_id" >&2
@@ -903,38 +926,118 @@ import subprocess
 import sys
 
 pid, path, identity = sys.argv[1:]
+def candidate_churn():
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        raise SystemExit(1)
+    except PermissionError:
+        raise SystemExit(125)
+    except OSError:
+        raise SystemExit(125)
+    raise SystemExit(1)
+
+def parse_records(stdout):
+    required = set("pufDitn")
+    records = []
+    current = None
+    for line in stdout.splitlines():
+        if not line or line[0] not in required:
+            raise ValueError("malformed lsof field")
+        key, value = line[0], line[1:]
+        if key == "p":
+            if current is not None:
+                records.append(current)
+            current = {"p": value}
+        elif current is None or key in current:
+            raise ValueError("malformed lsof record")
+        else:
+            current[key] = value
+    if current is not None:
+        records.append(current)
+    for record in records:
+        if set(record) != required:
+            raise ValueError("incomplete lsof record")
+    return records
+
 try:
     expected = tuple(int(part) for part in identity.split(":", 1))
     value = os.stat(path, follow_symlinks=False)
     if value.st_uid != os.getuid() or not stat.S_ISREG(value.st_mode) or (value.st_dev, value.st_ino) != expected:
-        raise SystemExit(1)
+        raise SystemExit(125)
     if sys.platform.startswith("linux"):
         fd_path = f"/proc/{pid}/fd/9"
-        if os.readlink(fd_path) != path:
-            raise SystemExit(1)
-        fd_stat = os.stat(fd_path, follow_symlinks=True)
+        try:
+            fd_target = os.readlink(fd_path)
+        except FileNotFoundError:
+            candidate_churn()
+        except PermissionError:
+            raise SystemExit(125)
+        except OSError:
+            raise SystemExit(125)
+        if fd_target != path:
+            candidate_churn()
+        try:
+            fd_stat = os.stat(fd_path, follow_symlinks=True)
+        except FileNotFoundError:
+            candidate_churn()
+        except PermissionError:
+            raise SystemExit(125)
+        except OSError:
+            raise SystemExit(125)
         if fd_stat.st_uid != os.getuid() or not stat.S_ISREG(fd_stat.st_mode) or (fd_stat.st_dev, fd_stat.st_ino) != expected:
-            raise SystemExit(1)
+            candidate_churn()
     elif sys.platform == "darwin":
         result = subprocess.run(
             ["/usr/sbin/lsof", "-a", "-n", "-l", "-F", "pufDitn", "-p", pid, "-d", "9", path],
             check=False, capture_output=True, text=True, timeout=1.0,
         )
-        fields = {line[0]: line[1:] for line in result.stdout.splitlines() if line}
-        if result.returncode != 0 or fields.get("p") != pid or fields.get("u") != str(os.getuid()) or fields.get("t") != "REG" or fields.get("f", "").rstrip("rwu") != "9" or fields.get("i") != str(expected[1]) or fields.get("n") != path:
-            raise SystemExit(1)
+        if result.stderr.strip() or result.returncode not in (0, 1):
+            raise SystemExit(125)
+        records = parse_records(result.stdout)
+        if not records:
+            candidate_churn()
+        if any(record.get("p") != pid for record in records):
+            raise ValueError("unexpected lsof pid")
+        if len(records) != 1:
+            raise ValueError("ambiguous lsof holder")
+        fields = records[0]
+        device = fields["D"]
+        expected_device = str(expected[0])
+        if not (fields["u"] == str(os.getuid()) and fields["t"] == "REG" and
+                fields["f"].rstrip("rwu") == "9" and fields["i"] == str(expected[1]) and
+                fields["n"] == path and device in (expected_device, hex(expected[0]))):
+            candidate_churn()
     else:
-        raise SystemExit(1)
+        raise SystemExit(125)
 except (OSError, ValueError, subprocess.SubprocessError):
-    raise SystemExit(1)
+    raise SystemExit(125)
 PY
+}
+
+remove_active_runner_descendant() {
+  local index="$1"
+  if [[ ! "$index" =~ ^[0-9]+$ || "$index" -ge "${#ACTIVE_RUNNER_DESCENDANT_PIDS[@]}" ]]; then
+    return 1
+  fi
+  unset "ACTIVE_RUNNER_DESCENDANT_PIDS[$index]"
+  unset "ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES[$index]"
+  unset "ACTIVE_RUNNER_DESCENDANT_COMMANDS[$index]"
+  unset "ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS[$index]"
+  unset "ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS[$index]"
+  unset "ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$index]"
+  ACTIVE_RUNNER_DESCENDANT_PIDS=("${ACTIVE_RUNNER_DESCENDANT_PIDS[@]}")
+  ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES=("${ACTIVE_RUNNER_DESCENDANT_START_IDENTITIES[@]}")
+  ACTIVE_RUNNER_DESCENDANT_COMMANDS=("${ACTIVE_RUNNER_DESCENDANT_COMMANDS[@]}")
+  ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS=("${ACTIVE_RUNNER_DESCENDANT_PARENT_PIDS[@]}")
+  ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS=("${ACTIVE_RUNNER_DESCENDANT_PROCESS_GROUPS[@]}")
+  ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED=("${ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[@]}")
+  return 0
 }
 
 discover_owned_lease_processes() {
   local owner_pids pid parent_pid existing_index
-  if [[ -n "$ACTIVE_RUNNER_PID" ]] && [[ "$(process_liveness_state "$ACTIVE_RUNNER_PID" 2>/dev/null || true)" != "live" ]]; then
-    return 0
-  fi
+  local verify_status=0
   if [[ -z "$OWNER_LEASE_PATH" || -L "$OWNER_LEASE_PATH" || ! -f "$OWNER_LEASE_PATH" || -z "$OWNER_LEASE_ID" || -z "$OWNER_CONTROL_LEASE_PATH" || -L "$OWNER_CONTROL_LEASE_PATH" || ! -f "$OWNER_CONTROL_LEASE_PATH" || -z "$OWNER_CONTROL_LEASE_ID" ]]; then
     return 125
   fi
@@ -1056,7 +1159,23 @@ PY
     if ! kill -0 "$pid" 2>/dev/null; then
       continue
     fi
-    if ! verify_owned_lease_process "$pid"; then return 125; fi
+    verify_status=0
+    verify_owned_lease_process "$pid" || verify_status=$?
+    case "$verify_status" in
+      0) ;;
+      1)
+        existing_index=""
+        if existing_index="$(active_runner_descendant_index "$pid" 2>/dev/null)"; then
+          if ! remove_active_runner_descendant "$existing_index"; then
+            return 125
+          fi
+        fi
+        continue
+        ;;
+      *)
+        return 125
+        ;;
+    esac
     if ! existing_index="$(active_runner_descendant_index "$pid")" || ! active_runner_descendant_matches "$existing_index"; then return 125; fi
     ACTIVE_RUNNER_DESCENDANT_LEASE_DERIVED[$existing_index]=1
   done <<<"$owner_pids"
