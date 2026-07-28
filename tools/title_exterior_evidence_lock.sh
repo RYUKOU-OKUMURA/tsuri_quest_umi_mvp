@@ -54,20 +54,25 @@ title_exterior_is_owned_fixture_worktree() {
 }
 
 title_exterior_create_durable_anchor_into() {
-	local destination="$1" anchor="$2" record="$3" uid supervisor_pid ready_path
+	local destination="$1" anchor="$2" record="$3" uid supervisor_pid ready_path ack_path ack_nonce ack_inode
 	local ready_inode supervisor_status wait_try
 	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
 	[[ -n "$anchor" && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
 	uid="$(id -u)" || return 125
 	ready_path="${anchor}.supervisor.$$.$RANDOM"
 	[[ ! -e "$ready_path" && ! -L "$ready_path" ]] || return 125
+	ack_path="${ready_path}.ack"
+	[[ ! -e "$ack_path" && ! -L "$ack_path" ]] || return 125
+	ack_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
+	[[ "$ack_nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
 	# Bash 3 on macOS has no coproc.  The background Python watchdog therefore
-	# exposes READY through a caller-selected O_EXCL sidecar and receives the
-	# caller ACK via SIGUSR1.  It holds both directory/anchor FDs until ACK;
-	# parent death before ACK removes only those exact held identities.
-	python3 - "$anchor" "$record" "$uid" "$$" "$ready_path" <<'PY' &
+	# exposes READY through a caller-selected O_EXCL sidecar and receives only a
+	# wake signal.  The caller-created nonce sidecar is the actual capability;
+	# raw SIGUSR1 from another process can never complete this transaction.
+	python3 - "$anchor" "$record" "$uid" "$$" "$ready_path" "$ack_path" 3< <(printf '%s\n' "$ack_nonce") <<'PY' &
 import errno
 import os
+import re
 import signal
 import stat
 import sys
@@ -79,11 +84,16 @@ expected = sys.argv[2]
 uid = int(sys.argv[3])
 caller_pid = int(sys.argv[4])
 ready_path = Path(sys.argv[5])
+ack_path = Path(sys.argv[6])
+ack_nonce = os.read(3, 128).decode("ascii").strip()
+os.close(3)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 nonblock = getattr(os, "O_NONBLOCK", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
-if anchor_path.parent != ready_path.parent:
+if (anchor_path.parent != ready_path.parent or ack_path.parent != anchor_path.parent
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", ack_path.name)
+        or not re.fullmatch(r"[0-9a-f]{32}", ack_nonce)):
     raise SystemExit(125)
 if not anchor_path.name or not ready_path.name:
     raise SystemExit(125)
@@ -91,6 +101,7 @@ if not anchor_path.name or not ready_path.name:
 parent_fd = -1
 anchor_fd = -1
 ready_fd = -1
+ack_fd = -1
 acknowledged = False
 aborted = False
 
@@ -133,6 +144,18 @@ def exact_remove(fd, name, expected_identity, expected_content):
     except (FileNotFoundError, OSError):
         return False
 
+def remove_named_exact(name, expected_content):
+    fd = -1
+    try:
+        fd = os.open(name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+        value = os.fstat(fd)
+        return exact_remove(fd, name, identity(value), expected_content)
+    except (FileNotFoundError, OSError):
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
 try:
     parent_fd = os.open(anchor_path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
     anchor_fd = os.open(anchor_path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
@@ -157,12 +180,22 @@ try:
         raise SystemExit(125)
     os.fsync(ready_fd)
     os.fsync(parent_fd)
+    ack_payload = f"ACK\t{ack_nonce}\t{anchor_identity[0]}:{anchor_identity[1]}"
     while True:
         if os.getppid() != caller_pid or aborted:
             raise SystemExit(125)
         if acknowledged:
             if not exact_regular(anchor_fd, anchor_path.name, anchor_identity, expected):
                 raise SystemExit(125)
+            ack_fd = os.open(ack_path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+            ack_value = os.fstat(ack_fd)
+            ack_identity = identity(ack_value)
+            if not exact_regular(ack_fd, ack_path.name, ack_identity, ack_payload):
+                raise SystemExit(125)
+            if not exact_remove(ack_fd, ack_path.name, ack_identity, ack_payload):
+                raise SystemExit(125)
+            os.close(ack_fd)
+            ack_fd = -1
             if not exact_remove(ready_fd, ready_path.name, ready_identity, ready_payload.decode("ascii").rstrip("\n")):
                 raise SystemExit(125)
             os.close(ready_fd)
@@ -180,15 +213,19 @@ except SystemExit as exc:
             exact_remove(anchor_fd, anchor_path.name, locals().get("anchor_identity", (-1, -1)), expected)
         if ready_fd >= 0:
             exact_remove(ready_fd, ready_path.name, locals().get("ready_identity", (-1, -1)), locals().get("ready_payload", b"").decode("ascii").rstrip("\n"))
+        if parent_fd >= 0:
+            remove_named_exact(ack_path.name, locals().get("ack_payload", ""))
     raise
 except Exception:
     if anchor_fd >= 0:
         exact_remove(anchor_fd, anchor_path.name, locals().get("anchor_identity", (-1, -1)), expected)
     if ready_fd >= 0:
         exact_remove(ready_fd, ready_path.name, locals().get("ready_identity", (-1, -1)), locals().get("ready_payload", b"").decode("ascii").rstrip("\n"))
+    if parent_fd >= 0:
+        remove_named_exact(ack_path.name, locals().get("ack_payload", ""))
     raise SystemExit(125)
 finally:
-    for fd in (ready_fd, anchor_fd, parent_fd):
+    for fd in (ack_fd, ready_fd, anchor_fd, parent_fd):
         if fd >= 0:
             try:
                 os.close(fd)
@@ -201,32 +238,35 @@ PY
 		if [[ -e "$ready_path" || -L "$ready_path" ]]; then
 			if ! title_exterior_read_ready_inode_into ready_inode "$ready_path"; then
 				kill -TERM "$supervisor_pid" 2>/dev/null || true
-				wait "$supervisor_pid" 2>/dev/null || true
+				title_exterior_wait_bounded "$supervisor_pid"
 				return 125
 			fi
 			break
 		fi
 		if ! kill -0 "$supervisor_pid" 2>/dev/null; then
-			wait "$supervisor_pid" 2>/dev/null || true
+			title_exterior_wait_bounded "$supervisor_pid"
 			return 125
 		fi
 		sleep 0.01
 	done
 	if [[ ! "$ready_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
 		kill -TERM "$supervisor_pid" 2>/dev/null || true
-		wait "$supervisor_pid" 2>/dev/null || true
+		title_exterior_wait_bounded "$supervisor_pid"
 		return 125
 	fi
 	printf -v "$destination" '%s' "$ready_inode"
-	kill -USR1 "$supervisor_pid" 2>/dev/null || {
+	title_exterior_create_ack_sidecar_into ack_inode "$ack_path" "$ack_nonce" "$ready_inode" || {
 		kill -TERM "$supervisor_pid" 2>/dev/null || true
-		wait "$supervisor_pid" 2>/dev/null || true
+		title_exterior_wait_bounded "$supervisor_pid"
 		return 125
 	}
-	set +e
-	wait "$supervisor_pid"
-	supervisor_status=$?
-	set -e
+	kill -USR1 "$supervisor_pid" 2>/dev/null || {
+		kill -TERM "$supervisor_pid" 2>/dev/null || true
+		title_exterior_wait_bounded "$supervisor_pid"
+		return 125
+	}
+	title_exterior_wait_bounded "$supervisor_pid"
+	supervisor_status="$TITLE_EXTERIOR_WAIT_STATUS"
 	[[ "$supervisor_status" == "0" ]] || return 125
 }
 
@@ -268,6 +308,148 @@ finally:
     if fd >= 0:
         os.close(fd)
     os.close(parent_fd)
+PY
+)" || return 125
+	[[ "$output" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	printf -v "$destination" '%s' "$output"
+}
+
+TITLE_EXTERIOR_WAIT_STATUS=125
+title_exterior_wait_bounded() {
+	local pid="$1" wait_try process_state
+	TITLE_EXTERIOR_WAIT_STATUS=125
+	for wait_try in $(seq 1 250); do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			if wait "$pid" 2>/dev/null; then
+				TITLE_EXTERIOR_WAIT_STATUS=0
+			else
+				TITLE_EXTERIOR_WAIT_STATUS=$?
+			fi
+			return 0
+		fi
+		process_state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+		[[ "$process_state" == Z* ]] && {
+			if wait "$pid" 2>/dev/null; then
+				TITLE_EXTERIOR_WAIT_STATUS=0
+			else
+				TITLE_EXTERIOR_WAIT_STATUS=$?
+			fi
+			return 0
+		}
+		sleep 0.01
+	done
+	kill -TERM "$pid" 2>/dev/null || true
+	for wait_try in $(seq 1 100); do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			if wait "$pid" 2>/dev/null; then
+				TITLE_EXTERIOR_WAIT_STATUS=0
+			else
+				TITLE_EXTERIOR_WAIT_STATUS=$?
+			fi
+			return 0
+		fi
+		process_state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+		[[ "$process_state" == Z* ]] && {
+			if wait "$pid" 2>/dev/null; then
+				TITLE_EXTERIOR_WAIT_STATUS=0
+			else
+				TITLE_EXTERIOR_WAIT_STATUS=$?
+			fi
+			return 0
+		}
+		sleep 0.01
+	done
+	kill -KILL "$pid" 2>/dev/null || true
+	for wait_try in $(seq 1 100); do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			if wait "$pid" 2>/dev/null; then
+				TITLE_EXTERIOR_WAIT_STATUS=0
+			else
+				TITLE_EXTERIOR_WAIT_STATUS=$?
+			fi
+			return 0
+		fi
+		process_state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+		[[ "$process_state" == Z* ]] && {
+			if wait "$pid" 2>/dev/null; then
+				TITLE_EXTERIOR_WAIT_STATUS=0
+			else
+				TITLE_EXTERIOR_WAIT_STATUS=$?
+			fi
+			return 0
+		}
+		sleep 0.01
+	done
+	TITLE_EXTERIOR_WAIT_STATUS=125
+}
+
+title_exterior_create_ack_sidecar_into() {
+	local destination="$1" ack_path="$2" nonce="$3" binding_inode="$4" output ack_base
+	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
+	ack_base="$(basename "$ack_path")"
+	[[ "$ack_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 125
+	[[ "$nonce" =~ ^[0-9a-f]{32}$ && "$binding_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	[[ ! -e "$ack_path" && ! -L "$ack_path" ]] || return 125
+	output="$(python3 - "$ack_path" "$binding_inode" "$(id -u)" 3< <(printf '%s\n' "$nonce") <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+binding = sys.argv[2]
+uid = int(sys.argv[3])
+nonce = os.read(3, 128).decode("ascii").strip()
+os.close(3)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+if (not re.fullmatch(r"[A-Za-z0-9._-]+", path.name)
+        or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+        or not re.fullmatch(r"[0-9]+:[0-9]+", binding)):
+    raise SystemExit(125)
+parent_fd = -1
+fd = -1
+created = False
+payload = f"ACK\t{nonce}\t{binding}\n".encode("ascii")
+try:
+    parent_fd = os.open(path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+    fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec, 0o600, dir_fd=parent_fd)
+    created = True
+    written = 0
+    while written < len(payload):
+        written += os.write(fd, payload[written:])
+    os.fsync(fd)
+    value = os.fstat(fd)
+    path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(value.st_mode) or value.st_uid != uid
+            or stat.S_IMODE(value.st_mode) != 0o600 or value.st_nlink != 1
+            or (value.st_dev, value.st_ino) != (path_value.st_dev, path_value.st_ino)
+            or path_value.st_nlink != 1 or os.pread(fd, 4096, 0) != payload):
+        raise SystemExit(125)
+    os.fsync(parent_fd)
+    print(f"{value.st_dev}:{value.st_ino}")
+except BaseException:
+    if created and fd >= 0 and parent_fd >= 0:
+        try:
+            value = os.fstat(fd)
+            path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if ((value.st_dev, value.st_ino) == (path_value.st_dev, path_value.st_ino)
+                    and stat.S_ISREG(value.st_mode) and value.st_uid == uid
+                    and stat.S_IMODE(value.st_mode) == 0o600 and value.st_nlink == 1
+                    and path_value.st_nlink == 1 and os.pread(fd, 4096, 0) == payload):
+                os.unlink(path.name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+        except OSError:
+            pass
+    raise
+finally:
+    if fd >= 0:
+        os.close(fd)
+    if parent_fd >= 0:
+        os.close(parent_fd)
 PY
 )" || return 125
 	[[ "$output" =~ ^[0-9]+:[0-9]+$ ]] || return 125
