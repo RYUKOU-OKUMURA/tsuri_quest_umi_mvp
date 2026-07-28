@@ -56,6 +56,292 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=marker_quarantine_minimal$'; then
+    # Focused Concern C contract for one cooperating helper-owned fixture root.
+    python3 - "$ROOT/tools/title_exterior_atomic_publish.py" "$fixture_root" <<'PY'
+import errno
+import importlib.util
+import os
+import shutil
+import sys
+from pathlib import Path
+
+helper_path = Path(sys.argv[1]).resolve()
+fixture_root = Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("title_exterior_atomic_publish", helper_path)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+
+
+def create_marker(path: Path, content: bytes = b"") -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, content)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def marker_identity(path: Path) -> tuple[str, int, int, int]:
+    result = path.stat(follow_symlinks=False)
+    return (
+        f"{result.st_dev}:{result.st_ino}",
+        result.st_uid,
+        result.st_mode & 0o777,
+        result.st_size,
+    )
+
+
+def invoke(marker: Path) -> None:
+    result = marker.stat(follow_symlinks=False)
+    module.safe_remove_marker(
+        marker,
+        f"{result.st_dev}:{result.st_ino}",
+        os.getuid(),
+        b"",
+    )
+
+
+def quarantine_dirs(case_root: Path, marker: Path) -> list[Path]:
+    return sorted(case_root.glob(f".{marker.name}.owned.*"))
+
+
+def run_normal() -> None:
+    case_root = fixture_root / "marker-normal"
+    case_root.mkdir()
+    marker = case_root / "marker"
+    unrelated = case_root / "unrelated"
+    create_marker(marker)
+    unrelated.write_bytes(b"unchanged\n")
+    invoke(marker)
+    assert not marker.exists() and not marker.is_symlink()
+    assert not quarantine_dirs(case_root, marker)
+    assert unrelated.read_bytes() == b"unchanged\n"
+    print("marker-normal: rc=0 marker=removed quarantine=residue0")
+    shutil.rmtree(case_root)
+
+
+def run_unlink_failure_restores() -> None:
+    case_root = fixture_root / "marker-unlink-failure"
+    case_root.mkdir()
+    marker = case_root / "marker"
+    unrelated = case_root / "unrelated"
+    create_marker(marker)
+    unrelated.write_bytes(b"unchanged\n")
+    expected = marker_identity(marker)
+    original_unlink = module._unlink_marker_entry
+
+    def fail_before_unlink(entry_dir_fd: int, entry_name: str) -> None:
+        raise OSError(errno.EIO, "injected before unlink")
+
+    module._unlink_marker_entry = fail_before_unlink
+    try:
+        try:
+            invoke(marker)
+        except module.LockBoundaryError:
+            rc = 125
+        else:
+            raise AssertionError("unlink failure unexpectedly succeeded")
+    finally:
+        module._unlink_marker_entry = original_unlink
+    assert rc == 125
+    assert marker_identity(marker) == expected
+    assert not quarantine_dirs(case_root, marker)
+    assert unrelated.read_bytes() == b"unchanged\n"
+    print("marker-unlink-failure: rc=125 marker=restored quarantine=residue0 unrelated=unchanged")
+    shutil.rmtree(case_root)
+
+
+def run_rmdir_failure_retains_empty_quarantine() -> None:
+    case_root = fixture_root / "marker-rmdir-failure"
+    case_root.mkdir()
+    marker = case_root / "marker"
+    unrelated = case_root / "unrelated"
+    create_marker(marker)
+    unrelated.write_bytes(b"unchanged\n")
+    original_rmdir = module._rmdir_marker_quarantine
+
+    def fail_rmdir(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.EIO, "injected after unlink")
+
+    module._rmdir_marker_quarantine = fail_rmdir
+    try:
+        try:
+            invoke(marker)
+        except module.LockBoundaryError:
+            rc = 125
+        else:
+            raise AssertionError("rmdir failure unexpectedly succeeded")
+    finally:
+        module._rmdir_marker_quarantine = original_rmdir
+    assert rc == 125
+    assert not marker.exists() and not marker.is_symlink()
+    retained = quarantine_dirs(case_root, marker)
+    assert len(retained) == 1 and not list(retained[0].iterdir())
+    assert unrelated.read_bytes() == b"unchanged\n"
+    print("marker-rmdir-failure: rc=125 marker=removed quarantine=empty-retained")
+    shutil.rmtree(case_root)
+
+
+def run_original_basename_occupied() -> None:
+    case_root = fixture_root / "marker-basename-occupied"
+    case_root.mkdir()
+    marker = case_root / "marker"
+    unrelated = case_root / "unrelated"
+    create_marker(marker)
+    unrelated.write_bytes(b"unchanged\n")
+    original_unlink = module._unlink_marker_entry
+
+    def occupy_then_fail(entry_dir_fd: int, entry_name: str) -> None:
+        create_marker(marker, b"replacement\n")
+        raise OSError(errno.EIO, "injected before unlink")
+
+    module._unlink_marker_entry = occupy_then_fail
+    try:
+        try:
+            invoke(marker)
+        except module.LockBoundaryError:
+            rc = 125
+        else:
+            raise AssertionError("occupied basename unexpectedly succeeded")
+    finally:
+        module._unlink_marker_entry = original_unlink
+    assert rc == 125
+    assert marker.read_bytes() == b"replacement\n"
+    retained = quarantine_dirs(case_root, marker)
+    assert len(retained) == 1
+    entries = list(retained[0].iterdir())
+    assert len(entries) == 1 and entries[0].read_bytes() == b""
+    assert unrelated.read_bytes() == b"unchanged\n"
+    print("marker-basename-occupied: rc=125 occupant=retained quarantine=retained")
+    shutil.rmtree(case_root)
+
+
+def run_quarantine_entry_swap(kind: str) -> None:
+    case_root = fixture_root / f"marker-entry-swap-{kind}"
+    case_root.mkdir()
+    marker = case_root / "marker"
+    unrelated = case_root / "unrelated"
+    attacker = case_root / f"attacker-{kind}"
+    create_marker(marker)
+    unrelated.write_bytes(b"unchanged\n")
+    original_rename = module._rename_noreplace
+    fired = False
+
+    def swap_after_capture(
+        source_name: str,
+        source_dir_fd: int,
+        target_name: str,
+        target_dir_fd: int,
+    ) -> None:
+        nonlocal fired
+        original_rename(source_name, source_dir_fd, target_name, target_dir_fd)
+        if not fired and source_name == marker.name and target_name.startswith("entry."):
+            fired = True
+            os.rename(
+                target_name,
+                attacker.name,
+                src_dir_fd=target_dir_fd,
+                dst_dir_fd=source_dir_fd,
+            )
+            if kind == "regular":
+                fd = os.open(
+                    target_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=target_dir_fd,
+                )
+                os.close(fd)
+            elif kind == "symlink":
+                os.symlink(unrelated.name, target_name, dir_fd=target_dir_fd)
+            elif kind == "hardlink":
+                payload = case_root / "hardlink-payload"
+                payload.write_bytes(b"replacement\n")
+                os.link(payload, target_name, dst_dir_fd=target_dir_fd, follow_symlinks=False)
+            else:
+                raise AssertionError(kind)
+
+    module._rename_noreplace = swap_after_capture
+    try:
+        try:
+            invoke(marker)
+        except (module.LockBoundaryError, OSError):
+            rc = 125
+        else:
+            raise AssertionError(f"{kind} quarantine swap unexpectedly succeeded")
+    finally:
+        module._rename_noreplace = original_rename
+    assert fired and rc == 125
+    assert not marker.exists() and not marker.is_symlink()
+    assert attacker.read_bytes() == b""
+    retained = quarantine_dirs(case_root, marker)
+    assert len(retained) == 1
+    replacement = next(retained[0].iterdir())
+    if kind == "symlink":
+        assert replacement.is_symlink()
+    else:
+        assert replacement.is_file() and not replacement.is_symlink()
+    assert unrelated.read_bytes() == b"unchanged\n"
+    print(f"marker-entry-swap-{kind}: rc=125 replacement=retained unrelated=unchanged")
+    shutil.rmtree(case_root)
+
+
+def run_quarantine_directory_swap() -> None:
+    case_root = fixture_root / "marker-quarantine-dir-swap"
+    case_root.mkdir()
+    marker = case_root / "marker"
+    unrelated = case_root / "unrelated"
+    create_marker(marker)
+    unrelated.write_bytes(b"unchanged\n")
+    original_open = module._open_marker_quarantine
+    fired = False
+
+    def swap_before_quarantine_open(parent_fd: int, quarantine_name: str, created_stat: os.stat_result) -> int:
+        nonlocal fired
+        if not fired:
+            fired = True
+            os.rename(
+                quarantine_name,
+                "attacker-quarantine",
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+            os.mkdir(quarantine_name, 0o700, dir_fd=parent_fd)
+        return original_open(parent_fd, quarantine_name, created_stat)
+
+    module._open_marker_quarantine = swap_before_quarantine_open
+    try:
+        try:
+            invoke(marker)
+        except module.LockBoundaryError:
+            rc = 125
+        else:
+            raise AssertionError("quarantine directory swap unexpectedly succeeded")
+    finally:
+        module._open_marker_quarantine = original_open
+    assert fired and rc == 125
+    assert marker.read_bytes() == b""
+    assert (case_root / "attacker-quarantine").is_dir()
+    retained = quarantine_dirs(case_root, marker)
+    assert len(retained) == 1 and retained[0].is_dir()
+    assert unrelated.read_bytes() == b"unchanged\n"
+    print("marker-quarantine-dir-swap: rc=125 replacement=retained marker=unchanged")
+    shutil.rmtree(case_root)
+
+
+run_normal()
+run_unlink_failure_restores()
+run_rmdir_failure_retains_empty_quarantine()
+run_original_basename_occupied()
+for replacement_kind in ("regular", "symlink", "hardlink"):
+    run_quarantine_entry_swap(replacement_kind)
+run_quarantine_directory_swap()
+print("marker_quarantine_minimal: pass")
+PY
+    exit 0
+fi
+
 if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=source_capture_minimal$'; then
     # Focused Concern B contract: only cooperating helpers share the mutex.
     python3 - "$ROOT/tools/title_exterior_atomic_publish.py" "$fixture_root" <<'PY'

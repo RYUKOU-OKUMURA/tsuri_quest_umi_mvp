@@ -860,301 +860,278 @@ def atomic_replace(
             os.close(source_fd)
 
 
+def _open_marker_quarantine(
+    parent_fd: int,
+    quarantine_name: str,
+    created_stat: os.stat_result,
+) -> int:
+    """Open and bind one newly-created 0700 quarantine directory."""
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if (
+        not stat.S_ISDIR(created_stat.st_mode)
+        or created_stat.st_uid != os.getuid()
+        or stat.S_IMODE(created_stat.st_mode) != 0o700
+    ):
+        raise LockBoundaryError("barrier marker quarantine creation is not an owned 0700 directory")
+    created_identity = (created_stat.st_dev, created_stat.st_ino)
+    quarantine_fd = -1
+    try:
+        quarantine_fd = os.open(
+            quarantine_name,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent_fd,
+        )
+        fd_stat = os.fstat(quarantine_fd)
+        path_stat = os.stat(quarantine_name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(fd_stat.st_mode)
+            or fd_stat.st_uid != os.getuid()
+            or stat.S_IMODE(fd_stat.st_mode) != 0o700
+            or (fd_stat.st_dev, fd_stat.st_ino) != created_identity
+            or (path_stat.st_dev, path_stat.st_ino) != created_identity
+        ):
+            raise LockBoundaryError("barrier marker quarantine directory identity changed")
+        return quarantine_fd
+    except Exception:
+        if quarantine_fd >= 0:
+            os.close(quarantine_fd)
+        raise
+
+
+def _unlink_marker_entry(entry_dir_fd: int, entry_name: str) -> None:
+    """Delete one already-bound marker entry through its held directory FD."""
+
+    os.unlink(entry_name, dir_fd=entry_dir_fd)
+
+
+def _rmdir_marker_quarantine(
+    parent_fd: int,
+    parent_path: Path,
+    parent_identity: tuple[int, int],
+    quarantine_fd: int,
+    quarantine_name: str,
+    quarantine_identity: tuple[int, int],
+) -> None:
+    """Remove a verified empty quarantine directory, or fail closed."""
+
+    current_parent = os.fstat(parent_fd)
+    parent_path_stat = os.stat(parent_path, follow_symlinks=False)
+    current_quarantine = os.fstat(quarantine_fd)
+    quarantine_path_stat = os.stat(
+        quarantine_name,
+        dir_fd=parent_fd,
+        follow_symlinks=False,
+    )
+    if (
+        not stat.S_ISDIR(current_parent.st_mode)
+        or current_parent.st_uid != os.getuid()
+        or (current_parent.st_dev, current_parent.st_ino) != parent_identity
+        or not stat.S_ISDIR(parent_path_stat.st_mode)
+        or (parent_path_stat.st_dev, parent_path_stat.st_ino) != parent_identity
+        or not stat.S_ISDIR(current_quarantine.st_mode)
+        or current_quarantine.st_uid != os.getuid()
+        or stat.S_IMODE(current_quarantine.st_mode) != 0o700
+        or (current_quarantine.st_dev, current_quarantine.st_ino) != quarantine_identity
+        or (quarantine_path_stat.st_dev, quarantine_path_stat.st_ino) != quarantine_identity
+    ):
+        raise LockBoundaryError("barrier marker parent or quarantine identity changed before rmdir")
+    os.rmdir(quarantine_name, dir_fd=parent_fd)
+
+
 def safe_remove_marker(
     marker: Path,
     expected_dev_inode: str,
     expected_uid: int,
     expected_content: bytes,
 ) -> None:
-    """Quarantine and remove only the exact marker inode/content."""
+    """Remove one marker for a cooperating helper in its run-owned fixture root.
+
+    A non-cooperating same-UID mutator racing the final POSIX syscall is outside
+    this contract; stale entries, symlinks, and cooperating helper conflicts
+    fail closed without deleting a replacement.
+    """
 
     parent = marker.parent
     name = marker.name
     if not name or "/" in name:
         raise LockBoundaryError("barrier marker must use a simple basename")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+    parent_fd = -1
+    marker_fd = -1
+    quarantine_fd = -1
+    entry_fd = -1
+    quarantine_created = False
+    moved = False
     quarantine_name = f".{name}.owned.{os.getpid()}.{secrets.token_hex(8)}"
     capture_name = f"entry.{os.getpid()}.{secrets.token_hex(8)}"
-    recovery_name = f".{name}.recovery.{os.getpid()}.{secrets.token_hex(8)}"
+    parent_identity: tuple[int, int] | None = None
+    quarantine_identity: tuple[int, int] | None = None
 
     def read_marker(fd: int) -> tuple[os.stat_result, bytes]:
         os.lseek(fd, 0, os.SEEK_SET)
-        result = os.fstat(fd)
+        entry_stat = os.fstat(fd)
         content = bytearray()
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
             content.extend(chunk)
-        return result, bytes(content)
+        return entry_stat, bytes(content)
 
-    def matches(result: os.stat_result, content: bytes) -> bool:
-        return (
-            f"{result.st_dev}:{result.st_ino}" == expected_dev_inode
-            and result.st_uid == expected_uid
-            and content == expected_content
-        )
-
-    def open_owned_entry(entry_dir_fd: int, entry_name: str) -> tuple[int, os.stat_result, bytes]:
-        entry_fd = os.open(entry_name, os.O_RDONLY | nofollow, dir_fd=entry_dir_fd)
-        try:
-            entry_stat, entry_content = read_marker(entry_fd)
-            path_stat = os.stat(entry_name, dir_fd=entry_dir_fd, follow_symlinks=False)
-            if (
-                (entry_stat.st_dev, entry_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
-                or not matches(entry_stat, entry_content)
-            ):
-                raise LockBoundaryError("barrier marker entry identity/content changed")
-            return entry_fd, entry_stat, entry_content
-        except Exception:
-            os.close(entry_fd)
-            raise
-
-    def verify_owned_entry(
-        entry_fd: int,
+    def validate_marker_entry(
+        fd: int,
         entry_dir_fd: int,
         entry_name: str,
-        expected_stat: os.stat_result,
-        expected_content: bytes,
-    ) -> None:
-        entry_stat, entry_content = read_marker(entry_fd)
+        expected_identity: tuple[int, int] | None,
+    ) -> tuple[os.stat_result, bytes]:
+        entry_stat, entry_content = read_marker(fd)
         path_stat = os.stat(entry_name, dir_fd=entry_dir_fd, follow_symlinks=False)
+        identity = (entry_stat.st_dev, entry_stat.st_ino)
         if (
-            (entry_stat.st_dev, entry_stat.st_ino) != (expected_stat.st_dev, expected_stat.st_ino)
-            or (path_stat.st_dev, path_stat.st_ino) != (expected_stat.st_dev, expected_stat.st_ino)
-            or not matches(entry_stat, entry_content)
+            not stat.S_ISREG(entry_stat.st_mode)
+            or entry_stat.st_uid != expected_uid
+            or stat.S_IMODE(entry_stat.st_mode) != 0o600
+            or (path_stat.st_dev, path_stat.st_ino) != identity
+            or (expected_identity is not None and identity != expected_identity)
+            or f"{entry_stat.st_dev}:{entry_stat.st_ino}" != expected_dev_inode
             or entry_content != expected_content
         ):
-            raise LockBoundaryError("barrier marker owned entry identity/content changed")
+            raise LockBoundaryError("barrier marker entry identity/mode/content changed")
+        return entry_stat, entry_content
 
-    def unlink_owned_entry(
-        entry_fd: int,
-        entry_dir_fd: int,
-        entry_name: str,
-        expected_stat: os.stat_result,
-        expected_content: bytes,
-    ) -> None:
-        verify_owned_entry(entry_fd, entry_dir_fd, entry_name, expected_stat, expected_content)
-        os.unlink(entry_name, dir_fd=entry_dir_fd)
-
-    def capture_entry(
-        source_dir_fd: int,
-        source_name: str,
-        target_dir_fd: int,
-        target_name: str,
-    ) -> tuple[int, os.stat_result, bytes]:
-        source_fd, source_stat, source_content = open_owned_entry(source_dir_fd, source_name)
-        try:
-            try:
-                os.stat(target_name, dir_fd=target_dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise LockBoundaryError("barrier marker single-use capture destination already exists")
-            _rename_noreplace(source_name, source_dir_fd, target_name, target_dir_fd)
-            return open_owned_entry(target_dir_fd, target_name)
-        finally:
-            os.close(source_fd)
-
-    def restore_quarantined_marker(parent_fd: int, quarantine_fd: int) -> None:
-        """Restore the moved inode without ever replacing the original name."""
-
-        source_fd = -1
-        restore_name = f"restore.{os.getpid()}.{secrets.token_hex(8)}"
-        try:
-            source_fd, source_stat, source_content = capture_entry(
-                quarantine_fd,
-                capture_name,
-                parent_fd,
-                restore_name,
-            )
-            try:
-                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise LockBoundaryError("barrier marker replacement occupied original name")
-            verify_owned_entry(source_fd, parent_fd, restore_name, source_stat, source_content)
-            _rename_noreplace(restore_name, parent_fd, name, parent_fd)
-            restored_fd, restored_stat, restored_content = open_owned_entry(parent_fd, name)
-            try:
-                if (
-                    (restored_stat.st_dev, restored_stat.st_ino) != (source_stat.st_dev, source_stat.st_ino)
-                    or restored_content != source_content
-                ):
-                    raise LockBoundaryError("barrier marker restoration identity/content changed")
-            finally:
-                os.close(restored_fd)
-        except (OSError, LockBoundaryError, UnicodeError) as error:
-            raise LockBoundaryError("barrier marker quarantine could not be proven restorable") from error
-        finally:
-            if source_fd >= 0:
-                os.close(source_fd)
-
-    def restore_recovery_marker(parent_fd: int) -> None:
-        """Restore the exact inode held by the post-quarantine recovery entry."""
-
-        recovery_fd = -1
-        restore_name = f"restore.{os.getpid()}.{secrets.token_hex(8)}"
-        try:
-            recovery_fd, recovery_stat, recovery_content = capture_entry(
-                parent_fd,
-                recovery_name,
-                parent_fd,
-                restore_name,
-            )
-            try:
-                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise LockBoundaryError("barrier marker replacement occupied original name")
-            verify_owned_entry(recovery_fd, parent_fd, restore_name, recovery_stat, recovery_content)
-            _rename_noreplace(restore_name, parent_fd, name, parent_fd)
-            restored_fd, restored_stat, restored_content = open_owned_entry(parent_fd, name)
-            try:
-                if (
-                    (restored_stat.st_dev, restored_stat.st_ino) != (recovery_stat.st_dev, recovery_stat.st_ino)
-                    or restored_content != recovery_content
-                ):
-                    raise LockBoundaryError("barrier marker recovery identity/content changed")
-            finally:
-                os.close(restored_fd)
-        except (OSError, LockBoundaryError, UnicodeError) as error:
-            raise LockBoundaryError("barrier marker recovery link could not be proven restorable") from error
-        finally:
-            if recovery_fd >= 0:
-                os.close(recovery_fd)
-
-    def retire_recovery_marker(parent_fd: int) -> None:
-        retire_dir_name = f".{name}.retire.{os.getpid()}.{secrets.token_hex(8)}"
-        retire_entry_name = f"entry.{os.getpid()}.{secrets.token_hex(8)}"
-        retire_dir_fd = -1
-        recovery_fd = -1
-        try:
-            os.mkdir(retire_dir_name, 0o700, dir_fd=parent_fd)
-            retire_dir_fd = os.open(
-                retire_dir_name,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow,
-                dir_fd=parent_fd,
-            )
-            recovery_fd, recovery_stat, recovery_content = capture_entry(
-                parent_fd,
-                recovery_name,
-                retire_dir_fd,
-                retire_entry_name,
-            )
-            unlink_owned_entry(
-                recovery_fd,
-                retire_dir_fd,
-                retire_entry_name,
-                recovery_stat,
-                recovery_content,
-            )
-            os.rmdir(retire_dir_name, dir_fd=parent_fd)
-        except (OSError, LockBoundaryError, UnicodeError) as error:
-            raise LockBoundaryError("barrier marker recovery capture could not be retired") from error
-        finally:
-            if recovery_fd >= 0:
-                os.close(recovery_fd)
-            if retire_dir_fd >= 0:
-                os.close(retire_dir_fd)
-    quarantine_fd = -1
-    quarantine_created = False
-    moved = False
-    recovery_created = False
     try:
-        os.mkdir(quarantine_name, 0o700, dir_fd=parent_fd)
-        quarantine_created = True
-        quarantine_fd = os.open(
-            quarantine_name,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow,
+        parent_fd = os.open(
+            parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_CLOEXEC", 0),
+        )
+        parent_stat = os.fstat(parent_fd)
+        parent_path_stat = os.stat(parent, follow_symlinks=False)
+        parent_identity = (parent_stat.st_dev, parent_stat.st_ino)
+        if (
+            not stat.S_ISDIR(parent_stat.st_mode)
+            or parent_stat.st_uid != os.getuid()
+            or not stat.S_ISDIR(parent_path_stat.st_mode)
+            or (parent_path_stat.st_dev, parent_path_stat.st_ino) != parent_identity
+        ):
+            raise LockBoundaryError("barrier marker parent directory identity changed")
+        marker_fd = os.open(
+            name,
+            os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
             dir_fd=parent_fd,
         )
+        marker_stat, marker_content = validate_marker_entry(marker_fd, parent_fd, name, None)
+        if f"{marker_stat.st_dev}:{marker_stat.st_ino}" != expected_dev_inode:
+            raise LockBoundaryError("barrier marker inode does not match saved identity")
+
         try:
-            capture_fd, capture_stat, capture_content = capture_entry(
-                parent_fd,
-                name,
-                quarantine_fd,
-                capture_name,
-            )
+            os.mkdir(quarantine_name, 0o700, dir_fd=parent_fd)
+            quarantine_created = True
+            created_stat = os.stat(quarantine_name, dir_fd=parent_fd, follow_symlinks=False)
+            quarantine_fd = _open_marker_quarantine(parent_fd, quarantine_name, created_stat)
+            quarantine_stat = os.fstat(quarantine_fd)
+            quarantine_identity = (quarantine_stat.st_dev, quarantine_stat.st_ino)
+            _rename_noreplace(name, parent_fd, capture_name, quarantine_fd)
             moved = True
+            entry_fd = os.open(
+                capture_name,
+                os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=quarantine_fd,
+            )
+            validate_marker_entry(entry_fd, quarantine_fd, capture_name, (marker_stat.st_dev, marker_stat.st_ino))
             try:
-                verify_owned_entry(capture_fd, quarantine_fd, capture_name, capture_stat, capture_content)
-                recovery_fd, recovery_stat, recovery_content = capture_entry(
+                validate_marker_entry(
+                    entry_fd,
                     quarantine_fd,
                     capture_name,
-                    parent_fd,
-                    recovery_name,
+                    (marker_stat.st_dev, marker_stat.st_ino),
                 )
-                recovery_created = True
-                os.close(recovery_fd)
-                if (
-                    (recovery_stat.st_dev, recovery_stat.st_ino) != (capture_stat.st_dev, capture_stat.st_ino)
-                    or recovery_content != capture_content
-                ):
-                    raise LockBoundaryError("barrier marker recovery identity/content changed")
-            except (OSError, LockBoundaryError, UnicodeError) as error:
+                _unlink_marker_entry(quarantine_fd, capture_name)
+            except (OSError, LockBoundaryError, UnicodeError) as unlink_error:
                 try:
-                    if recovery_created:
-                        restore_recovery_marker(parent_fd)
-                    else:
-                        restore_quarantined_marker(parent_fd, quarantine_fd)
-                except LockBoundaryError as restore_error:
+                    validate_marker_entry(
+                        entry_fd,
+                        quarantine_fd,
+                        capture_name,
+                        (marker_stat.st_dev, marker_stat.st_ino),
+                    )
+                except (OSError, LockBoundaryError, UnicodeError) as status_error:
                     raise LockBoundaryError(
-                        "barrier marker cleanup failed; quarantine retained for recovery"
-                    ) from restore_error
+                        "barrier marker unlink outcome is ambiguous; quarantine retained"
+                    ) from status_error
                 try:
-                    os.rmdir(quarantine_name, dir_fd=parent_fd)
-                except OSError as quarantine_error:
-                    raise LockBoundaryError(
-                        "barrier marker was restored but quarantine cleanup failed"
-                    ) from quarantine_error
-                raise LockBoundaryError(
-                    "barrier marker cleanup failed after quarantine; original marker restored"
-                ) from error
-            finally:
-                os.close(capture_fd)
-        finally:
-            if quarantine_fd >= 0:
-                os.close(quarantine_fd)
-            if quarantine_created and not moved:
-                try:
-                    os.rmdir(quarantine_name, dir_fd=parent_fd)
-                except OSError:
+                    os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
                     pass
-        try:
-            os.rmdir(quarantine_name, dir_fd=parent_fd)
-        except OSError as error:
-            try:
-                if recovery_created:
-                    restore_recovery_marker(parent_fd)
-            except LockBoundaryError as restore_error:
+                else:
+                    raise LockBoundaryError(
+                        "barrier marker unlink failed; replacement occupied original name"
+                    ) from unlink_error
+                try:
+                    _rename_noreplace(capture_name, quarantine_fd, name, parent_fd)
+                    restored_fd = os.open(
+                        name,
+                        os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=parent_fd,
+                    )
+                    try:
+                        validate_marker_entry(restored_fd, parent_fd, name, (marker_stat.st_dev, marker_stat.st_ino))
+                    finally:
+                        os.close(restored_fd)
+                    _rmdir_marker_quarantine(
+                        parent_fd,
+                        parent,
+                        parent_identity,
+                        quarantine_fd,
+                        quarantine_name,
+                        quarantine_identity,
+                    )
+                except (OSError, LockBoundaryError, UnicodeError) as restore_error:
+                    raise LockBoundaryError(
+                        "barrier marker unlink failed; quarantine retained"
+                    ) from restore_error
                 raise LockBoundaryError(
-                    "barrier marker quarantine retirement failed; recovery entry retained"
-                ) from restore_error
-            raise LockBoundaryError(
-                "barrier marker quarantine retirement failed; original marker restored"
-            ) from error
-        try:
-            retire_recovery_marker(parent_fd)
-        except (OSError, LockBoundaryError) as error:
+                    "barrier marker unlink failed; original marker restored"
+                ) from unlink_error
+            finally:
+                os.close(entry_fd)
+                entry_fd = -1
             try:
-                restore_recovery_marker(parent_fd)
-            except LockBoundaryError as restore_error:
+                _rmdir_marker_quarantine(
+                    parent_fd,
+                    parent,
+                    parent_identity,
+                    quarantine_fd,
+                    quarantine_name,
+                    quarantine_identity,
+                )
+            except (OSError, LockBoundaryError) as rmdir_error:
                 raise LockBoundaryError(
-                    "barrier marker recovery-entry cleanup failed; recovery entry retained"
-                ) from restore_error
-            raise LockBoundaryError(
-                "barrier marker recovery-entry cleanup failed; original marker restored"
-            ) from error
-    except (OSError, LockBoundaryError):
-        # Keep the quarantined inode for diagnosis. Never unlink a replacement
-        # now occupying the original name.
-        raise
+                    "barrier marker removed; quarantine directory retained"
+                ) from rmdir_error
+        except (OSError, LockBoundaryError, UnicodeError):
+            if quarantine_created and not moved and quarantine_fd >= 0:
+                try:
+                    _rmdir_marker_quarantine(
+                        parent_fd,
+                        parent,
+                        parent_identity,
+                        quarantine_fd,
+                        quarantine_name,
+                        quarantine_identity,
+                    )
+                except (OSError, LockBoundaryError):
+                    pass
+            raise
     finally:
-        os.close(parent_fd)
+        if entry_fd >= 0:
+            os.close(entry_fd)
+        if quarantine_fd >= 0:
+            os.close(quarantine_fd)
+        if marker_fd >= 0:
+            os.close(marker_fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
 
 
 def release_lock(
