@@ -1293,6 +1293,7 @@ if [[ "${1:-}" == "--same-session-close-fds-focus" && "$#" -eq 1 ]]; then
 	same_session_focus_root="$(mktemp -d /private/tmp/tsuri_title_persist_same_session_focus.XXXXXX)"
 	same_session_focus_script="$same_session_focus_root/close_fds_child.py"
 	same_session_focus_pid="$same_session_focus_root/pid"
+	same_session_focus_grandchild_pid="$same_session_focus_root/grandchild.pid"
 	same_session_focus_status=125
 	cat >"$same_session_focus_script" <<'PY'
 import os
@@ -1303,13 +1304,29 @@ import time
 from pathlib import Path
 
 pid_path = Path(sys.argv[1])
+grandchild_pid_path = pid_path.with_name("grandchild.pid")
+# This is the trusted stdio-inheriting daemon path. A daemon that deliberately
+# closes stdout/stderr is outside the secondary-lease contract.
+grandchild_code = (
+    "import signal,time; "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "time.sleep(30)"
+)
 child = subprocess.Popen(
     [
         sys.executable,
         "-c",
-        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+        (
+            "import pathlib,signal,subprocess,sys,time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "time.sleep(1); "
+            f"grandchild=subprocess.Popen([sys.executable,'-c',{grandchild_code!r}], close_fds=True); "
+            f"pathlib.Path({str(grandchild_pid_path)!r}).write_text(str(grandchild.pid), encoding='utf-8'); "
+            "time.sleep(30)"
+        ),
     ],
     close_fds=True,
+    start_new_session=True,
 )
 pid_path.write_text(str(child.pid), encoding="utf-8")
 time.sleep(2.5)
@@ -1347,7 +1364,12 @@ PY
 		echo "same-session close_fds focus did not publish child PID" >&2
 		exit 125
 	}
+	[[ -s "$same_session_focus_grandchild_pid" ]] || {
+		echo "same-session close_fds focus did not publish late grandchild PID" >&2
+		exit 125
+	}
 	same_session_focus_pid_value="$(<"$same_session_focus_pid")"
+	same_session_focus_grandchild_pid_value="$(<"$same_session_focus_grandchild_pid")"
 	[[ "$same_session_focus_status" == "125" ]] || {
 		echo "same-session close_fds focus expected rc125, got $same_session_focus_status" >&2
 		exit 1
@@ -1360,6 +1382,10 @@ PY
 	done
 	if kill -0 "$same_session_focus_pid_value" 2>/dev/null; then
 		echo "same-session close_fds focus left a live PID: $same_session_focus_pid_value" >&2
+		exit 125
+	fi
+	if kill -0 "$same_session_focus_grandchild_pid_value" 2>/dev/null; then
+		echo "same-session close_fds focus left a live late grandchild PID: $same_session_focus_grandchild_pid_value" >&2
 		exit 125
 	fi
 	echo "title_exterior_visual_qa_persist: same-session close_fds path pass rc=$same_session_focus_status"

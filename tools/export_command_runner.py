@@ -118,7 +118,7 @@ def _owner_lease_holder(pid: int) -> OwnerLeaseHolder | None:
     start_identity = _process_field(pid, "lstart")
     if start_identity:
         return OwnerLeaseHolder(pid=pid, start=start_identity)
-    if _candidate_churn(pid):
+    if _process_is_zombie(pid) or _candidate_churn(pid):
         return None
     raise OwnerLeaseError("owned lease holder start identity is unavailable")
 
@@ -135,8 +135,19 @@ def _parse_lsof_records(stdout: str) -> list[dict[str, str]]:
             if current is not None:
                 records.append(current)
             current = {"p": value}
-        elif current is None or key in current:
+        elif current is None:
             raise OwnerLeaseError("lsof returned an incomplete lease record")
+        elif key in current:
+            if key != "f":
+                raise OwnerLeaseError("lsof returned an incomplete lease record")
+            previous = current
+            records.append(previous)
+            current = {
+                shared_key: previous[shared_key]
+                for shared_key in ("p", "u")
+                if shared_key in previous
+            }
+            current["f"] = value
         else:
             current[key] = value
     if current is not None:
@@ -148,7 +159,11 @@ def _lsof_device_matches(raw_device: str, expected_device: int) -> bool:
     return raw_device in {str(expected_device), hex(expected_device)}
 
 
-def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> list[OwnerLeaseHolder]:
+def _scan_linux_fd_holders(
+    lease_path: str,
+    expected: tuple[int, int],
+    fd_numbers: tuple[int, ...],
+) -> list[OwnerLeaseHolder]:
     holders: list[OwnerLeaseHolder] = []
     for entry in sorted(os.listdir("/proc")):
         if not entry.isdigit():
@@ -164,32 +179,34 @@ def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
             uid_values = uid_line.split()[1:]
             if len(uid_values) < 2 or any(int(value) != os.getuid() for value in uid_values[:2]):
                 continue
-            fd_path = f"{process_root}/fd/{OWNER_LEASE_FD}"
-            try:
-                fd_target = os.readlink(fd_path)
-            except FileNotFoundError:
-                # A live process without FD 9 is simply not a holder. Only a
-                # disappearing /proc entry is scan churn; do not turn every
-                # ordinary close_fds process into rc125.
-                if _candidate_churn(pid):
+            for fd_number in fd_numbers:
+                fd_path = f"{process_root}/fd/{fd_number}"
+                try:
+                    fd_target = os.readlink(fd_path)
+                except FileNotFoundError:
+                    # A live process without this FD is simply not a holder.
+                    # Only a disappearing /proc entry is scan churn; do not
+                    # turn every ordinary close_fds process into rc125.
+                    if _candidate_churn(pid):
+                        continue
                     continue
-                continue
-            if fd_target != lease_path:
-                continue
-            fd_stat = os.stat(fd_path, follow_symlinks=True)
-            if (
-                fd_stat.st_uid != os.getuid()
-                or not stat.S_ISREG(fd_stat.st_mode)
-                or (fd_stat.st_dev, fd_stat.st_ino) != expected
-            ):
-                raise OwnerLeaseError("Linux lease fd owner/type/identity is invalid")
-            stat_text = Path(process_root, "stat").read_text(encoding="utf-8")
-            state = stat_text.split(") ", 1)[1].split()[0]
-            if state == "Z":
-                continue
-            holder = _owner_lease_holder(pid)
-            if holder is not None:
-                holders.append(holder)
+                if fd_target != lease_path:
+                    continue
+                fd_stat = os.stat(fd_path, follow_symlinks=True)
+                if (
+                    fd_stat.st_uid != os.getuid()
+                    or not stat.S_ISREG(fd_stat.st_mode)
+                    or (fd_stat.st_dev, fd_stat.st_ino) != expected
+                ):
+                    raise OwnerLeaseError("Linux lease fd owner/type/identity is invalid")
+                stat_text = Path(process_root, "stat").read_text(encoding="utf-8")
+                state = stat_text.split(") ", 1)[1].split()[0]
+                if state == "Z":
+                    continue
+                holder = _owner_lease_holder(pid)
+                if holder is not None:
+                    holders.append(holder)
+                break
         except FileNotFoundError:
             if not _candidate_churn(pid):
                 raise OwnerLeaseError("Linux lease candidate disappeared during inspection")
@@ -201,11 +218,29 @@ def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
     return holders
 
 
-def _scan_macos_lease_holders(lease_path: str, expected: tuple[int, int]) -> list[OwnerLeaseHolder]:
+def _scan_linux_lease_holders(lease_path: str, expected: tuple[int, int]) -> list[OwnerLeaseHolder]:
+    return _scan_linux_fd_holders(lease_path, expected, (OWNER_LEASE_FD,))
+
+
+def _scan_macos_fd_holders(
+    lease_path: str,
+    expected: tuple[int, int],
+    fd_numbers: tuple[int, ...],
+) -> list[OwnerLeaseHolder]:
     lsof_path = "/usr/sbin/lsof"
     try:
         result = subprocess.run(
-            [lsof_path, "-a", "-n", "-l", "-F", "pufDitn", "-d", str(OWNER_LEASE_FD), lease_path],
+            [
+                lsof_path,
+                "-a",
+                "-n",
+                "-l",
+                "-F",
+                "pufDitn",
+                "-d",
+                ",".join(str(fd) for fd in fd_numbers),
+                lease_path,
+            ],
             check=False,
             capture_output=True,
             text=True,
@@ -224,7 +259,7 @@ def _scan_macos_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
         if (
             record.get("u") == str(os.getuid())
             and record.get("t") == "REG"
-            and record.get("f", "").rstrip("rwu") == str(OWNER_LEASE_FD)
+            and record.get("f", "").rstrip("rwu") in {str(fd) for fd in fd_numbers}
             and record.get("i") == str(expected[1])
             and record.get("n") == lease_path
             and _lsof_device_matches(record.get("D", ""), expected[0])
@@ -235,12 +270,20 @@ def _scan_macos_lease_holders(lease_path: str, expected: tuple[int, int]) -> lis
     return holders
 
 
-def scan_owner_lease_holders(lease_path: str, lease_identity: str) -> list[int]:
+def _scan_macos_lease_holders(lease_path: str, expected: tuple[int, int]) -> list[OwnerLeaseHolder]:
+    return _scan_macos_fd_holders(lease_path, expected, (OWNER_LEASE_FD,))
+
+
+def _scan_fd_holders(
+    lease_path: str,
+    lease_identity: str,
+    fd_numbers: tuple[int, ...],
+) -> list[OwnerLeaseHolder]:
     expected = _validate_lease_path(lease_path, lease_identity)
     if sys.platform.startswith("linux"):
-        scanner = _scan_linux_lease_holders
+        scanner = lambda path, identity: _scan_linux_fd_holders(path, identity, fd_numbers)
     elif sys.platform == "darwin":
-        scanner = _scan_macos_lease_holders
+        scanner = lambda path, identity: _scan_macos_fd_holders(path, identity, fd_numbers)
     else:
         raise OwnerLeaseError(f"unsupported lease inspection platform: {sys.platform}")
     last_error: OwnerLeaseError | None = None
@@ -253,6 +296,14 @@ def scan_owner_lease_holders(lease_path: str, lease_identity: str) -> list[int]:
             last_error = error
             time.sleep(0.01)
     raise last_error or OwnerLeaseError("owned lease scan failed")
+
+
+def scan_owner_lease_holders(lease_path: str, lease_identity: str) -> list[OwnerLeaseHolder]:
+    return _scan_fd_holders(lease_path, lease_identity, (OWNER_LEASE_FD,))
+
+
+def scan_secondary_lease_holders(lease_path: str, lease_identity: str) -> list[OwnerLeaseHolder]:
+    return _scan_fd_holders(lease_path, lease_identity, (1, 2))
 
 
 class CommandInterrupted(BaseException):
@@ -343,13 +394,32 @@ def _with_process_id(identity: dict[str, str]) -> dict[str, str]:
 def _merge_process_group_members(
     process_group_id: int,
     saved_members: list[dict[str, str]],
+    saved_identity: dict[str, str],
 ) -> None:
+    _leader_boundary_is_reserved(saved_identity)
     saved_pids = {identity["pid"] for identity in saved_members}
+    saved_keys = {_identity_key(identity) for identity in saved_members}
     for identity in _process_group_members(process_group_id):
-        if identity["pid"] in saved_pids:
+        identity_with_pid = _with_process_id(identity)
+        if identity["pid"] in saved_pids and _identity_key(identity_with_pid) in saved_keys:
             continue
-        saved_members.append(_with_process_id(identity))
+        saved_members.append(identity_with_pid)
         saved_pids.add(identity["pid"])
+        saved_keys.add(_identity_key(identity_with_pid))
+
+
+def _leader_boundary_is_reserved(saved_identity: dict[str, str]) -> str:
+    leader_state = _process_field(int(saved_identity["pid"]), "stat")
+    if not leader_state:
+        raise OwnerLeaseError("leader process state disappeared before cleanup completed")
+    if leader_state.startswith("Z"):
+        return "zombie"
+    if not _process_identity_matches(int(saved_identity["pid"]), saved_identity):
+        leader_state = _process_field(int(saved_identity["pid"]), "stat")
+        if leader_state.startswith("Z"):
+            return "zombie"
+        raise OwnerLeaseError("leader process identity changed before cleanup completed")
+    return "live"
 
 
 def _observe_process_exit_without_reap(process: subprocess.Popen[bytes]) -> bool | None:
@@ -371,42 +441,46 @@ def _wait_for_process_exit(
     timeout_seconds: float,
     saved_members: list[dict[str, str]],
     process_group_id: int,
-) -> int:
+    saved_identity: dict[str, str],
+) -> None:
     deadline = time.monotonic() + timeout_seconds
     while True:
-        _merge_process_group_members(process_group_id, saved_members)
+        _merge_process_group_members(process_group_id, saved_members, saved_identity)
         observed_exit = _observe_process_exit_without_reap(process)
         if observed_exit:
             # Reserve any same-session descendants while the direct leader is
-            # still waitable. Only then reap the leader through Popen.wait().
-            _merge_process_group_members(process_group_id, saved_members)
-            return process.wait()
-        if observed_exit is False:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                raise subprocess.TimeoutExpired(process.args, timeout_seconds)
-            time.sleep(min(0.02, remaining))
-            continue
-        return_code = process.poll()
-        if return_code is not None:
-            _merge_process_group_members(process_group_id, saved_members)
-            return process.wait()
+            # still waitable. Reaping is deferred until cleanup completes.
+            _merge_process_group_members(process_group_id, saved_members, saved_identity)
+            return
+        leader_state = _leader_boundary_is_reserved(saved_identity)
+        if leader_state == "zombie":
+            # Darwin's bundled Python may not expose waitid.  A zombie state is
+            # the portable pre-reap boundary: keep the leader reserved, refresh
+            # descendants, and defer Popen.wait() until cleanup is complete.
+            _merge_process_group_members(process_group_id, saved_members, saved_identity)
+            return
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             raise subprocess.TimeoutExpired(process.args, timeout_seconds)
-        time.sleep(min(0.02, remaining))
+        time.sleep(min(0.1, remaining))
 
 
 def _verified_group_members(
     process_group_id: int,
     saved_members: list[dict[str, str]],
+    saved_identity: dict[str, str],
 ) -> list[dict[str, str]]:
-    saved_keys = {_identity_key(identity) for identity in saved_members}
-    current_members = _process_group_members(process_group_id)
-    for identity in current_members:
-        if _identity_key(_with_process_id(identity)) not in saved_keys:
-            raise OwnerLeaseError("child process group member identity was not reserved")
-    return [_with_process_id(identity) for identity in current_members if not _process_is_zombie(int(identity["pid"]))]
+    current_members: list[dict[str, str]] = []
+    for _attempt in range(3):
+        _merge_process_group_members(process_group_id, saved_members, saved_identity)
+        current_members = _process_group_members(process_group_id)
+        _merge_process_group_members(process_group_id, saved_members, saved_identity)
+        current_members = _process_group_members(process_group_id)
+    return [
+        _with_process_id(identity)
+        for identity in current_members
+        if not _process_is_zombie(int(identity["pid"]))
+    ]
 
 
 def _signal_saved_process(identity: dict[str, str], signum: int) -> None:
@@ -425,8 +499,8 @@ def _signal_saved_process(identity: dict[str, str], signum: int) -> None:
         if not _process_identity_matches(process_id, identity):
             return
         try:
-            if pidfd is not None and hasattr(os, "pidfd_send_signal"):
-                os.pidfd_send_signal(pidfd, signum)
+            if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                signal.pidfd_send_signal(pidfd, signum)
             else:
                 os.kill(process_id, signum)
         except ProcessLookupError:
@@ -441,14 +515,19 @@ def _signal_saved_process(identity: dict[str, str], signum: int) -> None:
 def _signal_saved_group_members(
     process_group_id: int,
     saved_members: list[dict[str, str]],
+    saved_identity: dict[str, str],
     signum: int,
 ) -> None:
-    for identity in _verified_group_members(process_group_id, saved_members):
+    for identity in _verified_group_members(process_group_id, saved_members, saved_identity):
         _signal_saved_process(identity, signum)
 
 
-def _saved_group_is_empty(process_group_id: int, saved_members: list[dict[str, str]]) -> bool:
-    return not _verified_group_members(process_group_id, saved_members)
+def _saved_group_is_empty(
+    process_group_id: int,
+    saved_members: list[dict[str, str]],
+    saved_identity: dict[str, str],
+) -> bool:
+    return not _verified_group_members(process_group_id, saved_members, saved_identity)
 
 
 def _lease_holders_except_runner(lease_configuration: tuple[str, str]) -> list[OwnerLeaseHolder]:
@@ -485,8 +564,8 @@ def _signal_one_lease_holder(
         if not _lease_holder_is_current(lease_configuration, holder):
             return False
         try:
-            if pidfd is not None and hasattr(os, "pidfd_send_signal"):
-                os.pidfd_send_signal(pidfd, signum)
+            if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                signal.pidfd_send_signal(pidfd, signum)
             else:
                 os.kill(holder.pid, signum)
         except ProcessLookupError:
@@ -506,6 +585,84 @@ def _signal_lease_holders(lease_configuration: tuple[str, str], signum: int) -> 
     return holders
 
 
+def _secondary_holders_except_runner(
+    secondary_configuration: tuple[str, str],
+) -> list[OwnerLeaseHolder]:
+    return [
+        holder
+        for holder in scan_secondary_lease_holders(*secondary_configuration)
+        if holder.pid != os.getpid()
+    ]
+
+
+def _secondary_holder_is_current(
+    secondary_configuration: tuple[str, str],
+    expected_holder: OwnerLeaseHolder,
+) -> bool:
+    _validate_lease_path(*secondary_configuration)
+    return any(
+        holder.pid == expected_holder.pid and holder.start == expected_holder.start
+        for holder in scan_secondary_lease_holders(*secondary_configuration)
+    )
+
+
+def _signal_one_secondary_holder(
+    secondary_configuration: tuple[str, str],
+    holder: OwnerLeaseHolder,
+    signum: int,
+) -> bool:
+    pidfd: int | None = None
+    if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
+        try:
+            pidfd = os.pidfd_open(holder.pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError as error:
+            if _candidate_churn(holder.pid):
+                return False
+            raise OwnerLeaseError("stdio lease pidfd could not be opened") from error
+    try:
+        if not _secondary_holder_is_current(secondary_configuration, holder):
+            return False
+        try:
+            if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                signal.pidfd_send_signal(pidfd, signum)
+            else:
+                os.kill(holder.pid, signum)
+        except ProcessLookupError:
+            return False
+        except PermissionError as error:
+            raise OwnerLeaseError("stdio lease holder could not be signaled") from error
+        return True
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def _signal_secondary_holders(
+    secondary_configuration: tuple[str, str],
+    signum: int,
+) -> list[OwnerLeaseHolder]:
+    holders = _secondary_holders_except_runner(secondary_configuration)
+    for holder in holders:
+        _signal_one_secondary_holder(secondary_configuration, holder, signum)
+    return holders
+
+
+def _wait_for_secondary_exit(
+    secondary_configuration: tuple[str, str],
+    timeout_seconds: float,
+) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if not _secondary_holders_except_runner(secondary_configuration):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(0.1, remaining))
+
+
 def _wait_for_lease_exit(
     lease_configuration: tuple[str, str],
     timeout_seconds: float,
@@ -523,11 +680,12 @@ def _wait_for_lease_exit(
 def _wait_for_group_exit(
     process_group_id: int,
     saved_members: list[dict[str, str]],
+    saved_identity: dict[str, str],
     timeout_seconds: float,
 ) -> bool:
     deadline = time.monotonic() + timeout_seconds
     while True:
-        if _saved_group_is_empty(process_group_id, saved_members):
+        if _saved_group_is_empty(process_group_id, saved_members, saved_identity):
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -541,24 +699,42 @@ def terminate_process_group(
     saved_identity: dict[str, str],
     lease_configuration: tuple[str, str] | None,
     saved_members: list[dict[str, str]],
+    secondary_configuration: tuple[str, str] | None,
 ) -> bool:
-    """Terminate only saved session members and independently verified lease holders."""
+    """Terminate only saved session members and independently verified run leases."""
     process_group_id = int(saved_identity["pgid"])
     lease_holders = _lease_holders_except_runner(lease_configuration) if lease_configuration else []
-    if _saved_group_is_empty(process_group_id, saved_members) and not lease_holders:
-        return True
-    _signal_saved_group_members(process_group_id, saved_members, signal.SIGTERM)
-    if lease_configuration is not None:
-        _signal_lease_holders(lease_configuration, signal.SIGTERM)
-    if _wait_for_group_exit(process_group_id, saved_members, grace_seconds) and (
-        lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds)
+    secondary_holders = (
+        _secondary_holders_except_runner(secondary_configuration)
+        if secondary_configuration
+        else []
+    )
+    if (
+        _saved_group_is_empty(process_group_id, saved_members, saved_identity)
+        and not lease_holders
+        and not secondary_holders
     ):
         return True
-    _signal_saved_group_members(process_group_id, saved_members, signal.SIGKILL)
+    _signal_saved_group_members(process_group_id, saved_members, saved_identity, signal.SIGTERM)
+    if lease_configuration is not None:
+        _signal_lease_holders(lease_configuration, signal.SIGTERM)
+    if secondary_configuration is not None:
+        _signal_secondary_holders(secondary_configuration, signal.SIGTERM)
+    if (
+        _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
+        and (lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds))
+        and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
+    ):
+        return True
+    _signal_saved_group_members(process_group_id, saved_members, saved_identity, signal.SIGKILL)
     if lease_configuration is not None:
         _signal_lease_holders(lease_configuration, signal.SIGKILL)
-    return _wait_for_group_exit(process_group_id, saved_members, grace_seconds) and (
-        lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds)
+    if secondary_configuration is not None:
+        _signal_secondary_holders(secondary_configuration, signal.SIGKILL)
+    return (
+        _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
+        and (lease_configuration is None or _wait_for_lease_exit(lease_configuration, grace_seconds))
+        and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
     )
 
 
@@ -574,6 +750,24 @@ def _open_log(log_path: Path):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(log_path, flags, 0o600)
     return os.fdopen(descriptor, "wb", buffering=0)
+
+
+def _secondary_log_configuration(log_path: Path, log_file) -> tuple[str, str]:
+    try:
+        file_stat = os.fstat(log_file.fileno())
+        canonical_path = os.path.realpath(log_path)
+        path_stat = os.stat(canonical_path, follow_symlinks=False)
+    except OSError as error:
+        raise OwnerLeaseError("stdio lease log identity was unavailable") from error
+    if (
+        file_stat.st_uid != os.getuid()
+        or not stat.S_ISREG(file_stat.st_mode)
+        or (file_stat.st_dev, file_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
+    ):
+        raise OwnerLeaseError("stdio lease log owner/type/identity is invalid")
+    identity = f"{file_stat.st_dev}:{file_stat.st_ino}"
+    _validate_lease_path(canonical_path, identity)
+    return canonical_path, identity
 
 
 def _append_diagnostic(log_file, message: str) -> None:
@@ -668,6 +862,7 @@ def run_command(
     process: subprocess.Popen[bytes] | None = None
     saved_identity: dict[str, str] | None = None
     saved_members: list[dict[str, str]] = []
+    secondary_configuration: tuple[str, str] | None = None
     previous_handlers: dict[int, signal.Handlers] = {}
 
     def handle_signal(signum: int, _frame) -> NoReturn:
@@ -675,6 +870,7 @@ def run_command(
 
     with _open_log(log_path) as log_file:
         try:
+            secondary_configuration = _secondary_log_configuration(log_path, log_file)
             for signum in HANDLED_SIGNALS:
                 previous_handlers[signum] = signal.getsignal(signum)
                 signal.signal(signum, handle_signal)
@@ -694,36 +890,51 @@ def run_command(
                 if handoff_record:
                     publish_handoff_record(Path(handoff_record), process)
                 try:
-                    return_code = _wait_for_process_exit(
+                    _wait_for_process_exit(
                         process,
                         timeout_seconds,
                         saved_members,
                         int(saved_identity["pgid"]),
+                        saved_identity,
                     )
                 except subprocess.TimeoutExpired:
                     for signum in HANDLED_SIGNALS:
                         signal.signal(signum, signal.SIG_IGN)
                     cleanup_succeeded = terminate_process_group(
-                        process, grace_seconds, saved_identity, lease_configuration, saved_members
+                        process,
+                        grace_seconds,
+                        saved_identity,
+                        lease_configuration,
+                        saved_members,
+                        secondary_configuration,
                     )
                     _append_diagnostic(log_file, f"timeout after {timeout_seconds:g}s")
                     if cleanup_succeeded:
+                        process.wait()
                         return_code = TIMEOUT_EXIT_CODE
                     else:
                         _append_diagnostic(log_file, "failed to clean process group after timeout")
                         return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
                 else:
-                    original_return_code = return_code
                     surviving_processes = _verified_group_members(
-                        int(saved_identity["pgid"]), saved_members
+                        int(saved_identity["pgid"]), saved_members, saved_identity
                     )
                     if lease_configuration is not None:
                         surviving_processes += _lease_holders_except_runner(lease_configuration)
+                    if secondary_configuration is not None:
+                        surviving_processes += _secondary_holders_except_runner(secondary_configuration)
                     if surviving_processes:
+                        original_return_code = "unavailable before cleanup"
                         cleanup_succeeded = terminate_process_group(
-                            process, grace_seconds, saved_identity, lease_configuration, saved_members
+                            process,
+                            grace_seconds,
+                            saved_identity,
+                            lease_configuration,
+                            saved_members,
+                            secondary_configuration,
                         )
                         if cleanup_succeeded:
+                            original_return_code = process.wait()
                             _append_diagnostic(
                                 log_file,
                                 f"cleaned surviving owned process after command exit {original_return_code}",
@@ -738,17 +949,28 @@ def run_command(
                                 f"failed to clean surviving owned process after command exit {original_return_code}",
                             )
                             return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+                    else:
+                        return_code = process.wait()
             except CommandInterrupted as interrupted:
                 for signum in HANDLED_SIGNALS:
                     signal.signal(signum, signal.SIG_IGN)
                 cleanup_succeeded = True
                 if process is not None and saved_identity is not None:
                     cleanup_succeeded = terminate_process_group(
-                        process, grace_seconds, saved_identity, lease_configuration, saved_members
+                        process,
+                        grace_seconds,
+                        saved_identity,
+                        lease_configuration,
+                        saved_members,
+                        secondary_configuration,
                     )
+                elif process is not None:
+                    cleanup_succeeded = False
                 signal_name = signal.Signals(interrupted.signum).name
                 _append_diagnostic(log_file, f"interrupted by {signal_name}")
                 if cleanup_succeeded:
+                    if process is not None:
+                        process.wait()
                     return_code = 128 + interrupted.signum
                 else:
                     _append_diagnostic(log_file, "failed to clean process group after interrupt")
@@ -762,18 +984,27 @@ def run_command(
             if process is not None and saved_identity is not None:
                 try:
                     needs_cleanup = bool(
-                        _verified_group_members(int(saved_identity["pgid"]), saved_members)
+                        _verified_group_members(
+                            int(saved_identity["pgid"]), saved_members, saved_identity
+                        )
                     )
                     if lease_configuration is not None:
                         needs_cleanup = needs_cleanup or bool(_lease_holders_except_runner(lease_configuration))
+                    if secondary_configuration is not None:
+                        needs_cleanup = needs_cleanup or bool(
+                            _secondary_holders_except_runner(secondary_configuration)
+                        )
                     if needs_cleanup:
-                        terminate_process_group(
+                        cleanup_succeeded = terminate_process_group(
                             process,
                             grace_seconds,
                             saved_identity,
                             lease_configuration,
                             saved_members,
+                            secondary_configuration,
                         )
+                        if cleanup_succeeded:
+                            process.wait()
                 except OwnerLeaseError:
                     pass
             for signum, previous_handler in previous_handlers.items():

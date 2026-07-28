@@ -76,6 +76,26 @@ print("title_exterior_lease_negative_contract: stale holder start mismatch refus
 PY
 
 same_session_log="$(mktemp /private/tmp/tsuri_title_lease_same_session_contract.XXXXXX)"
+rg -q 'close_fds=True' "$ROOT/tools/title_exterior_visual_qa_persist.sh"
+rg -q 'start_new_session=True' "$ROOT/tools/title_exterior_visual_qa_persist.sh"
+trusted_stdio_callees=(
+    "$ROOT/tools/process_title_exterior_assets.py"
+    "$ROOT/tools/title_exterior_same_state_capture.sh"
+    "$ROOT/tools/title_exterior_boot_capture.sh"
+    "$ROOT/tools/title_exterior_boot_publish.sh"
+    "$ROOT/tools/build_title_exterior_product_evidence.py"
+)
+for trusted_callee in "${trusted_stdio_callees[@]}"; do
+    [[ -f "$trusted_callee" ]] || {
+        echo "missing trusted run_managed callee: $trusted_callee" >&2
+        exit 125
+    }
+    if rg -n 'close_fds[[:space:]]*=|start_new_session[[:space:]]*=|os\.setsid\(|(^|[[:space:]])setsid([[:space:]]|$)' "$trusted_callee"; then
+        echo "trusted run_managed callee closes stdio or creates a detached session: $trusted_callee" >&2
+        exit 125
+    fi
+done
+echo "title_exterior_lease_negative_contract: trusted run_managed stdio allowlist pass"
 set +e
 "$ROOT/tools/title_exterior_visual_qa_persist.sh" --same-session-close-fds-focus >"$same_session_log" 2>&1
 same_session_status=$?
@@ -84,7 +104,7 @@ cat "$same_session_log"
 rg -q '^title_exterior_visual_qa_persist: same-session close_fds path pass rc=125$' "$same_session_log"
 [[ "$same_session_status" == "0" ]]
 unlink "$same_session_log"
-echo "title_exterior_lease_negative_contract: production run_managed close_fds fallback pass"
+echo "title_exterior_lease_negative_contract: production stdio secondary lease pass"
 
 no_lease_root="$(mktemp -d /private/tmp/tsuri_title_lease_no_lease_contract.XXXXXX)"
 no_lease_pid_path="$no_lease_root/child.pid"
