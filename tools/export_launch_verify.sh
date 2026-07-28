@@ -37,6 +37,7 @@ RUNNER_PENDING_ERROR=0
 RUNNER_SIGNAL_RESULT_CODE=0
 RUNNER_RETURN_CODE=0
 RUNNER_TEST_SHELL_EXEC="0"
+RUNNER_TEST_DOUBLE_SPACE_START="0"
 SPAWN_TEST_MARKER=""
 SPAWN_TEST_DELAY_SECONDS="0.2"
 RUNNER_TEST_IDENTITY_MISMATCH="0"
@@ -65,6 +66,13 @@ interrupt_export() {
 		PENDING_RUNNER_SIGNAL="$signal_name"
 		PENDING_RUNNER_EXIT_CODE="$exit_code"
 		deliver_pending_runner_signal
+		if [[ -n "$WAIT_BEFORE_BLOCK_ACK" ]]; then
+			if [[ ! -e "$WAIT_BEFORE_BLOCK_ACK" && ! -L "$WAIT_BEFORE_BLOCK_ACK" ]]; then
+				printf 'ack\n' >"$WAIT_BEFORE_BLOCK_ACK" || RUNNER_PENDING_ERROR=1
+			else
+				RUNNER_PENDING_ERROR=1
+			fi
+		fi
 		return 0
 	fi
 	if [[ "$ACTIVE_RUNNER_STATE" != "idle" ]]; then
@@ -117,6 +125,9 @@ run_export_command() {
 		finish_active_runner 125
 		return $?
 	fi
+	if [[ "$RUNNER_TEST_DOUBLE_SPACE_START" == "1" ]]; then
+		ACTIVE_RUNNER_START="$(printf '%s\n' "$ACTIVE_RUNNER_START" | awk '{printf "%s %s  %s %s %s\n", $1, $2, $3, $4, $5}')"
+	fi
 	if [[ "$RUNNER_TEST_IDENTITY_MISMATCH" == "1" ]]; then
 		ACTIVE_RUNNER_GROUP="__test_identity_mismatch__"
 		RUNNER_PENDING_ERROR=1
@@ -137,11 +148,15 @@ run_export_command() {
 	finish_active_runner "$RUNNER_RETURN_CODE"
 }
 
+normalize_identity_start() {
+	awk '{$1 = $1; print}'
+}
+
 reserve_runner_identity() {
 	local pid="$ACTIVE_RUNNER_PID" previous="" sample stable_count=0
 	local current_start current_parent current_group current_command
 	for _identity_attempt in $(seq 1 50); do
-		current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+		current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | normalize_identity_start || true)"
 		current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
 		current_group="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
 		current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
@@ -187,9 +202,11 @@ runner_identity_state() {
 			[[ "$_identity_snapshot_attempt" == "2" ]] && return 2
 			continue
 		fi
-		current_start="$current_weekday $current_month $current_day $current_clock $current_year"
+		current_start="$(printf '%s\n' "$current_weekday $current_month $current_day $current_clock $current_year" | normalize_identity_start)"
+		local expected_start
+		expected_start="$(printf '%s\n' "$ACTIVE_RUNNER_START" | normalize_identity_start)"
 		[[ "$current_state" == Z* ]] && return 3
-		if [[ "$current_start" == "$ACTIVE_RUNNER_START" && "$current_parent" == "$ACTIVE_RUNNER_PARENT" && "$current_group" == "$ACTIVE_RUNNER_GROUP" ]]; then
+		if [[ "$current_start" == "$expected_start" && "$current_parent" == "$ACTIVE_RUNNER_PARENT" && "$current_group" == "$ACTIVE_RUNNER_GROUP" ]]; then
 			return 0
 		fi
 		[[ "$_identity_snapshot_attempt" == "2" ]] && return 2
@@ -362,6 +379,15 @@ focus_monotonic_ns() {
 	python3 -c 'import time; print(time.monotonic_ns())'
 }
 
+wait_for_focus_ack() {
+	local ack_path="$1"
+	for _focus_ack_attempt in $(seq 1 300); do
+		[[ -f "$ack_path" ]] && return 0
+		sleep 0.01
+	done
+	return 125
+}
+
 run_spawn_window_focus() {
 	local focus_status child_pid signal_pid signal_status
 	local focus_root focus_marker child_script child_pid_path focus_log
@@ -499,8 +525,9 @@ PY
 	CLEAR_TEST_MARKER=""
 	RUNNER_TEST_IDENTITY_MISMATCH="0"
 	RUNNER_TEST_SHELL_EXEC="0"
+	RUNNER_TEST_DOUBLE_SPACE_START="0"
 	case "$mode" in
-		wait) WAIT_TEST_MARKER="$marker"; WAIT_TEST_ACK="$ack_path" ;;
+		wait) WAIT_TEST_MARKER="$marker"; WAIT_TEST_ACK="$ack_path"; RUNNER_TEST_DOUBLE_SPACE_START="1" ;;
 		clear) CLEAR_TEST_MARKER="$marker" ;;
 		transition) WAIT_TEST_MARKER="$marker"; WAIT_TEST_ACK="$ack_path"; RUNNER_TEST_SHELL_EXEC="1" ;;
 		mismatch) SPAWN_TEST_MARKER="$marker"; RUNNER_TEST_IDENTITY_MISMATCH="1" ;;
@@ -514,7 +541,9 @@ PY
 		fi
 		printf '%s\n' "$(focus_monotonic_ns)" >"$sent_at_path"
 		kill -s "$signal_name" "$$"
-		printf 'ack\n' >"$ack_path"
+		if [[ "$mode" == "wait" || "$mode" == "transition" ]]; then
+			wait_for_focus_ack "$ack_path" || exit 125
+		fi
 	) &
 	signal_pid=$!
 	set +e
