@@ -233,41 +233,61 @@ finally:
                 pass
 PY
 	supervisor_pid=$!
+	supervisor_identity=""
+	for wait_try in $(seq 1 50); do
+		if title_exterior_capture_process_identity_into supervisor_identity "$supervisor_pid"; then
+			break
+		fi
+		sleep 0.01
+	done
+	[[ "$supervisor_identity" == "$supervisor_pid|"* ]] || return 125
 	ready_inode=""
 	for wait_try in $(seq 1 250); do
 		if [[ -e "$ready_path" || -L "$ready_path" ]]; then
 			if ! title_exterior_read_ready_inode_into ready_inode "$ready_path"; then
-				kill -TERM "$supervisor_pid" 2>/dev/null || true
-				title_exterior_wait_bounded "$supervisor_pid"
+				title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
+				title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 				return 125
 			fi
 			break
 		fi
 		if ! kill -0 "$supervisor_pid" 2>/dev/null; then
-			title_exterior_wait_bounded "$supervisor_pid"
+			title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 			return 125
 		fi
 		sleep 0.01
 	done
 	if [[ ! "$ready_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
-		kill -TERM "$supervisor_pid" 2>/dev/null || true
-		title_exterior_wait_bounded "$supervisor_pid"
+		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
+		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 		return 125
 	fi
 	printf -v "$destination" '%s' "$ready_inode"
+	local ack_gate="${TSURI_TITLE_EXTERIOR_ACK_BEFORE_CREATE_GATE:-}"
+	if [[ -n "$ack_gate" ]]; then
+		[[ -f "$ack_gate" && ! -L "$ack_gate" ]] || return 125
+		printf '%s\n' "$supervisor_pid" >"$ack_gate"
+		while [[ -e "$ack_gate" || -L "$ack_gate" ]]; do
+			sleep 0.01
+		done
+	fi
 	title_exterior_create_ack_sidecar_into ack_inode "$ack_path" "$ack_nonce" "$ready_inode" || {
-		kill -TERM "$supervisor_pid" 2>/dev/null || true
-		title_exterior_wait_bounded "$supervisor_pid"
+		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
+		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 		return 125
 	}
-	kill -USR1 "$supervisor_pid" 2>/dev/null || {
-		kill -TERM "$supervisor_pid" 2>/dev/null || true
-		title_exterior_wait_bounded "$supervisor_pid"
+	title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" USR1 || {
+		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
+		title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
+		title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$ready_inode" || true
 		return 125
 	}
-	title_exterior_wait_bounded "$supervisor_pid"
+	title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 	supervisor_status="$TITLE_EXTERIOR_WAIT_STATUS"
-	[[ "$supervisor_status" == "0" ]] || return 125
+	if [[ "$supervisor_status" != "0" ]]; then
+		title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$ready_inode" || true
+		return 125
+	fi
 }
 
 title_exterior_read_ready_inode_into() {
@@ -315,72 +335,103 @@ PY
 }
 
 TITLE_EXTERIOR_WAIT_STATUS=125
+TITLE_EXTERIOR_PROCESS_CLASS=""
+
+title_exterior_capture_process_identity_into() {
+	local destination="$1" pid="$2" output
+	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
+	output="$(ps -o ppid= -o lstart= -p "$pid" 2>/dev/null | awk '{$1=$1; print}')" || return 125
+	[[ -n "$output" && "$output" != *$'\n'* ]] || return 125
+	printf -v "$destination" '%s|%s' "$pid" "$output"
+}
+
+title_exterior_process_identity_matches() {
+	local pid="$1" expected="$2" observed
+	[[ "$expected" == "$pid|"* ]] || return 1
+	title_exterior_capture_process_identity_into observed "$pid" || return 1
+	[[ "$observed" == "$expected" ]]
+}
+
+title_exterior_classify_process() {
+	local pid="$1" expected="$2" process_state
+	TITLE_EXTERIOR_PROCESS_CLASS="mismatch"
+	if ! kill -0 "$pid" 2>/dev/null; then
+		TITLE_EXTERIOR_PROCESS_CLASS="gone"
+		return 0
+	fi
+	if ! title_exterior_process_identity_matches "$pid" "$expected"; then
+		return 0
+	fi
+	process_state="$(ps -o stat= -p "$pid" 2>/dev/null | awk 'NF {print $1; exit}' || true)"
+	if [[ "$process_state" == Z* ]]; then
+		TITLE_EXTERIOR_PROCESS_CLASS="zombie"
+	else
+		TITLE_EXTERIOR_PROCESS_CLASS="live"
+	fi
+}
+
+title_exterior_signal_owned() {
+	local pid="$1" expected="$2" signal_name="$3"
+	title_exterior_process_identity_matches "$pid" "$expected" || return 125
+	kill "-$signal_name" "$pid" 2>/dev/null
+}
+
 title_exterior_wait_bounded() {
-	local pid="$1" wait_try process_state
+	local pid="$1" expected="$2" wait_try
 	TITLE_EXTERIOR_WAIT_STATUS=125
+	[[ "$expected" == "$pid|"* ]] || return 0
 	for wait_try in $(seq 1 250); do
-		if ! kill -0 "$pid" 2>/dev/null; then
-			if wait "$pid" 2>/dev/null; then
-				TITLE_EXTERIOR_WAIT_STATUS=0
-			else
-				TITLE_EXTERIOR_WAIT_STATUS=$?
-			fi
-			return 0
-		fi
-		process_state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
-		[[ "$process_state" == Z* ]] && {
-			if wait "$pid" 2>/dev/null; then
-				TITLE_EXTERIOR_WAIT_STATUS=0
-			else
-				TITLE_EXTERIOR_WAIT_STATUS=$?
-			fi
-			return 0
-		}
+		title_exterior_classify_process "$pid" "$expected"
+		case "$TITLE_EXTERIOR_PROCESS_CLASS" in
+			gone|zombie)
+				if wait "$pid" 2>/dev/null; then
+					TITLE_EXTERIOR_WAIT_STATUS=0
+				else
+					TITLE_EXTERIOR_WAIT_STATUS=$?
+				fi
+				return 0
+				;;
+			mismatch) return 0 ;;
+		esac
 		sleep 0.01
 	done
-	kill -TERM "$pid" 2>/dev/null || true
+	if ! title_exterior_signal_owned "$pid" "$expected" TERM; then
+		return 0
+	fi
 	for wait_try in $(seq 1 100); do
-		if ! kill -0 "$pid" 2>/dev/null; then
-			if wait "$pid" 2>/dev/null; then
-				TITLE_EXTERIOR_WAIT_STATUS=0
-			else
-				TITLE_EXTERIOR_WAIT_STATUS=$?
-			fi
-			return 0
-		fi
-		process_state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
-		[[ "$process_state" == Z* ]] && {
-			if wait "$pid" 2>/dev/null; then
-				TITLE_EXTERIOR_WAIT_STATUS=0
-			else
-				TITLE_EXTERIOR_WAIT_STATUS=$?
-			fi
-			return 0
-		}
+		title_exterior_classify_process "$pid" "$expected"
+		case "$TITLE_EXTERIOR_PROCESS_CLASS" in
+			gone|zombie)
+				if wait "$pid" 2>/dev/null; then
+					TITLE_EXTERIOR_WAIT_STATUS=0
+				else
+					TITLE_EXTERIOR_WAIT_STATUS=$?
+				fi
+				return 0
+				;;
+			mismatch) return 0 ;;
+		esac
 		sleep 0.01
 	done
-	kill -KILL "$pid" 2>/dev/null || true
+	if ! title_exterior_signal_owned "$pid" "$expected" KILL; then
+		return 0
+	fi
 	for wait_try in $(seq 1 100); do
-		if ! kill -0 "$pid" 2>/dev/null; then
-			if wait "$pid" 2>/dev/null; then
-				TITLE_EXTERIOR_WAIT_STATUS=0
-			else
-				TITLE_EXTERIOR_WAIT_STATUS=$?
-			fi
-			return 0
-		fi
-		process_state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
-		[[ "$process_state" == Z* ]] && {
-			if wait "$pid" 2>/dev/null; then
-				TITLE_EXTERIOR_WAIT_STATUS=0
-			else
-				TITLE_EXTERIOR_WAIT_STATUS=$?
-			fi
-			return 0
-		}
+		title_exterior_classify_process "$pid" "$expected"
+		case "$TITLE_EXTERIOR_PROCESS_CLASS" in
+			gone|zombie)
+				if wait "$pid" 2>/dev/null; then
+					TITLE_EXTERIOR_WAIT_STATUS=0
+				else
+					TITLE_EXTERIOR_WAIT_STATUS=$?
+				fi
+				return 0
+				;;
+			mismatch) return 0 ;;
+		esac
 		sleep 0.01
 	done
-	TITLE_EXTERIOR_WAIT_STATUS=125
 }
 
 title_exterior_create_ack_sidecar_into() {
@@ -456,6 +507,51 @@ PY
 	printf -v "$destination" '%s' "$output"
 }
 
+title_exterior_remove_ack_sidecar() {
+	local ack_path="$1" expected_inode="$2" nonce="$3" binding_inode="$4"
+	[[ "$expected_inode" =~ ^[0-9]+:[0-9]+$ && "$nonce" =~ ^[0-9a-f]{32}$ && "$binding_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	[[ ! -e "$ack_path" && ! -L "$ack_path" ]] && return 0
+	python3 - "$ack_path" "$expected_inode" "$nonce" "$binding_inode" "$(id -u)" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+expected = tuple(int(part) for part in sys.argv[2].split(":", 1))
+nonce = sys.argv[3]
+binding = sys.argv[4]
+uid = int(sys.argv[5])
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+parent_fd = -1
+fd = -1
+try:
+    parent_fd = os.open(path.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+    fd = os.open(path.name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+    value = os.fstat(fd)
+    path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    payload = f"ACK\t{nonce}\t{binding}\n".encode("ascii")
+    if ((value.st_dev, value.st_ino) != expected
+            or (path_value.st_dev, path_value.st_ino) != expected
+            or not stat.S_ISREG(value.st_mode) or value.st_uid != uid
+            or stat.S_IMODE(value.st_mode) != 0o600 or value.st_nlink != 1
+            or path_value.st_nlink != 1 or os.pread(fd, 4096, 0) != payload):
+        raise SystemExit(125)
+    os.unlink(path.name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+except FileNotFoundError:
+    pass
+finally:
+    if fd >= 0:
+        os.close(fd)
+    if parent_fd >= 0:
+        os.close(parent_fd)
+PY
+}
+
 title_exterior_remove_durable_anchor() {
 	local anchor="$1" expected_inode="$2" record="$3"
 	[[ -n "$anchor" && "$expected_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
@@ -498,6 +594,7 @@ title_exterior_barrier_marker_tmp=""
 title_exterior_barrier_marker_anchor=""
 title_exterior_barrier_marker_anchor_inode=""
 title_exterior_barrier_marker_nonce=""
+title_exterior_barrier_marker_retired=0
 
 title_exterior_remove_pending_barrier_path() {
 	local marker="$1" expected_uid="$2" helper_path
@@ -558,10 +655,15 @@ title_exterior_cleanup_pending_barrier_marker() {
 	local cleanup_failed=0 expected_uid
 	[[ "$title_exterior_barrier_marker_pending" == "1" ]] || return 0
 	expected_uid="$(id -u)"
+	if [[ "$title_exterior_barrier_marker_retired" == "1" ]]; then
+		title_exterior_remove_barrier_marker "$title_exterior_barrier_marker_path" || return 125
+		title_exterior_acknowledge_barrier_marker
+		return 0
+	fi
 	if [[ -n "$title_exterior_barrier_marker_anchor" ]]; then
 		if ! title_exterior_remove_barrier_entries_from_anchor \
 			"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
-			"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$expected_uid"; then
+			"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$expected_uid" "$title_exterior_barrier_marker_content"; then
 			return 125
 		fi
 		title_exterior_barrier_marker_pending=0
@@ -595,14 +697,14 @@ title_exterior_cleanup_pending_barrier_marker() {
 }
 
 title_exterior_remove_barrier_entries_from_anchor() {
-	local anchor="$1" anchor_inode="$2" nonce="$3" temp="$4" marker="$5" uid="$6"
-	python3 - "$anchor" "$anchor_inode" "$nonce" "$temp" "$marker" "$uid" <<'PY'
+	local anchor="$1" anchor_inode="$2" nonce="$3" temp="$4" marker="$5" uid="$6" expected_content="$7"
+	python3 - "$anchor" "$anchor_inode" "$nonce" "$temp" "$marker" "$uid" "$expected_content" <<'PY'
 import os
 import stat
 import sys
 from pathlib import Path
 
-anchor, expected_anchor, nonce, temp, marker, uid_text = sys.argv[1:]
+anchor, expected_anchor, nonce, temp, marker, uid_text, expected_content = sys.argv[1:]
 uid = int(uid_text)
 anchor_path = Path(anchor)
 expected_anchor = tuple(int(part) for part in expected_anchor.split(":", 1))
@@ -621,6 +723,33 @@ try:
             or a.st_nlink != 1 or ap.st_nlink != 1):
         raise SystemExit(125)
     fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
+    if len(fields) == 3 and fields[0] == "PENDING":
+        if fields[1] != nonce or fields[2] != Path(temp).name or marker:
+            raise SystemExit(125)
+        temp_fd = -1
+        try:
+            try:
+                temp_fd = os.open(Path(temp).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
+            except FileNotFoundError:
+                temp_fd = -1
+            if temp_fd >= 0:
+                temp_stat = os.fstat(temp_fd)
+                temp_path = os.stat(Path(temp).name, dir_fd=parent_fd, follow_symlinks=False)
+                content = os.pread(temp_fd, 4096).decode("ascii").rstrip("\n")
+                if (not stat.S_ISREG(temp_stat.st_mode) or temp_stat.st_uid != uid
+                        or stat.S_IMODE(temp_stat.st_mode) != 0o600 or temp_stat.st_nlink != 1
+                        or temp_path.st_nlink != 1
+                        or (temp_stat.st_dev, temp_stat.st_ino) != (temp_path.st_dev, temp_path.st_ino)
+                        or content != expected_content):
+                    raise SystemExit(125)
+                os.unlink(Path(temp).name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+        finally:
+            if temp_fd >= 0:
+                os.close(temp_fd)
+        os.unlink(anchor_path.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        raise SystemExit(0)
     if len(fields) != 7 or fields[0] not in {"READY", "LINKED"} or fields[1] != nonce or fields[2] != Path(temp).name:
         raise SystemExit(125)
     expected_entry = tuple(int(part) for part in fields[3].split(":", 1))
@@ -639,6 +768,8 @@ try:
             value = os.fstat(fd)
             path_value = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
             expected_nlink = int(fields[6]) - removed
+            if fields[0] == "READY" and marker and temp and removed == 0:
+                expected_nlink = 2
             if ((value.st_dev, value.st_ino) != expected_entry or (path_value.st_dev, path_value.st_ino) != expected_entry
                     or not stat.S_ISREG(value.st_mode) or value.st_uid != uid or value.st_nlink != expected_nlink
                     or path_value.st_nlink != expected_nlink):
@@ -664,6 +795,7 @@ PY
 
 title_exterior_acknowledge_barrier_marker() {
 	title_exterior_barrier_marker_pending=0
+	title_exterior_barrier_marker_retired=0
 }
 
 title_exterior_wait_barrier_creation_gate() {
@@ -723,10 +855,8 @@ try:
         or fd_stat.st_nlink != 1 or path_stat.st_nlink != 1
     ):
         raise SystemExit(125)
-    os.ftruncate(anchor_fd, 0)
-    os.lseek(anchor_fd, 0, os.SEEK_SET)
-    os.write(anchor_fd, f"READY\t{nonce}\t{path.name}\t{fd_stat.st_dev}:{fd_stat.st_ino}\t{content}\t{os.getuid()}\t1".encode("ascii"))
-    os.fsync(anchor_fd)
+    os.write(fd, (content + "\n").encode("ascii"))
+    os.fsync(fd)
     os.fsync(parent_fd)
     gate_name = os.environ.get("TSURI_TITLE_EXTERIOR_BARRIER_AFTER_TEMP_GATE", "")
     if gate_name:
@@ -742,8 +872,11 @@ try:
             os.close(gate_fd)
         while gate.exists() or gate.is_symlink():
             time.sleep(0.05)
-    os.write(fd, (content + "\n").encode("ascii"))
-    os.fsync(fd)
+    os.ftruncate(anchor_fd, 0)
+    os.lseek(anchor_fd, 0, os.SEEK_SET)
+    os.write(anchor_fd, f"READY\t{nonce}\t{path.name}\t{fd_stat.st_dev}:{fd_stat.st_ino}\t{content}\t{os.getuid()}\t1".encode("ascii"))
+    os.fsync(anchor_fd)
+    os.fsync(parent_fd)
     print(f"{fd_stat.st_dev}:{fd_stat.st_ino}")
 finally:
     if fd >= 0:
@@ -787,19 +920,23 @@ try:
             or fields[2] != Path(temp).name or fields[5] != str(uid) or fields[6] != "1"):
         raise SystemExit(125)
     temp_fd = os.open(Path(temp).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
-    marker_fd = os.open(Path(marker).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     temp_stat = os.fstat(temp_fd)
+    temp_path = os.stat(Path(temp).name, dir_fd=parent_fd, follow_symlinks=False)
+    identity = (temp_stat.st_dev, temp_stat.st_ino)
+    if (identity != (temp_path.st_dev, temp_path.st_ino)
+            or not stat.S_ISREG(temp_stat.st_mode) or temp_stat.st_uid != uid
+            or temp_stat.st_nlink != 1 or temp_path.st_nlink != 1
+            or os.read(temp_fd, 4096).decode("ascii").rstrip("\n") != fields[4]):
+        raise SystemExit(125)
+    os.link(Path(temp).name, Path(marker).name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+    os.fsync(parent_fd)
+    marker_fd = os.open(Path(marker).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     marker_stat = os.fstat(marker_fd)
     temp_path = os.stat(Path(temp).name, dir_fd=parent_fd, follow_symlinks=False)
     marker_path = os.stat(Path(marker).name, dir_fd=parent_fd, follow_symlinks=False)
-    identity = (temp_stat.st_dev, temp_stat.st_ino)
     if ((temp_stat.st_dev, temp_stat.st_ino) != (marker_stat.st_dev, marker_stat.st_ino)
-            or identity != (temp_path.st_dev, temp_path.st_ino)
-            or identity != (marker_path.st_dev, marker_path.st_ino)
-            or not stat.S_ISREG(temp_stat.st_mode) or temp_stat.st_uid != uid
             or temp_stat.st_nlink != 2 or marker_stat.st_nlink != 2
-            or temp_path.st_nlink != 2 or marker_path.st_nlink != 2
-            or os.read(temp_fd, 4096).decode("ascii").rstrip("\n") != fields[4]):
+            or temp_path.st_nlink != 2 or marker_path.st_nlink != 2):
         raise SystemExit(125)
     os.ftruncate(anchor_fd, 0)
     os.lseek(anchor_fd, 0, os.SEEK_SET)
@@ -847,6 +984,7 @@ title_exterior_prepare_barrier_marker() {
 		title_exterior_barrier_marker_tmp="$fixture_root/.u04_lock_barrier_marker.$$.$RANDOM"
 	done
 	title_exterior_barrier_marker_pending=1
+	title_exterior_barrier_marker_retired=0
 	title_exterior_barrier_marker_content="$$"
 	title_exterior_barrier_marker_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
 	[[ "$title_exterior_barrier_marker_nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
@@ -860,15 +998,14 @@ title_exterior_prepare_barrier_marker() {
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_anchor_inode" || return 125
 	title_exterior_barrier_marker_owner="$(stat -f '%Su' "$title_exterior_barrier_marker_tmp" 2>/dev/null || true)"
 	[[ -n "$title_exterior_barrier_marker_inode" && "$title_exterior_barrier_marker_owner" == "$(id -un)" ]] || return 1
-	ln "$title_exterior_barrier_marker_tmp" "$marker" || return 1
-	[[ "$(stat -f '%d:%i' "$marker" 2>/dev/null || true)" == "$title_exterior_barrier_marker_inode" ]] || return 1
 	title_exterior_bind_barrier_linked \
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
 		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$marker" || return 125
 	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE || return 1
 	title_exterior_remove_barrier_entries_from_anchor \
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
-		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "" "$(id -u)" || return 125
+		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "" "$(id -u)" "$title_exterior_barrier_marker_content" || return 125
+	title_exterior_barrier_marker_retired=1
 	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_RETIRE_GATE || return 1
 	# The marker remains published; the helper above only retires the temporary
 	# hardlink and its lease, after verifying the exact shared inode.

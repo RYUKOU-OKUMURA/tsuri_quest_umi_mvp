@@ -111,23 +111,54 @@ assert_owned_group_gone() {
     [[ "$pid" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ ]] || return 125
     ps -Ao pid=,ppid=,pgid=,lstart=,command= | awk -v pid="$pid" -v group="$group" '$1 == pid || $3 == group {print; found=1} END {exit found ? 1 : 0}'
 }
+
+assert_owned_group_snapshot() {
+    local pid="$1" start="$2" group="$3" parent="$4" command="$5" sid="$6" snapshot
+    [[ "$pid" =~ ^[0-9]+$ && "$group" =~ ^[0-9]+$ && "$sid" =~ ^[0-9]+$ ]] || return 125
+    snapshot="$(ps -Ao pid=,ppid=,pgid=,sid=,lstart=,command=)" || return 125
+    python3 -c 'exec("""import sys
+leader, expected_start, expected_group, expected_parent, expected_command, expected_sid = sys.argv[1:]
+rows = []
+for raw in sys.stdin.read().splitlines():
+    fields = raw.strip().split()
+    if len(fields) < 10:
+        continue
+    pid, ppid, group, sid = fields[:4]
+    start = " ".join(fields[4:10])
+    command = " ".join(fields[10:])
+    if group != expected_group:
+        continue
+    if not (pid.isdigit() and ppid.isdigit() and sid == expected_sid and start and command):
+        raise SystemExit(125)
+    if pid == leader and (start != expected_start or ppid != expected_parent or command != expected_command):
+        raise SystemExit(125)
+    rows.append(pid)
+if leader not in rows:
+    raise SystemExit(125)
+""")' "$pid" "$start" "$group" "$parent" "$command" "$sid" <<<"$snapshot"
+}
+
 terminate_owned() {
-    local pid="$1" start="$2" group="$3" parent="$4" command="$5" current
+    local pid="$1" start="$2" group="$3" parent="$4" command="$5" current sid
     [[ "$pid" =~ ^[0-9]+$ ]] || return 0
     kill -0 "$pid" 2>/dev/null || return 0
+    sid="$(ps -o sid= -p "$pid" 2>/dev/null | tr -d ' ')"
+    [[ "$sid" =~ ^[0-9]+$ ]] || return 125
     current="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
     [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" ]] || return 125
-    kill -TERM "$pid" 2>/dev/null || true
+    assert_owned_group_snapshot "$pid" "$start" "$group" "$parent" "$command" "$sid" || return 125
+    kill -TERM -- "-$group" 2>/dev/null || true
     for _wait in $(seq 1 100); do
-        if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" 2>/dev/null || true; return 0; fi
-        [[ "$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')" == Z ]] && { wait "$pid" 2>/dev/null || true; return 0; }
+        if ! ps -Ao pid=,pgid= | awk -v group="$group" '$2 == group {found=1} END {exit found ? 0 : 1}'; then
+            wait "$pid" 2>/dev/null || true
+            return 0
+        fi
         sleep 0.02
     done
-    current="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
-    [[ "$current" == "$start" && "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$group" && "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$parent" ]] || return 125
-    kill -KILL "$pid" 2>/dev/null || true
+    assert_owned_group_snapshot "$pid" "$start" "$group" "$parent" "$command" "$sid" || return 125
+    kill -KILL -- "-$group" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
-    ! kill -0 "$pid" 2>/dev/null && ! ps -Ao pid=,ppid=,pgid= | awk -v group="$group" '$3 == group {found=1} END {exit found ? 1 : 0}'
+    ! ps -Ao pid=,ppid=,pgid= | awk -v group="$group" '$3 == group {found=1} END {exit found ? 1 : 0}'
 }
 cleanup() {
     local exit_status="$?"
@@ -250,6 +281,34 @@ if env | grep -q '^TSURI_ATOMIC_MUTEX_CONTRACT_MODE=e6a_durable_identity_new$'; 
         [[ -z "$(find "$case_root" -mindepth 1 -maxdepth 1 -print -quit)" ]] || return 125
         rmdir "$case_root"
         printf 'new-root-replacement: rc=125 replacement=retained anchor=retained residue=0\n'
+    }
+
+    run_new_forged_ack_signal() {
+        local case_root="$fixture_root/ack-forged" gate anchor out err child helper_pid child_rc record
+        mkdir "$case_root"; chmod 700 "$case_root"
+        gate="$case_root/ack.gate"; anchor="$case_root/anchor"; out="$case_root/out"; err="$case_root/err"
+        : >"$gate"; chmod 600 "$gate"
+        record=$'PENDING\tforged\tanchor'
+        env TSURI_TITLE_EXTERIOR_ACK_BEFORE_CREATE_GATE="$gate" \
+            bash -c 'source "$1"; title_exterior_create_durable_anchor_into made "$2" "$3"' \
+            bash "$ROOT/tools/title_exterior_evidence_lock.sh" "$anchor" "$record" >"$out" 2>"$err" &
+        child=$!
+        for _wait in $(seq 1 200); do [[ -s "$gate" ]] && break; sleep .02; done
+        helper_pid="$(<"$gate")"
+        [[ "$helper_pid" =~ ^[0-9]+$ ]] || return 125
+        [[ "$(ps -o ppid= -p "$helper_pid" 2>/dev/null | tr -d ' ')" == "$child" ]] || return 125
+        [[ -z "$(find "$case_root" -maxdepth 1 -name 'anchor.supervisor.*.ack' -print -quit)" ]] || return 125
+        kill -USR1 "$helper_pid"
+        unlink "$gate"
+        set +e
+        wait "$child"
+        child_rc=$?
+        set -e
+        [[ "$child_rc" == 125 && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
+        [[ -z "$(find "$case_root" -maxdepth 1 \( -name 'anchor.supervisor.*' -o -name '*.ack' \) -print -quit)" ]] || return 125
+        unlink "$out"; unlink "$err"
+        rmdir "$case_root"
+        printf 'ack-forged-sigusr1: rc=125 sidecar=0 residue=0\n'
     }
 
     run_new_barrier_replacement() {
@@ -495,6 +554,7 @@ PY
 
     case "${TSURI_ATOMIC_MUTEX_CONTRACT_CASE:-}" in
         root-reservation-kill) run_new_root_partial_kill reservation; harness_cleanup_allowed=1; exit 0 ;;
+        ack-forged-sigusr1) run_new_forged_ack_signal; harness_cleanup_allowed=1; exit 0 ;;
         root-mkdir-kill) run_new_root_partial_kill mkdir; harness_cleanup_allowed=1; exit 0 ;;
         barrier-extra-hardlink) run_new_barrier_extra_hardlink; harness_cleanup_allowed=1; exit 0 ;;
         barrier-retire-signal) run_new_barrier_retire_signal; harness_cleanup_allowed=1; exit 0 ;;

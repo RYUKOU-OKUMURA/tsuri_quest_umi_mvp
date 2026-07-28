@@ -263,8 +263,9 @@ try:
         anchor_state = fields[0]
         if anchor_state == "RESERVED" and len(fields) == 5:
             anchor_reservation_identity = fields[3]
-        elif anchor_state == "ROOT" and len(fields) == 7:
+        elif anchor_state == "ROOT" and len(fields) == 8:
             anchor_root_identity = fields[3]
+            anchor_reservation_identity = fields[4]
         elif anchor_state == "READY" and len(fields) == 6:
             anchor_root_identity = fields[3]
             anchor_reservation_identity = fields[4]
@@ -309,7 +310,9 @@ try:
             if root_fd >= 0 or reservation_fd < 0 or ident(os.fstat(reservation_fd)) != anchor_reservation_identity:
                 fail("reserved anchor is not bound to the reservation")
         if anchor_state == "ROOT":
-            if root_fd < 0 or reservation_fd < 0 or ident(os.fstat(root_fd)) != anchor_root_identity:
+            if (root_fd < 0 or reservation_fd < 0
+                    or ident(os.fstat(root_fd)) != anchor_root_identity
+                    or ident(os.fstat(reservation_fd)) != anchor_reservation_identity):
                 fail("root anchor is not bound to the root side effect")
         if anchor_state == "READY":
             if root_fd < 0 or reservation_fd < 0:
@@ -620,7 +623,7 @@ reserve_owned_directory() {
 	[[ ! -e "$root_ack_path" && ! -L "$root_ack_path" ]] || return 125
 	root_ack_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
 	[[ "$root_ack_nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
-	TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="${TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE:-}" python3 - "$candidate" "$reservation" "$anchor" "$nonce" "$(id -u)" "$root_ready_path" "$$" "$root_ack_path" 3< <(printf '%s\n' "$root_ack_nonce") <<'PY' &
+	TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE="${TSURI_TITLE_EXTERIOR_ROOT_AFTER_CREATE_GATE:-}" python3 - "$candidate" "$reservation" "$anchor" "$nonce" "$(id -u)" "$root_ready_path" "$$" "$root_ack_path" "$anchor_inode" 3< <(printf '%s\n' "$root_ack_nonce") <<'PY' &
 import os
 import re
 import signal
@@ -637,6 +640,7 @@ uid = int(sys.argv[5])
 ready_path = Path(sys.argv[6])
 caller_pid = int(sys.argv[7])
 ack_path = Path(sys.argv[8])
+expected_anchor_text = sys.argv[9]
 ack_nonce = os.read(3, 128).decode("ascii").strip()
 os.close(3)
 nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -653,6 +657,7 @@ if (root.parent != reservation.parent or anchor.parent != root.parent
         or ack_path.parent != root.parent
         or not re.fullmatch(r"[A-Za-z0-9._-]+", ready_path.name)
         or not re.fullmatch(r"[A-Za-z0-9._-]+", ack_path.name)
+        or not re.fullmatch(r"[0-9]+:[0-9]+", expected_anchor_text)
         or not re.fullmatch(r"[0-9a-f]{32}", ack_nonce)
         or not re.fullmatch(r"[0-9a-f]{32}", nonce)):
     raise SystemExit(125)
@@ -685,7 +690,7 @@ def write_anchor(state, root_identity="", reservation_identity=""):
     if state == "RESERVED":
         fields.extend([reservation_identity, str(uid)])
     elif state == "ROOT":
-        fields.extend([root_identity, str(uid), "0700", "2"])
+        fields.extend([root_identity, reservation_identity, str(uid), "0700", "2"])
     elif state == "READY":
         fields.extend([root_identity, reservation_identity, str(uid)])
     os.ftruncate(anchor_fd, 0)
@@ -800,6 +805,7 @@ try:
     if (not stat.S_ISREG(anchor_stat.st_mode) or anchor_stat.st_uid != uid
             or stat.S_IMODE(anchor_stat.st_mode) != 0o600 or anchor_stat.st_nlink != 1
             or ident(anchor_stat) != ident(anchor_path_stat)
+            or ident(anchor_stat) != expected_anchor_text
             or os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n") != f"PENDING\t{nonce}\t{root.name}"):
         raise SystemExit(125)
     reservation_fd = os.open(reservation.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600, dir_fd=parent_fd)
@@ -898,42 +904,54 @@ finally:
     os.close(parent_fd)
 PY
 	root_helper_pid=$!
+	root_helper_identity=""
+	for wait_try in $(seq 1 50); do
+		if title_exterior_capture_process_identity_into root_helper_identity "$root_helper_pid"; then
+			break
+		fi
+		sleep 0.01
+	done
+	[[ "$root_helper_identity" == "$root_helper_pid|"* ]] || return 125
 	root_ready_inode=""
 	for wait_try in $(seq 1 600); do
 		if [[ -e "$root_ready_path" || -L "$root_ready_path" ]]; then
 			if ! title_exterior_read_ready_inode_into root_ready_inode "$root_ready_path"; then
-				kill -TERM "$root_helper_pid" 2>/dev/null || true
-				title_exterior_wait_bounded "$root_helper_pid"
+				title_exterior_signal_owned "$root_helper_pid" "$root_helper_identity" TERM || true
+				title_exterior_wait_bounded "$root_helper_pid" "$root_helper_identity"
 				return 125
 			fi
 			break
 		fi
 		if ! kill -0 "$root_helper_pid" 2>/dev/null; then
-			title_exterior_wait_bounded "$root_helper_pid"
+			title_exterior_wait_bounded "$root_helper_pid" "$root_helper_identity"
 			return 125
 		fi
 		sleep 0.01
 	done
 	if [[ ! "$root_ready_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
-		kill -TERM "$root_helper_pid" 2>/dev/null || true
-		title_exterior_wait_bounded "$root_helper_pid"
+		title_exterior_signal_owned "$root_helper_pid" "$root_helper_identity" TERM || true
+		title_exterior_wait_bounded "$root_helper_pid" "$root_helper_identity"
 		return 125
 	fi
 	candidate_inode="$root_ready_inode"
 	printf -v "${destination}_inode" '%s' "$candidate_inode"
 	title_exterior_create_ack_sidecar_into root_ack_inode "$root_ack_path" "$root_ack_nonce" "$root_ready_inode" || {
-		kill -TERM "$root_helper_pid" 2>/dev/null || true
-		title_exterior_wait_bounded "$root_helper_pid"
+		title_exterior_signal_owned "$root_helper_pid" "$root_helper_identity" TERM || true
+		title_exterior_wait_bounded "$root_helper_pid" "$root_helper_identity"
 		return 125
 	}
-	kill -USR1 "$root_helper_pid" 2>/dev/null || {
-		kill -TERM "$root_helper_pid" 2>/dev/null || true
-		title_exterior_wait_bounded "$root_helper_pid"
+	title_exterior_signal_owned "$root_helper_pid" "$root_helper_identity" USR1 || {
+		title_exterior_signal_owned "$root_helper_pid" "$root_helper_identity" TERM || true
+		title_exterior_wait_bounded "$root_helper_pid" "$root_helper_identity"
+		title_exterior_remove_ack_sidecar "$root_ack_path" "$root_ack_inode" "$root_ack_nonce" "$root_ready_inode" || true
 		return 125
 	}
-	title_exterior_wait_bounded "$root_helper_pid"
+	title_exterior_wait_bounded "$root_helper_pid" "$root_helper_identity"
 	root_helper_status="$TITLE_EXTERIOR_WAIT_STATUS"
-	[[ "$root_helper_status" == "0" ]] || return 125
+	if [[ "$root_helper_status" != "0" ]]; then
+		title_exterior_remove_ack_sidecar "$root_ack_path" "$root_ack_inode" "$root_ack_nonce" "$root_ready_inode" || true
+		return 125
+	fi
 }
 
 if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "reserve-root" ]]; then
@@ -1435,8 +1453,10 @@ try:
     finally:
         if temp_fd >= 0:
             os.close(temp_fd)
+            temp_fd = -1
         if temp_parent_fd >= 0:
             os.close(temp_parent_fd)
+            temp_parent_fd = -1
     os.unlink(Path(anchor).name, dir_fd=parent_fd)
     os.fsync(parent_fd)
 finally:
@@ -1970,7 +1990,7 @@ def wait_precreate_gate(env_name: str) -> None:
     if not gate_name:
         return
     gate = Path(gate_name)
-    gate_fd = os.open(gate, os.O_WRONLY | nofollow | cloexec)
+    gate_fd = os.open(gate, os.O_WRONLY | nofollow | nonblock | cloexec)
     try:
         os.ftruncate(gate_fd, 0)
         os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
@@ -2001,7 +2021,7 @@ def unlink_if_owned(fd: int, name: str, expected: str, parent_fd: int) -> bool:
 try:
     temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
     manifest_parent_fd = os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
-    anchor_fd = os.open(anchor.name, os.O_RDWR | nofollow | cloexec, dir_fd=manifest_parent_fd)
+    anchor_fd = os.open(anchor.name, os.O_RDWR | nofollow | nonblock | cloexec, dir_fd=manifest_parent_fd)
     anchor_stat = os.fstat(anchor_fd)
     anchor_path_stat = os.stat(anchor.name, dir_fd=manifest_parent_fd, follow_symlinks=False)
     if ((anchor_stat.st_dev, anchor_stat.st_ino) != expected_anchor
@@ -2010,7 +2030,7 @@ try:
         raise RuntimeError("same-state precreate durable anchor changed")
     temp_fd = os.open(
         temp_name,
-        os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
         0o600,
         dir_fd=temp_parent_fd,
     )
@@ -2031,7 +2051,7 @@ try:
     wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE")
     identity_fd = os.open(
         identity_manifest_name,
-        os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
         0o600,
         dir_fd=manifest_parent_fd,
     )
@@ -2061,7 +2081,7 @@ try:
     wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE")
     manifest_fd = os.open(
         manifest_name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
         0o600,
         dir_fd=manifest_parent_fd,
     )

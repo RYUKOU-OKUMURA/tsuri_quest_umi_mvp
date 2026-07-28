@@ -103,7 +103,7 @@ def _open_stable_directory_chain(
     """Open a lexical directory path and retain every ancestor identity."""
 
     absolute_path = Path(os.path.abspath(path))
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     directory_fd = -1
     chain: list[tuple[str, str]] = []
     try:
@@ -524,8 +524,8 @@ def _remove_owned_token_staging_temp(
             not stat.S_ISREG(fd_stat.st_mode)
             or fd_stat.st_uid != os.getuid()
             or stat.S_IMODE(fd_stat.st_mode) != 0o600
-            or fd_stat.st_nlink < 1
-            or path_stat.st_nlink < 1
+            or fd_stat.st_nlink not in {1, 2}
+            or path_stat.st_nlink != fd_stat.st_nlink
             or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino)
             or (value and not owner_nonce.startswith(value))
             or (staging_identity is not None and (fd_stat.st_dev, fd_stat.st_ino) != staging_identity)
@@ -537,10 +537,51 @@ def _remove_owned_token_staging_temp(
             )
             try:
                 lease = os.pread(anchor_fd, 4096, 0).decode("ascii").strip().split("\t")
-                if len(lease) not in {8, 9} or lease[0] not in {"READY", "WRITTEN", "LINKED"} or lease[3] != f"{fd_stat.st_dev}:{fd_stat.st_ino}" or lease[4:7] != [str(os.getuid()), "0600", "1"]:
+                staging_inode = f"{fd_stat.st_dev}:{fd_stat.st_ino}"
+                if lease[0] == "PENDING":
+                    if len(lease) != 3 or fd_stat.st_nlink != 1 or lease[1] != owner_nonce or lease[2] != staging_name:
+                        return False
+                elif (
+                    len(lease) not in {8, 9}
+                    or lease[0] not in {"READY", "WRITTEN", "LINKED"}
+                    or lease[3] != staging_inode
+                    or lease[4:7] != [str(os.getuid()), "0600", "1"]
+                ):
+                    return False
+                elif lease[0] == "LINKED":
+                    if fd_stat.st_nlink != 2 or len(lease) != 9 or not lease[8].count(":") == 1:
+                        return False
+                    token_fd = -1
+                    try:
+                        token_fd = os.open(token_path.name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+                        token_stat = os.fstat(token_fd)
+                        token_path_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                        if (
+                            not stat.S_ISREG(token_stat.st_mode)
+                            or token_stat.st_uid != os.getuid()
+                            or stat.S_IMODE(token_stat.st_mode) != 0o600
+                            or token_stat.st_nlink != 2
+                            or token_path_stat.st_nlink != 2
+                            or (token_stat.st_dev, token_stat.st_ino) != (token_path_stat.st_dev, token_path_stat.st_ino)
+                            or f"{token_stat.st_dev}:{token_stat.st_ino}" != lease[8]
+                            or os.pread(token_fd, 4096, 0).decode("utf-8").strip() != owner_nonce
+                        ):
+                            return False
+                        os.unlink(token_path.name, dir_fd=parent_fd)
+                        os.fsync(parent_fd)
+                    finally:
+                        if token_fd >= 0:
+                            os.close(token_fd)
+                    fd_stat = os.fstat(fd)
+                    path_stat = os.stat(staging_name, dir_fd=parent_fd, follow_symlinks=False)
+                    if fd_stat.st_nlink != 1 or path_stat.st_nlink != 1:
+                        return False
+                elif fd_stat.st_nlink != 1:
                     return False
             finally:
                 os.close(anchor_fd)
+        elif fd_stat.st_nlink != 1:
+            return False
         return _remove_exact_entry(parent_fd, staging_name, (fd_stat.st_dev, fd_stat.st_ino), os.getuid())
     except (OSError, UnicodeError):
         return False
@@ -592,6 +633,8 @@ def acquire_lock_once(
     staging_identity: tuple[int, int] | None = None
     anchor_fd = -1
     anchor_identity: tuple[int, int] | None = None
+    lock_fd = -1
+    staging_fd = -1
 
     def rollback_owned_lock(lock_identity: tuple[int, int] | None) -> None:
         if not lock_created or lock_identity is None:
@@ -661,7 +704,7 @@ def acquire_lock_once(
         lock_created = lock_before != lock_identity
         lock_fd = os.open(
             lock_path.name,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
             dir_fd=parent_fd,
         )
         try:
@@ -680,7 +723,7 @@ def acquire_lock_once(
                 raise LockBoundaryError("evidence lock path identity changed after shlock")
             lock_stat = lock_path_stat
         finally:
-            os.close(lock_fd)
+            pass
         _wait_acquire_gate("TSURI_TITLE_EXTERIOR_LOCK_AFTER_CREATE_GATE")
         try:
             token_entry = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -700,6 +743,7 @@ def acquire_lock_once(
             0o600,
             dir_fd=parent_fd,
         )
+        staging_fd = fd
         try:
             staging_stat = os.fstat(fd)
             staging_identity = (staging_stat.st_dev, staging_stat.st_ino)
@@ -735,7 +779,7 @@ def acquire_lock_once(
                 )
                 os.fsync(parent_fd)
         finally:
-            os.close(fd)
+            pass
         os.link(Path(temp_name).name, token_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
         token_created = True
         token_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -779,6 +823,10 @@ def acquire_lock_once(
         finally:
             if parent_fd >= 0:
                 os.close(parent_fd)
+            if lock_fd >= 0:
+                os.close(lock_fd)
+            if staging_fd >= 0:
+                os.close(staging_fd)
             if anchor_fd >= 0:
                 os.close(anchor_fd)
             _unlock_mutex(mutex_fd)
@@ -854,7 +902,7 @@ def rollback_acquired_lock(
             return False
         lock_fd = os.open(
             lock_path.name,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
             dir_fd=parent_fd,
         )
         lock_fd_stat = os.fstat(lock_fd)
@@ -1084,7 +1132,7 @@ def atomic_replace(
         try:
             source_fd = os.open(
                 source_name,
-                os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+                os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
                 dir_fd=source_dir_fd,
             )
             source_stat = os.fstat(source_fd)
@@ -1182,7 +1230,7 @@ def atomic_replace(
             _rename_noreplace(source_name, source_dir_fd, capture_name, source_dir_fd)
             capture_fd = os.open(
                 capture_name,
-                os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+                os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
                 dir_fd=source_dir_fd,
             )
             _assert_stable_publish_source(capture_fd, source_dir_fd, capture_name, source_stat)
@@ -1245,7 +1293,7 @@ def _open_marker_quarantine(
     try:
         quarantine_fd = os.open(
             quarantine_name,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
             dir_fd=parent_fd,
         )
         fd_stat = os.fstat(quarantine_fd)
@@ -1383,7 +1431,7 @@ def safe_remove_marker(
             raise LockBoundaryError("barrier marker parent directory identity changed")
         marker_fd = os.open(
             name,
-            os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
             dir_fd=parent_fd,
         )
         marker_stat, marker_content = validate_marker_entry(marker_fd, parent_fd, name, None)
@@ -1401,7 +1449,7 @@ def safe_remove_marker(
             moved = True
             entry_fd = os.open(
                 capture_name,
-                os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+                os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
                 dir_fd=quarantine_fd,
             )
             validate_marker_entry(entry_fd, quarantine_fd, capture_name, (marker_stat.st_dev, marker_stat.st_ino))
@@ -1437,7 +1485,7 @@ def safe_remove_marker(
                     _rename_noreplace(capture_name, quarantine_fd, name, parent_fd)
                     restored_fd = os.open(
                         name,
-                        os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0),
+                        os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
                         dir_fd=parent_fd,
                     )
                     try:
