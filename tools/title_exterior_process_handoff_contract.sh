@@ -215,6 +215,140 @@ def validate_phase_snippet_registry(registry, dynamic_names, expected_names):
         if name in dynamic_names:
             assert_dynamic_import_order(name, snippet)
 
+def contract_function_source(name, next_name):
+    start = contract_source.index(f"\ndef {name}") + 1
+    end = contract_source.index(f"\ndef {next_name}", start)
+    return contract_source[start:end]
+
+def expression_dump(source):
+    return ast.dump(ast.parse(source, mode="eval").body, include_attributes=False)
+
+def select_contract_function(source, function_name):
+    tree = ast.parse(source, filename="phase-pgid-callsite-source")
+    functions = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == function_name
+    ]
+    assert len(functions) == 1, function_name
+    return functions[0]
+
+def assert_no_raw_phase_pgid_pair(function_node, expected_arguments):
+    expected = {expression_dump(argument) for argument in expected_arguments}
+    for node in ast.walk(function_node):
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+            continue
+        if not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            continue
+        operands = {
+            ast.dump(operand, include_attributes=False)
+            for operand in (node.left, *node.comparators)
+        }
+        assert operands != expected
+
+def assert_phase_pgid_if_call(source, function_name, expected_arguments):
+    function_node = select_contract_function(source, function_name)
+    expected = [expression_dump(argument) for argument in expected_arguments]
+    matches = []
+    for node in function_node.body:
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        if not (
+            isinstance(test, ast.UnaryOp)
+            and isinstance(test.op, ast.Not)
+            and isinstance(test.operand, ast.Call)
+        ):
+            continue
+        call = test.operand
+        if not (
+            isinstance(call.func, ast.Name)
+            and call.func.id == "phase_pgid_matches"
+            and not call.keywords
+            and [ast.dump(argument, include_attributes=False) for argument in call.args] == expected
+        ):
+            continue
+        matches.append(node)
+    assert len(matches) == 1
+    assert not matches[0].orelse
+    assert len(matches[0].body) == 1 and isinstance(matches[0].body[0], ast.Raise)
+    assert_no_raw_phase_pgid_pair(function_node, expected_arguments)
+
+def assert_phase_pgid_assert_call(source, function_name, expected_arguments):
+    function_node = select_contract_function(source, function_name)
+    expected = [expression_dump(argument) for argument in expected_arguments]
+    matches = []
+    for node in function_node.body:
+        if not isinstance(node, ast.Assert) or node.msg is not None:
+            continue
+        test = node.test
+        if not (
+            isinstance(test, ast.Call)
+            and isinstance(test.func, ast.Name)
+            and test.func.id == "phase_pgid_matches"
+            and not test.keywords
+            and [ast.dump(argument, include_attributes=False) for argument in test.args] == expected
+        ):
+            continue
+        matches.append(node)
+    assert len(matches) == 1
+    assert_no_raw_phase_pgid_pair(function_node, expected_arguments)
+
+reserve_pgid_source = contract_function_source(
+    "reserve_phase_pgid_escape_identity", "reserve_phase_exec_identity"
+)
+assert_phase_pgid_if_call(
+    reserve_pgid_source,
+    "reserve_phase_pgid_escape_identity",
+    ('saved["pgid"]', 'identity["pgid"]'),
+)
+live_pgid_source = contract_function_source(
+    "run_live_pgid_escape_focus", "assert_pidfd_signal_trace"
+)
+assert_phase_pgid_assert_call(
+    live_pgid_source,
+    "run_live_pgid_escape_focus",
+    (
+        'phase_escape_initial_observation["pgid"]',
+        'actors["direct-managed"]["pgid"]',
+    ),
+)
+
+negative_pgid_source = (
+    "def reserve_phase_pgid_escape_identity(process_id, initial):\n"
+    "    return None\n"
+    "def dead_helper():\n"
+    "    if not phase_pgid_matches(saved[\"pgid\"], identity[\"pgid\"]):\n"
+    "        raise AssertionError(\"dead helper\")\n"
+)
+try:
+    assert_phase_pgid_if_call(
+        negative_pgid_source,
+        "reserve_phase_pgid_escape_identity",
+        ('saved["pgid"]', 'identity["pgid"]'),
+    )
+except AssertionError:
+    pass
+else:
+    raise AssertionError("PGID AST guard accepted a function-external dead helper call")
+
+negative_nested_pgid_source = (
+    "def reserve_phase_pgid_escape_identity(process_id, initial):\n"
+    "    def dead_helper():\n"
+    "        if not phase_pgid_matches(saved[\"pgid\"], identity[\"pgid\"]):\n"
+    "            raise AssertionError(\"nested dead helper\")\n"
+)
+try:
+    assert_phase_pgid_if_call(
+        negative_nested_pgid_source,
+        "reserve_phase_pgid_escape_identity",
+        ('saved["pgid"]', 'identity["pgid"]'),
+    )
+except AssertionError:
+    pass
+else:
+    raise AssertionError("PGID AST guard accepted a nested dead helper call")
+
 assert_phase_runtime_source_shape(phase_runtime_source)
 _, phase_runtime_assignments = phase_assignment_nodes(phase_runtime_source)
 phase_runtime_values = {
@@ -1084,6 +1218,15 @@ def phase_normalize_positive_pid(value):
         return None
     return normalized if 0 < normalized <= PHASE_PID_MAX else None
 
+def phase_pgid_matches(actual, expected):
+    normalized_actual = phase_normalize_positive_pid(actual)
+    normalized_expected = phase_normalize_positive_pid(expected)
+    return (
+        normalized_actual is not None
+        and normalized_expected is not None
+        and normalized_actual == normalized_expected
+    )
+
 def phase_parent_pid_matches(parent, expected_parent):
     normalized_parent = phase_normalize_positive_pid(parent)
     normalized_expected = phase_normalize_positive_pid(expected_parent)
@@ -1111,6 +1254,35 @@ def assert_phase_parent_pid_fixture():
     assert not phase_parent_pid_matches(missing_record.get("ppid"), direct_pid)
 
 assert_phase_parent_pid_fixture()
+
+def assert_phase_pgid_fixture():
+    same_pgid = 66966
+    assert phase_pgid_matches(same_pgid, str(same_pgid))
+    assert phase_pgid_matches(str(same_pgid), same_pgid)
+    assert phase_pgid_matches(PHASE_PID_MAX, str(PHASE_PID_MAX))
+    assert not phase_pgid_matches(same_pgid, "66967")
+    assert not phase_pgid_matches("66967", same_pgid)
+    invalid_values = (
+        0,
+        -1,
+        None,
+        "",
+        "not-a-pgid",
+        "0",
+        66966.0,
+        True,
+        False,
+        "１２３",
+        PHASE_PID_MAX + 1,
+        str(PHASE_PID_MAX + 1),
+        "9" * 100,
+    )
+    for invalid in invalid_values:
+        assert not phase_pgid_matches(invalid, same_pgid), invalid
+        assert not phase_pgid_matches(same_pgid, invalid), invalid
+        assert not phase_pgid_matches(invalid, invalid), invalid
+
+assert_phase_pgid_fixture()
 
 def assert_phase_command_fingerprint_fixture():
     command = "python3 /private/tmp/phase-direct.runtime.py phase-generation"
@@ -2938,7 +3110,7 @@ def reserve_phase_pgid_escape_identity(process_id, _initial):
     saved = phase_read_identity_record(phase_saved_record, "saved-only")
     if identity is None or saved is None:
         raise AssertionError("PGID escape actor was not ready before reservation")
-    if saved["pgid"] != identity["pgid"]:
+    if not phase_pgid_matches(saved["pgid"], identity["pgid"]):
         raise AssertionError("saved-only actor was not initially in the direct group")
     phase_escape_initial_observation = dict(saved)
     return identity
@@ -3487,7 +3659,10 @@ def run_live_pgid_escape_focus():
     assert status == 124
     actors = phase_signal_actor_entries()
     assert phase_escape_initial_observation is not None
-    assert phase_escape_initial_observation["pgid"] == actors["direct-managed"]["pgid"]
+    assert phase_pgid_matches(
+        phase_escape_initial_observation["pgid"],
+        actors["direct-managed"]["pgid"],
+    )
     initial_record = phase_read_identity_record(phase_escape_initial_record, "saved-only")
     assert initial_record is not None
     assert initial_record["pid"] == phase_escape_initial_observation["pid"]
