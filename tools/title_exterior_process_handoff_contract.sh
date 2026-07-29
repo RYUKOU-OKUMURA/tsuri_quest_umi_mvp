@@ -3879,7 +3879,10 @@ def run_case(label, code, expected_status, reserve, scan_error=False, transient_
         ]
         if phase_case:
             command.append(phase_generation)
+        before_coordinator_count = len(coordinators)
         status = runner.main(command)
+        assert len(coordinators) == before_coordinator_count + 1, (label, len(coordinators))
+        case_coordinator = coordinators[before_coordinator_count]
     finally:
         runner._reserve_process_identity = original_reserve
         runner._process_group_members = original_group_members
@@ -3891,24 +3894,24 @@ def run_case(label, code, expected_status, reserve, scan_error=False, transient_
         "label": label,
         "status": status,
         "coordinator": {
-            "completed": coordinators[-1].completed,
-            "result": coordinators[-1].result,
-            "failure": coordinators[-1].failure,
-            "invocation_count": coordinators[-1].invocation_count,
-            "emergency_invocations": coordinators[-1].emergency_invocations,
-            "wait_count": coordinators[-1].wait_count,
-            "wait_started": coordinators[-1].wait_started,
-            "wait_pending": coordinators[-1].wait_pending,
-            "wait_completed": coordinators[-1].wait_completed,
-            "term_group_ledger": sorted(coordinators[-1].term_group_ledger),
-            "kill_group_ledger": sorted(coordinators[-1].kill_group_ledger),
-            "term_process_ledger": sorted(coordinators[-1].term_process_ledger),
-            "kill_process_ledger": sorted(coordinators[-1].kill_process_ledger),
-            "term_direct_ledger": sorted(coordinators[-1].term_direct_ledger),
-            "kill_direct_ledger": sorted(coordinators[-1].kill_direct_ledger),
+            "completed": case_coordinator.completed,
+            "result": case_coordinator.result,
+            "failure": case_coordinator.failure,
+            "invocation_count": case_coordinator.invocation_count,
+            "emergency_invocations": case_coordinator.emergency_invocations,
+            "wait_count": case_coordinator.wait_count,
+            "wait_started": case_coordinator.wait_started,
+            "wait_pending": case_coordinator.wait_pending,
+            "wait_completed": case_coordinator.wait_completed,
+            "term_group_ledger": sorted(case_coordinator.term_group_ledger),
+            "kill_group_ledger": sorted(case_coordinator.kill_group_ledger),
+            "term_process_ledger": sorted(case_coordinator.term_process_ledger),
+            "kill_process_ledger": sorted(case_coordinator.kill_process_ledger),
+            "term_direct_ledger": sorted(case_coordinator.term_direct_ledger),
+            "kill_direct_ledger": sorted(case_coordinator.kill_direct_ledger),
             "group_unverified": {
                 str(signum): sorted(groups)
-                for signum, groups in coordinators[-1].group_unverified.items()
+                for signum, groups in case_coordinator.group_unverified.items()
             },
         },
         "log": str(root / f"{label}.log"),
@@ -3917,22 +3920,22 @@ def run_case(label, code, expected_status, reserve, scan_error=False, transient_
         json.dumps(observation, sort_keys=True) + "\n", encoding="utf-8"
     )
     assert status == expected_status, (label, status)
-    assert coordinators[-1].wait_count == expected_wait_count, (label, coordinators[-1].wait_count)
-    assert coordinators[-1].completed == expected_completed, label
-    assert coordinators[-1].result == expected_result, label
-    assert coordinators[-1].invocation_count == expected_invocation_count, label
-    assert coordinators[-1].emergency_invocations == expected_emergency_invocations, label
+    assert case_coordinator.wait_count == expected_wait_count, (label, case_coordinator.wait_count)
+    assert case_coordinator.completed == expected_completed, label
+    assert case_coordinator.result == expected_result, label
+    assert case_coordinator.invocation_count == expected_invocation_count, label
+    assert case_coordinator.emergency_invocations == expected_emergency_invocations, label
     if expected_wait_count:
-        assert coordinators[-1].wait_completed, label
+        assert case_coordinator.wait_completed, label
     if transient_term_scan:
         assert term_scan_calls[0] >= 2, (label, term_scan_calls[0])
     if expected_empty_ledgers is None:
         expected_empty_ledgers = expected_status != 125
     if expected_empty_ledgers:
-        assert not coordinators[-1].term_group_ledger, label
-        assert not coordinators[-1].kill_group_ledger, label
-        assert not coordinators[-1].term_process_ledger, label
-        assert not coordinators[-1].kill_process_ledger, label
+        assert not case_coordinator.term_group_ledger, label
+        assert not case_coordinator.kill_group_ledger, label
+        assert not case_coordinator.term_process_ledger, label
+        assert not case_coordinator.kill_process_ledger, label
     return status
 
 def phase_case_run(*args, **kwargs):

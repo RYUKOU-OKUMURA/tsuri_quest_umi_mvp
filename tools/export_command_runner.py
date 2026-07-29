@@ -23,6 +23,7 @@ from typing import Callable
 TIMEOUT_EXIT_CODE = 124
 PROCESS_GROUP_CLEANUP_EXIT_CODE = 125
 DEFAULT_TERM_GRACE_SECONDS = 1.0
+MACOS_LSOF_TIMEOUT_SECONDS = 5.0
 DEFAULT_SURVIVOR_EXIT_POLICY = "strict"
 PRESERVE_SURVIVOR_EXIT_POLICY = "preserve-original-on-verified-cleanup"
 SURVIVOR_EXIT_POLICIES = frozenset(
@@ -391,7 +392,7 @@ def _scan_macos_fd_holders(
             check=False,
             capture_output=True,
             text=True,
-            timeout=1.0,
+            timeout=MACOS_LSOF_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise OwnerLeaseError(f"lsof lease scan failed: {error}") from error
