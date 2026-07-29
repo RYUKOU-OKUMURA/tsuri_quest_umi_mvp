@@ -5426,12 +5426,26 @@ def verify_retired_top_level_absence() -> None:
         retired_binding.verify_source_absent()
 
 
+def verify_final_home_root_top_level_empty() -> None:
+    root_path_is_bound(parent_fd, root_fd)
+    try:
+        top_names = set(os.listdir(root_fd))
+    except OSError as error:
+        fail(f"HOME root top-level enumeration failed: {error}")
+    if top_names:
+        fail(
+            "HOME root has top-level entries after final retirement: "
+            f"{sorted(top_names)}"
+        )
+
+
 def finish_home_quarantine_after_public_absence() -> None:
     verify_retired_top_level_absence()
     quarantine_manager.finish()
     # This final finite observation is the HOME retirement rc=0 linearization.
     # A later external creation is a new event and remains untouched.
     verify_retired_top_level_absence()
+    verify_final_home_root_top_level_empty()
 
 
 try:

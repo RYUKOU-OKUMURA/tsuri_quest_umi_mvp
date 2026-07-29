@@ -109,6 +109,18 @@ first_guard = home_finish_source.index("verify_retired_top_level_absence()")
 manager_finish = home_finish_source.index("quarantine_manager.finish()")
 last_guard = home_finish_source.rindex("verify_retired_top_level_absence()")
 assert first_guard < manager_finish < last_guard
+final_root_guard = home_finish_source.index(
+    "verify_final_home_root_top_level_empty()"
+)
+assert manager_finish < last_guard < final_root_guard
+final_root_source = ast.get_source_segment(
+    home_source,
+    home_functions["verify_final_home_root_top_level_empty"],
+)
+assert final_root_source is not None
+assert "os.listdir(root_fd)" in final_root_source
+assert "except OSError as error" in final_root_source
+assert "fail(f\"HOME root top-level enumeration failed: {error}\")" in final_root_source
 assert home_source.rfind(
     "finish_home_quarantine_after_public_absence()"
 ) > home_source.rfind("if os.listdir(root_fd)")
@@ -169,6 +181,7 @@ class FakeOS:
             (SOURCE_FD, SOURCE_NAME): self.original,
         }
         self.stat_errors: dict[tuple[int, str], OSError] = {}
+        self.listdir_errors: dict[int, OSError] = {}
         self.inject_after_isolate = False
         self.inject_after_unlink = False
         self.isolated_slot = ""
@@ -191,6 +204,9 @@ class FakeOS:
 
     def listdir(self, descriptor: int):
         self.events.append(("listdir", descriptor))
+        error = self.listdir_errors.get(descriptor)
+        if error is not None:
+            raise error
         return sorted(name for parent, name in self.entries if parent == descriptor)
 
     def unlink(self, name: str, *, dir_fd: int):
@@ -248,6 +264,21 @@ class HomeFakeOS(FakeOS):
         }
         self.inject_after_library_rmdir = False
         self.inject_during_finish = False
+        self.inject_novel_during_finish = None
+        self.novel_entries = {
+            "regular": (
+                "finish-novel-file",
+                node(9010, stat.S_IFREG | 0o600, uid=2000),
+            ),
+            "directory": (
+                "finish-novel-directory",
+                node(9011, stat.S_IFDIR | 0o700, uid=2000),
+            ),
+            "symlink": (
+                "finish-novel-symlink",
+                node(9012, stat.S_IFLNK | 0o777, uid=2000),
+            ),
+        }
 
     def rmdir(self, name: str, *, dir_fd: int):
         self.events.append(("rmdir", dir_fd, name))
@@ -355,6 +386,21 @@ def build_home_world():
                 "inject-during-home-finish",
                 HOME_FD,
                 HOME_PUBLIC_NAME,
+            ))
+        elif (
+            fake.inject_novel_during_finish is not None
+            and source_fd == SOURCE_FD
+            and value is fake.quarantine
+        ):
+            kind = fake.inject_novel_during_finish
+            fake.inject_novel_during_finish = None
+            name, occupant = fake.novel_entries[kind]
+            fake.entries[(HOME_FD, name)] = occupant
+            fake.events.append((
+                "inject-during-home-finish-novel",
+                HOME_FD,
+                name,
+                kind,
             ))
 
     namespace["_same_state_os"] = fake
@@ -502,6 +548,8 @@ def run_home_retirement(
     *,
     inject_after_rmdir: bool = False,
     inject_during_finish: bool = False,
+    inject_novel_during_finish=None,
+    inject_listdir_error_after_finish: bool = False,
 ) -> None:
     fake, manager = build_home_world()
     retired_bindings: list[object] = []
@@ -534,7 +582,7 @@ def run_home_retirement(
         return descriptor, held
 
     def fail(message: str) -> None:
-        raise AssertionError(message)
+        raise namespace["SameStateIsolationRefused"](message)
 
     home_runtime = {
         "os": fake,
@@ -551,6 +599,7 @@ def run_home_retirement(
     runtime_nodes = [
         home_functions["retire_tree"],
         home_functions["verify_retired_top_level_absence"],
+        home_functions["verify_final_home_root_top_level_empty"],
         home_functions["finish_home_quarantine_after_public_absence"],
     ]
     runtime_tree = ast.Module(body=runtime_nodes, type_ignores=[])
@@ -623,6 +672,12 @@ def run_home_retirement(
     )
 
     fake.inject_during_finish = inject_during_finish
+    fake.inject_novel_during_finish = inject_novel_during_finish
+    if inject_listdir_error_after_finish:
+        fake.listdir_errors[HOME_FD] = OSError(
+            errno.EIO,
+            "enumeration denied",
+        )
     if inject_during_finish:
         message = refusal(
             home_runtime["finish_home_quarantine_after_public_absence"]
@@ -641,6 +696,37 @@ def run_home_retirement(
             )
             for event in fake.events
         )
+    elif inject_novel_during_finish is not None:
+        message = refusal(
+            home_runtime["finish_home_quarantine_after_public_absence"]
+        )
+        assert "top-level entries after final retirement" in message
+        novel_name, novel_occupant = fake.novel_entries[
+            inject_novel_during_finish
+        ]
+        assert fake.entries[(HOME_FD, novel_name)] is novel_occupant
+        assert any(
+            event == (
+                "inject-during-home-finish-novel",
+                HOME_FD,
+                novel_name,
+                inject_novel_during_finish,
+            )
+            for event in fake.events
+        )
+        assert_public_not_a_mutation_target(fake, HOME_FD, novel_name)
+    elif inject_listdir_error_after_finish:
+        message = refusal(
+            home_runtime["finish_home_quarantine_after_public_absence"]
+        )
+        assert "top-level enumeration failed" in message
+        assert (HOME_FD, HOME_PUBLIC_NAME) not in fake.entries
+        assert not any(value is fake.quarantine for value in fake.entries.values())
+        assert_public_not_a_mutation_target(
+            fake,
+            HOME_FD,
+            HOME_PUBLIC_NAME,
+        )
     else:
         home_runtime["finish_home_quarantine_after_public_absence"]()
         assert (HOME_FD, HOME_PUBLIC_NAME) not in fake.entries
@@ -655,13 +741,17 @@ def run_home_retirement(
 
 run_home_retirement(inject_after_rmdir=True)
 run_home_retirement(inject_during_finish=True)
+for novel_kind in ("regular", "directory", "symlink"):
+    run_home_retirement(inject_novel_during_finish=novel_kind)
+run_home_retirement(inject_listdir_error_after_finish=True)
 run_home_retirement()
 
 print(
     "same-state-public-name-guard-static: "
     "rc125=occupied,parent-changed,non-enoent,post-delete "
     "occupant=retained original=private-before-delete "
-    "home=nested,rmdir-reoccupation,finish-reoccupation,normal "
+    "home=nested,rmdir-reoccupation,finish-reoccupation,finish-novel-regular,"
+    "finish-novel-directory,finish-novel-symlink,finish-listdir-error,normal "
     "finish=after-final-absence mutation-target=private-only"
 )
 PY
