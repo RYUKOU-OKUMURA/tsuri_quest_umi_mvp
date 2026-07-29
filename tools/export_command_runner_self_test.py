@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shlex
 import shutil
 import signal
 import subprocess
@@ -17,6 +16,7 @@ import time
 RUNNER = Path(__file__).with_name("export_command_runner.py").resolve()
 NEGATIVE_LOG_CONTRACT = Path(__file__).with_name("export_negative_log_contract.py").resolve()
 EXPORT_SCRIPT = Path(__file__).with_name("export_launch_verify.sh").resolve()
+GUARD_SCRIPT = Path(__file__).with_name("title_visual_qa_guard_check.sh").resolve()
 PERSIST_CONTRACT_SCRIPT = Path(__file__).with_name("title_exterior_visual_qa_persist_contract.sh").resolve()
 PERSIST_SCRIPT = Path(__file__).with_name("title_exterior_visual_qa_persist.sh").resolve()
 
@@ -31,29 +31,17 @@ for negative_log in ("user_dir_mismatch.log", "unknown_phase.log"):
     assert calls[0].split()[-2:] == ["no", "\\"], f"負fixtureのERRORを集約stdoutへreplayしています: {negative_log}"
 
 
-# 実際のwrapper関数を一時shellで呼び、負fixture相当のERRORが個別logだけに残り、
-# stdoutへreplayされず、子commandのnonzeroも保持されることを動的に検証する。
-function_start = export_script.index("run_export_command() {")
-function_end = export_script.index("\n}\n\nBUILD_PARENT", function_start) + 2
-run_export_command_function = export_script[function_start:function_end]
-with tempfile.TemporaryDirectory(prefix="export-no-replay-") as temporary:
-    replay_root = Path(temporary)
-    replay_log = replay_root / "negative.log"
-    replay_command = "import sys; print('ERROR: EXPORT_LAUNCH_PREFLIGHT_FAILED: phase=create expected=/tmp/e actual=/tmp/a'); raise SystemExit(7)"
-    shell_script = "\n".join(
-        [
-            "set -u",
-            f"COMMAND_RUNNER={shlex.quote(str(RUNNER))}",
-            "TERM_GRACE_SECONDS=0.1",
-            "ACTIVE_RUNNER_PID=",
-            run_export_command_function,
-            f"run_export_command 2 {shlex.quote(str(replay_log))} no python3 -c {shlex.quote(replay_command)}",
-        ]
-    )
-    replay_result = subprocess.run(["bash", "-c", shell_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    assert replay_result.returncode == 7
-    assert replay_result.stdout == b""
-    assert "EXPORT_LAUNCH_PREFLIGHT_FAILED" in replay_log.read_text(encoding="utf-8")
+# Policy and consumer ownership are source-level contracts.  The wrapper focus
+# below exercises the production lifecycle; it must not be replaced by a
+# hand-copied function fixture with incomplete set -u state.
+runner_source = RUNNER.read_text(encoding="utf-8")
+guard_source = GUARD_SCRIPT.read_text(encoding="utf-8")
+assert 'DEFAULT_SURVIVOR_EXIT_POLICY = "strict"' in runner_source
+assert 'PRESERVE_SURVIVOR_EXIT_POLICY = "preserve-original-on-verified-cleanup"' in runner_source
+assert "unknown survivor exit policy" in runner_source
+assert "--survivor-exit-policy preserve-original-on-verified-cleanup" in guard_source
+assert "--survivor-exit-policy" not in export_script
+assert "--runner-wrapper-focus" in export_script
 
 
 def run_negative_log_contract(log_path: Path, expected_error: str) -> subprocess.CompletedProcess[bytes]:
@@ -97,6 +85,7 @@ def invoke(
     timeout: str = "2",
     grace: str = "0.1",
     echo: bool = False,
+    survivor_exit_policy: str | None = None,
     environment: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     arguments = [
@@ -112,6 +101,8 @@ def invoke(
     ]
     if echo:
         arguments.append("--echo")
+    if survivor_exit_policy is not None:
+        arguments.extend(["--survivor-exit-policy", survivor_exit_policy])
     arguments.extend(["--", *command])
     return subprocess.run(
         arguments,
@@ -241,8 +232,24 @@ def short_lived_descendant_command(ready: Path, marker: Path, pid_path: Path) ->
 with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as temporary:
     root = Path(temporary)
 
+    invalid_policy = invoke(
+        root / "invalid-policy.log",
+        [sys.executable, "-c", "raise SystemExit(0)"],
+        survivor_exit_policy="unknown-policy",
+    )
+    assert invalid_policy.returncode == 125
+
     focus_parent = Path(tempfile.mkdtemp(prefix="tsuri_export_focus_parent.", dir="/private/tmp"))
     try:
+        assert not list(focus_parent.iterdir())
+        wrapper_focus = invoke(
+            root / "wrapper_focus.log",
+            ["bash", str(EXPORT_SCRIPT), "--runner-wrapper-focus"],
+            timeout="30",
+            grace="1",
+            environment={**os.environ, "TSURI_EXPORT_FOCUS_PARENT": str(focus_parent)},
+        )
+        assert wrapper_focus.returncode == 0, wrapper_focus
         assert not list(focus_parent.iterdir())
         lifecycle_focus = invoke(
             root / "lifecycle_focus.log",
@@ -292,6 +299,21 @@ with tempfile.TemporaryDirectory(prefix="export-command-runner-test-") as tempor
         assert "cleaned surviving owned process after command exit" in early_log.read_text()
         assert_process_gone(int(early_pid_path.read_text()))
         assert not early_marker.exists(), f"親exit {parent_exit}後のdescendantがmarkerを書きました"
+
+    preserve_ready = root / "preserve_ready"
+    preserve_marker = root / "preserve_marker"
+    preserve_pid_path = root / "preserve.pid"
+    preserve_log = root / "preserve.log"
+    preserved = invoke(
+        preserve_log,
+        early_exit_descendant_command(preserve_ready, preserve_marker, preserve_pid_path, 0),
+        survivor_exit_policy="preserve-original-on-verified-cleanup",
+    )
+    assert preserved.returncode == 0
+    assert preserve_ready.is_file() and preserve_pid_path.is_file()
+    assert "verified survivor cleanup; preserving command exit 0" in preserve_log.read_text()
+    assert_process_gone(int(preserve_pid_path.read_text()))
+    assert not preserve_marker.exists()
 
     short_ready = root / "short_lived_ready"
     short_marker = root / "short_lived_marker"
