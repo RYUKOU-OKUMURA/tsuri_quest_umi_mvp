@@ -543,6 +543,7 @@ if [[ "$short_lived_identity_focus" == "1" ]]; then
     cat >"$short_lived_identity_fixture" <<'PY'
 import importlib.util
 import atexit
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -771,13 +772,16 @@ def phase_update_record(entry):
         return False
     if current is None or not parent:
         return False
+    command = phase_command_fingerprint(current["command"])
+    if command is None:
+        return False
     entry.update({
         "start": current["start"],
         "process_generation": current["generation"],
         "parent": parent,
         "pgid": current["pgid"],
         "sid": session,
-        "command": current["command"],
+        "command": command,
     })
     entry["key"] = phase_registry_key(
         entry["generation"], entry["role"], entry["pid"], entry["process_generation"]
@@ -889,6 +893,8 @@ def phase_read_identity_record(path, role):
     required = ("pid", "start", "ppid", "pgid", "sid", "state", "command", "process_generation", "role", "generation")
     if any(not record.get(field) for field in required):
         return None
+    if not phase_identity_record_fields_are_valid(record):
+        return None
     try:
         if any(int(record[field]) <= 0 for field in ("pid", "ppid", "pgid", "sid")):
             return None
@@ -992,6 +998,68 @@ def phase_capture_popen(*args, **kwargs):
     phase_register_record("direct-managed", process.pid, process, phase_generation)
     return process
 
+def phase_command_fingerprint(command):
+    if not isinstance(command, str) or not command:
+        return None
+    return "sha256:" + hashlib.sha256(command.encode("utf-8")).hexdigest()
+
+def phase_command_fingerprint_is_valid(value):
+    return (
+        isinstance(value, str)
+        and value.startswith("sha256:")
+        and len(value) == len("sha256:") + 64
+        and all(character in "0123456789abcdef" for character in value[len("sha256:"):])
+    )
+
+def phase_command_matches(current, expected):
+    if not isinstance(current, str) or not current or not isinstance(expected, str):
+        return False
+    if not phase_command_fingerprint_is_valid(expected):
+        return False
+    return expected == phase_command_fingerprint(current)
+
+def phase_identity_record_fields_are_valid(record):
+    return (
+        isinstance(record, dict)
+        and phase_command_fingerprint_is_valid(record.get("command"))
+        and isinstance(record.get("state"), str)
+        and bool(record["state"])
+        and not record["state"].startswith("Z")
+    )
+
+def phase_identity_record_matches_command(record, command):
+    if not isinstance(record, dict):
+        return False
+    return phase_command_matches(command, record.get("command"))
+
+def assert_phase_command_fingerprint_fixture():
+    command = "python3 /private/tmp/phase-direct.runtime.py phase-generation"
+    fingerprint = phase_command_fingerprint(command)
+    mutated_fingerprint = fingerprint[:-1] + ("0" if fingerprint[-1] != "0" else "1")
+    valid_record = {"command": fingerprint, "state": "S"}
+    assert isinstance(fingerprint, str)
+    assert phase_command_fingerprint_is_valid(fingerprint)
+    assert phase_command_fingerprint("") is None
+    assert not phase_command_fingerprint_is_valid(command)
+    assert not phase_command_fingerprint_is_valid(fingerprint[:-1] + "g")
+    assert phase_command_matches(command, fingerprint)
+    assert not phase_command_matches(command + "x", fingerprint)
+    assert not phase_command_matches("", fingerprint)
+    assert not phase_command_matches(command, fingerprint[:-1] + "g")
+    assert not phase_command_matches(command, command)
+    assert phase_identity_record_fields_are_valid(valid_record)
+    assert not phase_identity_record_fields_are_valid({**valid_record, "command": command})
+    assert not phase_identity_record_fields_are_valid({**valid_record, "command": fingerprint[:-1] + "g"})
+    assert not phase_identity_record_fields_are_valid({**valid_record, "state": ""})
+    assert not phase_identity_record_fields_are_valid({**valid_record, "state": "Z"})
+    for record_name in ("initial", "moved"):
+        assert phase_identity_record_matches_command(valid_record, command), record_name
+        assert not phase_identity_record_matches_command({"command": command}, command), record_name
+        assert not phase_identity_record_matches_command({"command": fingerprint[:-1] + "g"}, command), record_name
+        assert not phase_identity_record_matches_command({"command": mutated_fingerprint}, command), record_name
+
+assert_phase_command_fingerprint_fixture()
+
 def phase_record_matches(entry):
     if entry.get("generation") != phase_generation:
         return False
@@ -1052,7 +1120,7 @@ def phase_record_matches(entry):
         and parent_matches
         and current["pgid"] == entry["pgid"]
         and session == entry["sid"]
-        and current["command"] == entry["command"]
+        and phase_command_matches(current["command"], entry["command"])
     )
 
 def phase_current_matches_record(record):
@@ -1072,7 +1140,7 @@ def phase_current_matches_record(record):
         and parent == str(record["ppid"])
         and current["pgid"] == str(record["pgid"])
         and session == str(record["sid"])
-        and current["command"] == record["command"]
+        and phase_command_matches(current["command"], record["command"])
         and record.get("generation") == phase_generation
     )
 
@@ -1483,12 +1551,18 @@ def run_case(label, code, expected_status, reserve, scan_error=False, transient_
             phase_escape_initial_observation = dict(observed)
             if phase_escape_initial_observation["pgid"] != saved_identity["pgid"]:
                 raise AssertionError("saved-only actor was not observed in the managed group")
+            observed_command = phase_command_fingerprint(
+                phase_escape_initial_observation.get("command")
+            )
+            if observed_command is None:
+                raise AssertionError("saved-only actor command identity was unavailable")
             observed_record = {
                 **phase_escape_initial_observation,
                 "process_generation": phase_escape_initial_observation["generation"],
                 "ppid": runner._process_field(int(saved_record["pid"]), "ppid"),
                 "sid": str(os.getsid(int(saved_record["pid"]))),
                 "state": runner._process_field(int(saved_record["pid"]), "stat"),
+                "command": observed_command,
                 "role": "saved-only",
                 "generation": phase_generation,
             }
@@ -2358,6 +2432,51 @@ phase_dynamic_import_template = (
 )
 phase_generation_tools = (
     phase_dynamic_import_template
+    + "import hashlib\n"
+    + "IDENTITY_STABLE_FIELDS=('pid', 'start', 'ppid', 'pgid', 'sid', 'command', 'process_generation')\n"
+    + "def command_identity(command):\n"
+    + "    if not isinstance(command, str) or not command:\n"
+    + "        raise RuntimeError('process command identity was unavailable')\n"
+    + "    return 'sha256:' + hashlib.sha256(command.encode('utf-8')).hexdigest()\n"
+    + "def command_fingerprint_is_valid(value):\n"
+    + "    return (\n"
+    + "        isinstance(value, str)\n"
+    + "        and value.startswith('sha256:')\n"
+    + "        and len(value) == len('sha256:') + 64\n"
+    + "        and all(character in '0123456789abcdef' for character in value[len('sha256:'):])\n"
+    + "    )\n"
+    + "def identity_samples_match(first, second):\n"
+    + "    if not isinstance(first, dict) or not isinstance(second, dict):\n"
+    + "        return False\n"
+    + "    required_fields=IDENTITY_STABLE_FIELDS + ('state',)\n"
+    + "    if any(not sample.get(field) for sample in (first, second) for field in required_fields):\n"
+    + "        return False\n"
+    + "    if any(not isinstance(sample.get('state'), str) for sample in (first, second)):\n"
+    + "        return False\n"
+    + "    if any(sample['state'].startswith('Z') for sample in (first, second)):\n"
+    + "        return False\n"
+    + "    if any(not command_fingerprint_is_valid(sample['command']) for sample in (first, second)):\n"
+    + "        return False\n"
+    + "    return all(first[field] == second[field] for field in IDENTITY_STABLE_FIELDS)\n"
+    + "def assert_identity_sampling_fixture():\n"
+    + "    stable={'pid': 1, 'start': 'start', 'ppid': 2, 'pgid': 3, 'sid': 4, 'command': 'sha256:' + 'a' * 64, 'process_generation': 'darwin:1:1', 'state': 'S'}\n"
+    + "    transitioned={**stable, 'state': 'Ss'}\n"
+    + "    assert identity_samples_match(stable, transitioned)\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'state': 'Z'})\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'state': ''})\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'state': 1})\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'command': ''})\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'command': 'python3 phase-direct.py phase-generation'})\n"
+    + "    mutated_command = stable['command'][:-1] + ('0' if stable['command'][-1] != '0' else '1')\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'command': mutated_command})\n"
+    + "    assert command_identity('x') != command_identity('x!')\n"
+    + "    try:\n"
+    + "        command_identity('')\n"
+    + "    except RuntimeError:\n"
+    + "        pass\n"
+    + "    else:\n"
+    + "        raise AssertionError('empty command identity was accepted')\n"
+    + "assert_identity_sampling_fixture()\n"
     + "def precise_generation_for_pid(pid):\n"
     + "    return _generation_runner._precise_generation_token(int(pid))\n"
 )
@@ -2411,14 +2530,15 @@ def _ps_field(pid, field):
 
 def _identity_sample(pid):
     pid = int(pid)
+    command = _ps_field(pid, "command")
     sample = {
         "pid": pid,
         "start": _ps_field(pid, "lstart"),
         "ppid": int(_ps_field(pid, "ppid")),
         "pgid": int(_ps_field(pid, "pgid")),
-        "sid": int(_ps_field(pid, "sid")),
+        "sid": os.getsid(pid),
         "state": _ps_field(pid, "stat"),
-        "command": _ps_field(pid, "command"),
+        "command": command_identity(command),
         "process_generation": precise_generation_for_pid(pid),
     }
     if (
@@ -2438,7 +2558,7 @@ def identity_for_pid(pid, role, generation):
     previous = None
     for _attempt in range(2):
         current = _identity_sample(pid)
-        if previous == current:
+        if previous is not None and identity_samples_match(previous, current):
             return {**current, "role": role, "generation": generation}
         previous = current
         time.sleep(0.01)
@@ -2572,6 +2692,10 @@ def read_identity(path, expected_role, expected_generation, root_dir):
     required = ("pid", "start", "ppid", "pgid", "sid", "state", "command", "process_generation", "role", "generation")
     if any(not record.get(field) for field in required):
         return None
+    if not command_fingerprint_is_valid(record.get("command")):
+        return None
+    if not isinstance(record.get("state"), str) or not record["state"] or record["state"].startswith("Z"):
+        return None
     try:
         if any(int(record[field]) <= 0 for field in ("pid", "ppid", "pgid", "sid")):
             return None
@@ -2590,7 +2714,7 @@ phase_holder_code = (
     "    sys.exit(125)\n"
     "record=read_identity(record_path, role, generation, root_dir)\n"
     "current=identity_for_pid(os.getpid(), role, generation)\n"
-    "if record != current:\n"
+    "if record is None or not identity_samples_match(record, current):\n"
     "    sys.exit(125)\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
     "while not cooperative_exit.exists():\n"
@@ -2612,7 +2736,7 @@ phase_saved_child_escape_code = (
     "os.setsid()\n"
     "def field(name):\n"
     "    return subprocess.check_output(['ps', '-o', name + '=', '-p', str(os.getpid())], text=True).strip()\n"
-    "payload=json.dumps({'pid': str(os.getpid()), 'start': field('lstart'), 'process_generation': precise_generation_for_pid(os.getpid()), 'ppid': field('ppid'), 'pgid': field('pgid'), 'sid': field('sid'), 'state': field('stat'), 'command': field('command'), 'role': 'saved-only', 'generation': generation}, sort_keys=True).encode('utf-8') + b'\\n'\n"
+    "payload=json.dumps({'pid': str(os.getpid()), 'start': field('lstart'), 'process_generation': precise_generation_for_pid(os.getpid()), 'ppid': field('ppid'), 'pgid': field('pgid'), 'sid': str(os.getsid(os.getpid())), 'state': field('stat'), 'command': command_identity(field('command')), 'role': 'saved-only', 'generation': generation}, sort_keys=True).encode('utf-8') + b'\\n'\n"
     "moved_fd=os.open(moved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)\n"
     "try:\n"
     "    os.write(moved_fd, payload); os.fsync(moved_fd)\n"
@@ -2636,7 +2760,7 @@ phase_direct_code = (
     f"root_anchor_text=':'.join(str(item) for item in {phase_root_anchor!r}); "
     "direct_first=identity_for_pid(os.getpid(), 'direct-managed', generation); "
     "direct_second=identity_for_pid(os.getpid(), 'direct-managed', generation)\n"
-    "if direct_first != direct_second:\n"
+    "if not identity_samples_match(direct_first, direct_second):\n"
     "    sys.exit(125)\n"
     "write_identity(direct_path, direct_first, root_dir)\n"
     "saved_child=subprocess.Popen([sys.executable, '-c', saved_code, str(cooperative_exit_local), generation], close_fds=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=False)\n"
@@ -2656,7 +2780,7 @@ phase_direct_code = (
     "            state = subprocess.check_output(['ps', '-o', 'stat=', '-p', str(child.pid)], text=True).strip()\n"
     "        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):\n"
     "            first = second = None; state = ''\n"
-    "        if first is not None and first == second and first['ppid'] == os.getpid() and state and not state.startswith('Z'):\n"
+    "        if first is not None and second is not None and identity_samples_match(first, second) and first['ppid'] == os.getpid() and state and not state.startswith('Z'):\n"
     "            stable = first\n"
     "            break\n"
     "        time.sleep(0.01)\n"
@@ -3038,11 +3162,19 @@ def run_live_pgid_escape_focus():
     assert initial_record is not None
     assert initial_record["pid"] == phase_escape_initial_observation["pid"]
     assert initial_record["start"] == phase_escape_initial_observation["start"]
+    assert phase_identity_record_matches_command(
+        initial_record,
+        phase_escape_initial_observation["command"],
+    )
     moved = phase_read_identity_record(phase_escape_moved_record, "saved-only")
     assert moved is not None
     assert moved["pid"] == phase_escape_initial_observation["pid"]
     assert moved["start"] == phase_escape_initial_observation["start"]
     assert moved["pgid"] != phase_escape_initial_observation["pgid"]
+    assert phase_identity_record_matches_command(
+        moved,
+        phase_escape_initial_observation["command"],
+    )
     assert phase_escape_release.exists()
     assert phase_release_observed
     for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
