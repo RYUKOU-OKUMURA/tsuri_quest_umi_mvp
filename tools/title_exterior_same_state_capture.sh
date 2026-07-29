@@ -5428,7 +5428,10 @@ def verify_retired_top_level_absence() -> None:
 
 def verify_final_home_root_top_level_empty() -> None:
     root_path_is_bound(parent_fd, root_fd)
-    top_names = set(os.listdir(root_fd))
+    try:
+        top_names = set(os.listdir(root_fd))
+    except OSError as error:
+        fail(f"HOME root top-level enumeration failed: {error}")
     if top_names:
         fail(
             "HOME root has top-level entries after final retirement: "
