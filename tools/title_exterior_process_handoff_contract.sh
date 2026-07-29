@@ -269,23 +269,33 @@ else:
     raise AssertionError("individual dynamic-import copy was not rejected")
 
 negative_registry = dict(phase_runtime_values["phase_runtime_snippet_registry"])
-negative_registry["phase_individual_copy"] = (
+negative_registry["phase_generation_tools"] = (
     "import importlib.util\n"
     "_generation_spec=importlib.util.spec_from_file_location('phase_mutant', 'stub.py')\n"
     "_generation_runner=importlib.util.module_from_spec(_generation_spec)\n"
     "sys.modules[_generation_spec.name]=_generation_runner\n"
     "_generation_spec.loader.exec_module(_generation_runner)\n"
 )
+ast.parse(negative_registry["phase_generation_tools"], filename="phase-runtime-negative")
+negative_helper_calls = []
+original_assert_dynamic_import_order = assert_dynamic_import_order
+def tracing_assert_dynamic_import_order(name, source):
+    negative_helper_calls.append(name)
+    return original_assert_dynamic_import_order(name, source)
+assert_dynamic_import_order = tracing_assert_dynamic_import_order
 try:
     validate_phase_snippet_registry(
         negative_registry,
-        set(PHASE_DYNAMIC_IMPORT_SNIPPET_NAMES) | {"phase_individual_copy"},
-        set(PHASE_RUNTIME_SNIPPET_NAMES) | {"phase_individual_copy"},
+        phase_runtime_values["phase_dynamic_import_snippet_names"],
+        PHASE_RUNTIME_SNIPPET_NAMES,
     )
 except AssertionError:
     pass
 else:
     raise AssertionError("sys-less individual dynamic-import copy was not rejected")
+finally:
+    assert_dynamic_import_order = original_assert_dynamic_import_order
+assert "phase_generation_tools" in negative_helper_calls
 
 tree = ast.parse(runner_source)
 functions = {
