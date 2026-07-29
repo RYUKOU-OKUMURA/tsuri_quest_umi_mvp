@@ -1,0 +1,685 @@
+#!/usr/bin/env python3
+"""Single-writer commit helpers for U-04 evidence files.
+
+The shell helpers use shlock for ownership discovery.  This module adds the
+missing final boundary: the current lock inode is held with flock while the
+owner/token/inode/ancestor identity is checked immediately before the
+replace.  If an old owner died and a new owner replaced the lock path, the
+old open inode and the current path no longer match, so the old writer fails
+closed instead of overwriting the new batch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import secrets
+import subprocess
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+class LockBoundaryError(RuntimeError):
+    """Raised when the evidence lock is no longer the saved owner."""
+
+
+_MUTEX_PARENT_FDS: dict[int, int] = {}
+_MUTEX_BASENAMES: dict[int, str] = {}
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8").strip()
+
+
+def _default_mutex_path(lock_path: Path) -> Path:
+    return Path(f"{lock_path}.mutex")
+
+
+def _default_token_path(lock_path: Path) -> Path:
+    return Path(f"{lock_path}.owner_token")
+
+
+def _has_symlink_component(path: Path) -> bool:
+    current = Path(path.root)
+    for component in path.parts[1:]:
+        current /= component
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _create_fixture_marker(path: Path, content: bytes = b"ready\n") -> None:
+    parent = path.parent
+    if (
+        path.name != "critical-ready"
+        or parent.resolve(strict=True) != parent
+        or parent.parent != Path("/private/tmp")
+        or not parent.name.startswith("tsuri_title_")
+        or os.stat(parent, follow_symlinks=False).st_uid != os.getuid()
+        or path.exists()
+        or path.is_symlink()
+    ):
+        raise LockBoundaryError("atomic critical ready marker is not an owned fresh fixture path")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, content)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _open_stable_mutex(mutex_path: Path) -> int:
+    """Open the never-unlinked companion mutex without following symlinks."""
+
+    parent = mutex_path.parent
+    if _has_symlink_component(parent):
+        raise LockBoundaryError("evidence mutex parent contains a symlink component")
+    try:
+        physical_parent = parent.resolve(strict=True)
+    except OSError as error:
+        raise LockBoundaryError("evidence mutex parent is unavailable") from error
+    if physical_parent != parent:
+        raise LockBoundaryError("evidence mutex parent is not physical")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec)
+    parent_stat = os.fstat(parent_fd)
+    try:
+        fd = os.open(mutex_path.name, os.O_RDWR | os.O_CREAT | nofollow | cloexec, 0o600, dir_fd=parent_fd)
+    except OSError as error:
+        os.close(parent_fd)
+        raise LockBoundaryError("evidence companion mutex could not be opened") from error
+    try:
+        result = os.fstat(fd)
+        current_parent = os.fstat(parent_fd)
+        path_result = os.stat(mutex_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(result.st_mode)
+            or result.st_uid != os.getuid()
+            or stat.S_IMODE(result.st_mode) != 0o600
+            or (current_parent.st_dev, current_parent.st_ino) != (parent_stat.st_dev, parent_stat.st_ino)
+            or (path_result.st_dev, path_result.st_ino) != (result.st_dev, result.st_ino)
+        ):
+            raise LockBoundaryError("evidence companion mutex is not an owned regular file")
+        _MUTEX_PARENT_FDS[fd] = parent_fd
+        return fd
+    except Exception:
+        os.close(fd)
+        os.close(parent_fd)
+        raise
+
+
+def _verify_stable_mutex_fd(fd: int) -> None:
+    parent_fd = _MUTEX_PARENT_FDS.get(fd)
+    if parent_fd is None:
+        raise LockBoundaryError("evidence companion mutex parent handle is unavailable")
+    mutex_stat = os.fstat(fd)
+    path_stat = os.stat(
+        _mutex_basename_from_fd(fd),
+        dir_fd=parent_fd,
+        follow_symlinks=False,
+    )
+    if (mutex_stat.st_dev, mutex_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+        raise LockBoundaryError("evidence companion mutex path entry changed")
+
+
+def _mutex_basename_from_fd(fd: int) -> str:
+    # The parent FD is intentionally held for the full flock lifetime.  The
+    # basename is attached once by _lock_mutex, avoiding pathname reopening.
+    basename = _MUTEX_BASENAMES.get(fd)
+    if basename is None:
+        raise LockBoundaryError("evidence companion mutex basename is unavailable")
+    return basename
+
+
+def _lock_mutex(mutex_path: Path) -> int:
+    fd = _open_stable_mutex(mutex_path)
+    _MUTEX_BASENAMES.setdefault(fd, mutex_path.name)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _verify_stable_mutex_fd(fd)
+    except Exception:
+        parent_fd = _MUTEX_PARENT_FDS.pop(fd, -1)
+        _MUTEX_BASENAMES.pop(fd, None)
+        os.close(fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
+        raise
+    return fd
+
+
+def _unlock_mutex(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        parent_fd = _MUTEX_PARENT_FDS.pop(fd, -1)
+        _MUTEX_BASENAMES.pop(fd, None)
+        os.close(fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
+
+
+def acquire_lock_once(
+    lock_path: Path,
+    token_path: Path,
+    mutex_path: Path,
+    owner_pid: str,
+) -> int:
+    """Attempt one mutex-protected shlock acquisition and token publish.
+
+    Return 75 for a live competing owner, 0 for success, and 125 for a
+    malformed/unowned fixture.  The companion mutex itself is never removed.
+    """
+
+    if not owner_pid.isdigit() or not _ancestor_contains(int(owner_pid)):
+        raise LockBoundaryError("evidence lock owner pid is not this helper's ancestor")
+    mutex_fd = _lock_mutex(mutex_path)
+    owner_token = secrets.token_hex(16)
+    parent_fd = -1
+    temp_name = ""
+    token_created = False
+    lock_created = False
+    lock_before: tuple[int, int] | None = None
+
+    def rollback_owned_lock(lock_identity: tuple[int, int] | None) -> None:
+        if not lock_created or lock_identity is None:
+            return
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            lock_fd = os.open(lock_path.name, os.O_RDONLY | nofollow | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+            try:
+                current = os.fstat(lock_fd)
+                current_pid = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
+                if (current.st_dev, current.st_ino) != lock_identity or current_pid != owner_pid:
+                    return
+            finally:
+                os.close(lock_fd)
+            if token_created:
+                try:
+                    os.unlink(token_path.name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+            os.unlink(lock_path.name, dir_fd=parent_fd)
+        except (OSError, UnicodeError):
+            # Do not unlink an identity that can no longer be proven ours.
+            return
+
+    try:
+        if lock_path.is_symlink() or token_path.is_symlink():
+            raise LockBoundaryError("evidence lock or token is a symlink")
+        parent_fd = os.open(lock_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            previous = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            lock_before = (previous.st_dev, previous.st_ino)
+        except FileNotFoundError:
+            lock_before = None
+        result = subprocess.run(
+            ["/usr/bin/shlock", "-p", owner_pid, "-f", str(lock_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            return 75
+        lock_stat = os.stat(lock_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        lock_identity = (lock_stat.st_dev, lock_stat.st_ino)
+        lock_created = lock_before != lock_identity
+        lock_fd = os.open(lock_path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+        try:
+            lock_owner = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
+        finally:
+            os.close(lock_fd)
+        try:
+            token_entry = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            token_exists = True
+        except FileNotFoundError:
+            token_entry = None
+            token_exists = False
+        if token_exists or token_path.is_symlink():
+            if token_entry is not None and stat.S_ISLNK(token_entry.st_mode):
+                raise LockBoundaryError("evidence lock token is a symlink")
+            token_fd = os.open(token_path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+            try:
+                existing_token = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
+            finally:
+                os.close(token_fd)
+            if lock_owner != owner_pid or not existing_token:
+                raise LockBoundaryError("existing evidence lock token is not proven to belong to this owner")
+            print(f"{owner_pid}\t{existing_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_entry.st_dev}:{token_entry.st_ino}")
+            return 0
+        fd, temp_name = tempfile.mkstemp(prefix=f".{token_path.name}.", dir=token_path.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (owner_token + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.link(Path(temp_name).name, token_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        token_created = True
+        token_stat = os.stat(token_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        print(f"{owner_pid}\t{owner_token}\t{lock_stat.st_dev}:{lock_stat.st_ino}\t{token_stat.st_dev}:{token_stat.st_ino}")
+        return 0
+    except (OSError, subprocess.SubprocessError) as error:
+        rollback_owned_lock((lock_stat.st_dev, lock_stat.st_ino) if "lock_stat" in locals() else None)
+        raise LockBoundaryError(f"evidence lock acquisition failed: {error}") from error
+    except LockBoundaryError:
+        rollback_owned_lock((lock_stat.st_dev, lock_stat.st_ino) if "lock_stat" in locals() else None)
+        raise
+    finally:
+        if temp_name:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+        if parent_fd >= 0:
+            os.close(parent_fd)
+        _unlock_mutex(mutex_fd)
+
+
+def _same_identity_under_mutex(
+    lock_path: Path,
+    token_path: Path,
+    lock_fd: int,
+    expected_pid: str,
+    expected_token: str,
+    expected_inode: str,
+    expected_token_inode: str,
+) -> None:
+    _same_identity(lock_path, token_path, lock_fd, expected_pid, expected_token, expected_inode, expected_token_inode)
+
+
+def _ancestor_contains(pid: int) -> bool:
+    current = os.getppid()
+    seen: set[int] = set()
+    while current > 1 and current not in seen:
+        if current == pid:
+            return True
+        seen.add(current)
+        try:
+            current = int(
+                __import__("subprocess").check_output(
+                    ["ps", "-o", "ppid=", "-p", str(current)],
+                    text=True,
+                    stderr=__import__("subprocess").DEVNULL,
+                ).strip()
+            )
+        except (ValueError, OSError, __import__("subprocess").CalledProcessError):
+            return False
+    return False
+
+
+def _same_identity(
+    lock_path: Path,
+    token_path: Path,
+    lock_fd: int,
+    expected_pid: str,
+    expected_token: str,
+    expected_inode: str,
+    expected_token_inode: str,
+) -> None:
+    token_fd = -1
+    try:
+        lock_stat = os.fstat(lock_fd)
+        token_fd = os.open(token_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        token_stat = os.fstat(token_fd)
+        if stat.S_ISLNK(token_stat.st_mode):
+            raise LockBoundaryError("evidence lock token is a symlink")
+        lock_path_stat = os.stat(lock_path, follow_symlinks=False)
+        token_path_stat = os.stat(token_path, follow_symlinks=False)
+        if (lock_path_stat.st_dev, lock_path_stat.st_ino) != (lock_stat.st_dev, lock_stat.st_ino):
+            raise LockBoundaryError("evidence lock path entry changed before atomic operation")
+        if (token_path_stat.st_dev, token_path_stat.st_ino) != (token_stat.st_dev, token_stat.st_ino):
+            raise LockBoundaryError("evidence lock token entry changed before atomic operation")
+        current_pid = os.pread(lock_fd, 4096, 0).decode("utf-8").strip()
+        current_token = os.pread(token_fd, 4096, 0).decode("utf-8").strip()
+    except (OSError, UnicodeError) as error:
+        raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
+    finally:
+        if token_fd >= 0:
+            os.close(token_fd)
+    if (
+        f"{lock_stat.st_dev}:{lock_stat.st_ino}" != expected_inode
+        or f"{token_stat.st_dev}:{token_stat.st_ino}" != expected_token_inode
+        or current_pid != expected_pid
+        or current_token != expected_token
+        or not expected_pid.isdigit()
+        or not _ancestor_contains(int(expected_pid))
+    ):
+        raise LockBoundaryError("evidence lock owner/token/inode/ancestor changed before atomic replace")
+
+
+def atomic_replace(
+    source: Path,
+    target: Path,
+    lock_path: Path,
+    token_path: Path,
+    expected_pid: str,
+    expected_token: str,
+    expected_inode: str,
+    expected_token_inode: str,
+    gate: Path | None = None,
+    mutex_path: Path | None = None,
+    critical_gate: Path | None = None,
+    critical_ready: Path | None = None,
+    timeout_seconds: float = 30.0,
+) -> None:
+    if source.is_symlink() or not source.is_file():
+        raise LockBoundaryError(f"atomic publish source is not a regular file: {source}")
+    if lock_path.is_symlink() or token_path.is_symlink():
+        raise LockBoundaryError("evidence lock path or token is a symlink")
+    if token_path != _default_token_path(lock_path):
+        raise LockBoundaryError("evidence lock token path must be lock-path.owner_token")
+    mutex_path = _default_mutex_path(lock_path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if gate is not None:
+        # Do not hold the lock inode while a test barrier is waiting. Holding
+        # flock here would block the new owner that the barrier is intended to
+        # admit, deadlocking the old writer before the final revalidation.
+        deadline = time.monotonic() + timeout_seconds
+        while gate.exists() or gate.is_symlink():
+            if time.monotonic() >= deadline:
+                raise LockBoundaryError("atomic publish barrier gate timed out")
+            time.sleep(0.05)
+    mutex_fd = _lock_mutex(mutex_path)
+    lock_fd = -1
+    try:
+        try:
+            lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
+        except OSError as error:
+            raise LockBoundaryError("evidence lock owner/token became unavailable before atomic replace") from error
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _same_identity(
+            lock_path,
+            token_path,
+            lock_fd,
+            expected_pid,
+            expected_token,
+            expected_inode,
+            expected_token_inode,
+        )
+        if gate is not None:
+            # The lock may have been replaced while the gate was held. Also
+            # reject a gate that was recreated during the final boundary.
+            if gate.exists() or gate.is_symlink():
+                raise LockBoundaryError("atomic publish barrier gate was recreated before atomic replace")
+            _same_identity(
+                lock_path,
+                token_path,
+                lock_fd,
+                expected_pid,
+                expected_token,
+                expected_inode,
+                expected_token_inode,
+            )
+        if critical_gate is not None:
+            gate_parent = critical_gate.parent
+            if (
+                critical_gate.is_symlink()
+                or not critical_gate.is_file()
+                or gate_parent.resolve(strict=True) != gate_parent
+                or gate_parent.parent != Path("/private/tmp")
+                or not gate_parent.name.startswith("tsuri_title_")
+                or os.stat(gate_parent, follow_symlinks=False).st_uid != os.getuid()
+            ):
+                raise LockBoundaryError("atomic critical gate is not an owned fixture file")
+            if critical_ready is not None:
+                _create_fixture_marker(critical_ready)
+            # This hook is test-only and is deliberately inside the shared
+            # companion mutex.  A competing acquire/release cannot cross this
+            # point until the gate is released, which proves that the final
+            # identity check and replace share one critical section.
+            deadline = time.monotonic() + timeout_seconds
+            while critical_gate.exists() or critical_gate.is_symlink():
+                if time.monotonic() >= deadline:
+                    raise LockBoundaryError("atomic critical barrier gate timed out")
+                time.sleep(0.05)
+            _same_identity(
+                lock_path,
+                token_path,
+                lock_fd,
+                expected_pid,
+                expected_token,
+                expected_inode,
+                expected_token_inode,
+            )
+        os.replace(source, target)
+    except (OSError, LockBoundaryError) as error:
+        if isinstance(error, LockBoundaryError):
+            raise
+        raise LockBoundaryError(f"atomic evidence replace failed: {error}") from error
+    finally:
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        _unlock_mutex(mutex_fd)
+
+
+def safe_remove_marker(
+    marker: Path,
+    expected_dev_inode: str,
+    expected_uid: int,
+    expected_content: bytes,
+) -> None:
+    """Quarantine and remove only the exact marker inode/content."""
+
+    parent = marker.parent
+    name = marker.name
+    if not name or "/" in name:
+        raise LockBoundaryError("barrier marker must use a simple basename")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+    quarantine_name = f".{name}.owned.{os.getpid()}.{secrets.token_hex(8)}"
+
+    def read_marker(fd: int) -> tuple[os.stat_result, bytes]:
+        result = os.fstat(fd)
+        content = bytearray()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            content.extend(chunk)
+        return result, bytes(content)
+
+    def matches(result: os.stat_result, content: bytes) -> bool:
+        return (
+            f"{result.st_dev}:{result.st_ino}" == expected_dev_inode
+            and result.st_uid == expected_uid
+            and content == expected_content
+        )
+
+    def restore_quarantined_marker(parent_fd: int, quarantine_fd: int) -> None:
+        try:
+            existing_fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+        except FileNotFoundError:
+            try:
+                os.link("marker", name, src_dir_fd=quarantine_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+                os.unlink("marker", dir_fd=quarantine_fd)
+                return
+            except FileExistsError as error:
+                raise LockBoundaryError("barrier marker replacement occupied original name") from error
+        else:
+            os.close(existing_fd)
+            raise LockBoundaryError("barrier marker replacement occupied original name")
+    quarantine_fd = -1
+    quarantine_created = False
+    moved = False
+    try:
+        os.mkdir(quarantine_name, 0o700, dir_fd=parent_fd)
+        quarantine_created = True
+        quarantine_fd = os.open(
+            quarantine_name,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow,
+            dir_fd=parent_fd,
+        )
+        try:
+            marker_fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            try:
+                marker_stat, content = read_marker(marker_fd)
+                if not matches(marker_stat, content):
+                    raise LockBoundaryError("barrier marker identity/content changed")
+            finally:
+                os.close(marker_fd)
+            # Re-open and revalidate immediately before rename.  The rename
+            # itself is the capture boundary; a replacement is quarantined and
+            # never blindly unlinked if it wins the name-swap race.
+            marker_fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            try:
+                marker_stat, content = read_marker(marker_fd)
+                if not matches(marker_stat, content):
+                    raise LockBoundaryError("barrier marker changed immediately before quarantine")
+            finally:
+                os.close(marker_fd)
+            os.rename(name, "marker", src_dir_fd=parent_fd, dst_dir_fd=quarantine_fd)
+            moved = True
+            moved_fd = os.open("marker", os.O_RDONLY | nofollow, dir_fd=quarantine_fd)
+            try:
+                moved_stat, moved_content = read_marker(moved_fd)
+                if not matches(moved_stat, moved_content):
+                    restore_quarantined_marker(parent_fd, quarantine_fd)
+                    raise LockBoundaryError("barrier marker quarantine identity/content changed")
+            finally:
+                os.close(moved_fd)
+            os.unlink("marker", dir_fd=quarantine_fd)
+        finally:
+            if quarantine_fd >= 0:
+                os.close(quarantine_fd)
+            if quarantine_created and not moved:
+                try:
+                    os.rmdir(quarantine_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+        os.rmdir(quarantine_name, dir_fd=parent_fd)
+    except (OSError, LockBoundaryError):
+        # Keep the quarantined inode for diagnosis. Never unlink a replacement
+        # now occupying the original name.
+        raise
+    finally:
+        os.close(parent_fd)
+
+
+def release_lock(
+    lock_path: Path,
+    token_path: Path,
+    expected_pid: str,
+    expected_token: str,
+    expected_inode: str,
+    expected_token_inode: str,
+    mutex_path: Path | None = None,
+) -> bool:
+    """Release only the exact saved lock, under an inode lock."""
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    mutex_path = _default_mutex_path(lock_path)
+    mutex_fd = _lock_mutex(mutex_path)
+    lock_fd = -1
+    try:
+        try:
+            lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
+        except OSError:
+            return False
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _same_identity(
+            lock_path,
+            token_path,
+            lock_fd,
+            expected_pid,
+            expected_token,
+            expected_inode,
+            expected_token_inode,
+        )
+        parent = lock_path.parent
+        parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+        try:
+            os.unlink(token_path.name, dir_fd=parent_fd)
+            os.unlink(lock_path.name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        return True
+    except (OSError, LockBoundaryError):
+        return False
+    finally:
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        _unlock_mutex(mutex_fd)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("try-acquire", "acquire", "replace", "release"))
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--target", type=Path)
+    parser.add_argument("--lock-path", type=Path, required=True)
+    parser.add_argument("--token-path", type=Path)
+    parser.add_argument("--expected-pid")
+    parser.add_argument("--expected-token")
+    parser.add_argument("--expected-inode")
+    parser.add_argument("--expected-token-inode")
+    parser.add_argument("--gate", type=Path)
+    parser.add_argument("--critical-gate", type=Path)
+    parser.add_argument("--critical-ready", type=Path)
+    parser.add_argument("--mutex-path", type=Path)
+    parser.add_argument("--owner-pid")
+    return parser
+
+
+def main() -> int:
+    args = _parser().parse_args()
+    expected_mutex_path = _default_mutex_path(args.lock_path)
+    if args.mutex_path is not None and args.mutex_path != expected_mutex_path:
+        print("evidence companion mutex must be lock-path.mutex", file=sys.stderr)
+        return 125
+    mutex_path = expected_mutex_path
+    expected_token_path = _default_token_path(args.lock_path)
+    if args.token_path is not None and args.token_path != expected_token_path:
+        print("evidence lock token must be lock-path.owner_token", file=sys.stderr)
+        return 125
+    args.token_path = expected_token_path
+    if args.mode in {"try-acquire", "acquire"}:
+        if not args.owner_pid:
+            print("atomic acquire requires owner pid", file=sys.stderr)
+            return 2
+        return acquire_lock_once(args.lock_path, args.token_path, mutex_path, args.owner_pid)
+    if args.mode == "replace":
+        if args.source is None or args.target is None or any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
+            print("atomic replace requires source and target", file=sys.stderr)
+            return 2
+        atomic_replace(
+            args.source,
+            args.target,
+            args.lock_path,
+            args.token_path,
+            args.expected_pid,
+            args.expected_token,
+            args.expected_inode,
+            args.expected_token_inode,
+            args.gate,
+            mutex_path,
+            args.critical_gate,
+            args.critical_ready,
+        )
+        return 0
+    if any(value is None for value in (args.expected_pid, args.expected_token, args.expected_inode, args.expected_token_inode)):
+        print("atomic release requires saved owner identity", file=sys.stderr)
+        return 2
+    return 0 if release_lock(
+        args.lock_path,
+        args.token_path,
+        args.expected_pid,
+        args.expected_token,
+        args.expected_inode,
+        args.expected_token_inode,
+        mutex_path,
+    ) else 125
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (LockBoundaryError, OSError) as error:
+        print(f"title exterior atomic boundary refused: {error}", file=sys.stderr)
+        raise SystemExit(125)
