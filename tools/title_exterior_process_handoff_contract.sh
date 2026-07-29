@@ -930,6 +930,8 @@ def phase_read_identity_record(path, role):
         return None
     if not phase_identity_record_fields_are_valid(record):
         return None
+    if phase_normalize_positive_pid(record.get("ppid")) is None:
+        return None
     try:
         if any(int(record[field]) <= 0 for field in ("pid", "ppid", "pgid", "sid")):
             return None
@@ -1067,6 +1069,49 @@ def phase_identity_record_matches_command(record, command):
         return False
     return phase_command_matches(command, record.get("command"))
 
+PHASE_PID_MAX = 2147483647
+
+def phase_normalize_positive_pid(value):
+    if type(value) is int:
+        return value if 0 < value <= PHASE_PID_MAX else None
+    if type(value) is not str or not value.isascii() or not value.isdigit():
+        return None
+    if len(value) > len(str(PHASE_PID_MAX)):
+        return None
+    try:
+        normalized = int(value, 10)
+    except ValueError:
+        return None
+    return normalized if 0 < normalized <= PHASE_PID_MAX else None
+
+def phase_parent_pid_matches(parent, expected_parent):
+    normalized_parent = phase_normalize_positive_pid(parent)
+    normalized_expected = phase_normalize_positive_pid(expected_parent)
+    return (
+        normalized_parent is not None
+        and normalized_expected is not None
+        and normalized_parent == normalized_expected
+    )
+
+def assert_phase_parent_pid_fixture():
+    saved_record = {"ppid": 47040}
+    direct_pid = 47040
+    numeric_string_record = {"ppid": "47040"}
+    assert phase_parent_pid_matches(PHASE_PID_MAX, str(PHASE_PID_MAX))
+    assert phase_parent_pid_matches(saved_record["ppid"], direct_pid)
+    assert phase_parent_pid_matches(numeric_string_record["ppid"], direct_pid)
+    assert not phase_parent_pid_matches("47041", direct_pid)
+    for invalid in (
+        0, -1, None, "", "not-a-pid", 47040.0, True, False,
+        PHASE_PID_MAX + 1, str(PHASE_PID_MAX + 1), "9" * 100, "１２３",
+    ):
+        assert not phase_parent_pid_matches(invalid, direct_pid), invalid
+        assert not phase_parent_pid_matches(saved_record["ppid"], invalid), invalid
+    missing_record = {}
+    assert not phase_parent_pid_matches(missing_record.get("ppid"), direct_pid)
+
+assert_phase_parent_pid_fixture()
+
 def assert_phase_command_fingerprint_fixture():
     command = "python3 /private/tmp/phase-direct.runtime.py phase-generation"
     fingerprint = phase_command_fingerprint(command)
@@ -1104,11 +1149,10 @@ def phase_record_matches(entry):
         session = str(os.getsid(entry["pid"]))
     except OSError:
         return False
-    parent_matches = parent == entry["parent"]
+    parent_matches = phase_parent_pid_matches(parent, entry.get("parent"))
     if not parent_matches and entry["role"] != "direct-managed":
-        try:
-            saved_parent_pid = int(entry["parent"])
-        except (TypeError, ValueError):
+        saved_parent_pid = phase_normalize_positive_pid(entry.get("parent"))
+        if saved_parent_pid is None:
             saved_parent_pid = -1
         direct_entry = next(
             (
@@ -1172,7 +1216,7 @@ def phase_current_matches_record(record):
         and not state.startswith("Z")
         and current["start"] == record["start"]
         and current["generation"] == record["process_generation"]
-        and parent == str(record["ppid"])
+        and phase_parent_pid_matches(parent, record.get("ppid"))
         and current["pgid"] == str(record["pgid"])
         and session == str(record["sid"])
         and phase_command_matches(current["command"], record["command"])
@@ -1402,7 +1446,10 @@ def phase_ready_identity(process_id):
             raise AssertionError(
                 f"phase direct marker identity mismatch: {direct_value} != {process_id}"
             )
-        if lease_record["ppid"] != direct_value or stdio_record["ppid"] != direct_value:
+        if (
+            not phase_parent_pid_matches(lease_record["ppid"], direct_value)
+            or not phase_parent_pid_matches(stdio_record["ppid"], direct_value)
+        ):
             raise AssertionError("holder record parent is not the exact direct actor")
         states = [runner._process_field(value, "stat") for value in (direct_value, lease_value, stdio_value)]
         if any(not state or state.startswith("Z") for state in states):
@@ -1443,7 +1490,7 @@ def phase_ready_identity(process_id):
         if any(holder.pid == lease_value for holder in secondary_holders):
             raise AssertionError("lease-only actor retained runner log FD")
         saved_record = phase_read_identity_record(phase_saved_record, "saved-only")
-        if saved_record is None or saved_record["ppid"] != str(direct_value):
+        if saved_record is None or not phase_parent_pid_matches(saved_record["ppid"], direct_value):
             time.sleep(0.01)
             continue
         if not phase_current_matches_record(saved_record):
