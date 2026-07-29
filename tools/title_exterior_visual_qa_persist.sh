@@ -1288,6 +1288,19 @@ def generation_or_none(pid):
         raise SystemExit(125)
     return token
 
+def session_or_none(pid):
+    try:
+        sid = os.getsid(pid)
+    except ProcessLookupError as error:
+        if candidate_churn(pid):
+            return None
+        raise generation_error("owned lease session is unavailable") from error
+    except (PermissionError, OSError) as error:
+        raise generation_error("owned lease session cannot be inspected") from error
+    if not isinstance(sid, int) or isinstance(sid, bool) or sid <= 0:
+        raise generation_error("owned lease session is invalid")
+    return sid
+
 if requested_pid is not None:
     try:
         before = generation_or_none(requested_pid)
@@ -1330,15 +1343,18 @@ if requested_pid is not None:
         numeric = (raw_pid, raw_uid, raw_ppid, raw_pgid, raw_sid)
         if not all(field.isdigit() for field in numeric):
             raise SystemExit(125)
-        pid, process_uid, ppid, pgid, sid = map(int, numeric)
+        pid, process_uid, ppid, pgid, raw_ps_sid = map(int, numeric)
         if process_uid != os.getuid() or pid != requested_pid:
             if candidate_churn(requested_pid):
                 raise SystemExit(0)
             raise SystemExit(125)
         start = " ".join((weekday, month, day, clock, year))
         command = command.replace("\t", " ")
-        if pid <= 0 or ppid < 0 or pgid <= 0 or sid <= 0 or not state or not command:
+        if pid <= 0 or ppid < 0 or pgid <= 0 or not state or not command:
             raise SystemExit(125)
+        sid = session_or_none(requested_pid)
+        if sid is None:
+            raise SystemExit(0)
         after = generation_or_none(requested_pid)
         if after is None:
             raise SystemExit(0)
@@ -1424,13 +1440,16 @@ for line in diagnostic_output.splitlines():
     numeric = (raw_pid, raw_uid, raw_ppid, raw_pgid, raw_sid)
     if not all(field.isdigit() for field in numeric):
         raise SystemExit(125)
-    pid, process_uid, ppid, pgid, sid = map(int, numeric)
+    pid, process_uid, ppid, pgid, raw_ps_sid = map(int, numeric)
     if process_uid != uid or pid not in before:
         continue
     start = " ".join((weekday, month, day, clock, year))
     command = command.replace("\t", " ")
-    if pid <= 0 or ppid < 0 or pgid <= 0 or sid <= 0 or not state or not command:
+    if pid <= 0 or ppid < 0 or pgid <= 0 or not state or not command:
         raise SystemExit(125)
+    sid = session_or_none(pid)
+    if sid is None:
+        continue
     records.append((pid, start, before[pid], ppid, pgid, sid, state, command))
 
 stable_records = []
