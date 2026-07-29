@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 from dataclasses import dataclass, field
 import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import secrets
 import stat
@@ -43,7 +45,14 @@ class ProcessIdentityReservationError(OwnerLeaseError):
 @dataclass(frozen=True)
 class OwnerLeaseHolder:
     pid: int
+    # Legacy field name retained for coordinator compatibility; it stores the
+    # precise generation token, never display-only lstart.
     start: str
+
+    @property
+    def generation(self) -> str:
+        """Expose the authority token without changing the legacy field name."""
+        return self.start
 
 
 @dataclass
@@ -57,17 +66,28 @@ class _CleanupCoordinator:
     invocation_count: int = 0
     emergency_invocations: int = 0
     wait_count: int = 0
+    wait_started: bool = False
+    wait_pending: bool = False
     wait_completed: bool = False
     wait_result: int | None = None
     completed: bool = False
     result: bool = False
     failure: bool = False
+    # Once an exact actor/inspection failure is observed it is monotonic.  A
+    # later emergency pass may retire additional actors, but cannot turn the
+    # original fail-closed result into success.
+    sticky_failure: bool = False
     last_cleanup_result: bool | None = None
     term_group_ledger: set[int] = field(default_factory=set)
     kill_group_ledger: set[int] = field(default_factory=set)
     term_process_ledger: set[tuple[int, str]] = field(default_factory=set)
     kill_process_ledger: set[tuple[int, str]] = field(default_factory=set)
+    term_direct_ledger: set[tuple[int, str]] = field(default_factory=set)
+    kill_direct_ledger: set[tuple[int, str]] = field(default_factory=set)
     group_covered: dict[int, set[tuple[int, str]]] = field(default_factory=dict)
+    group_unverified: dict[int, set[int]] = field(default_factory=dict)
+    fallback_failures: set[int] = field(default_factory=set)
+    emergency_fallback_failures: set[int] = field(default_factory=set)
 
     def record_signal(self, signum: int) -> None:
         if self.pending_signal is None:
@@ -97,15 +117,29 @@ class _CleanupCoordinator:
     def wait_once(self, callback: Callable[[], int]) -> int:
         if self.wait_completed:
             return self.wait_result if self.wait_result is not None else 0
+        if self.wait_started:
+            raise ChildProcessError("managed child wait callback already started")
+        self.wait_started = True
+        self.wait_pending = True
         self.wait_count += 1
         result = callback()
+        self.wait_pending = False
         self.wait_completed = True
         self.wait_result = result
         return result
 
+    def complete_wait(self, result: int) -> None:
+        """Record a callback that reaped before a pending signal was delivered."""
+        self.wait_started = True
+        self.wait_pending = False
+        self.wait_completed = True
+        self.wait_result = result
+
     def finish(self, result: bool) -> None:
+        if self.sticky_failure:
+            result = False
         self.result = result
-        self.failure = not result
+        self.failure = self.sticky_failure or not result
         self.phase = "done" if result else "failed"
         self.owner = "completed"
         self.completed = True
@@ -115,6 +149,9 @@ class _CleanupCoordinator:
 
     def phase_group_ledger(self, signum: int) -> set[int]:
         return self.term_group_ledger if signum == signal.SIGTERM else self.kill_group_ledger
+
+    def phase_direct_ledger(self, signum: int) -> set[tuple[int, str]]:
+        return self.term_direct_ledger if signum == signal.SIGTERM else self.kill_direct_ledger
 
 
 def _parse_identity(raw_identity: str) -> tuple[int, int]:
@@ -163,6 +200,8 @@ def open_owner_lease() -> int | None:
         return None
     lease_path, lease_identity = configuration
     expected = _parse_identity(lease_identity)
+    opened_fd: int | None = None
+    fd_transferred = False
     try:
         opened_fd = os.open(lease_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         fd_stat = os.fstat(opened_fd)
@@ -173,13 +212,24 @@ def open_owner_lease() -> int | None:
         ):
             raise OwnerLeaseError("owned lease fd owner/type/identity is invalid")
         os.dup2(opened_fd, OWNER_LEASE_FD, inheritable=True)
+        fd_transferred = True
         if opened_fd != OWNER_LEASE_FD:
-            os.close(opened_fd)
+            original_fd = opened_fd
+            opened_fd = None
+            os.close(original_fd)
         return OWNER_LEASE_FD
     except OwnerLeaseError:
         raise
     except OSError as error:
         raise OwnerLeaseError(f"owned lease cannot be opened safely: {error}") from error
+    finally:
+        if opened_fd is not None and not (fd_transferred and opened_fd == OWNER_LEASE_FD):
+            original_fd = opened_fd
+            opened_fd = None
+            try:
+                os.close(original_fd)
+            except OSError:
+                pass
 
 
 def _candidate_churn(pid: int) -> bool:
@@ -195,12 +245,17 @@ def _candidate_churn(pid: int) -> bool:
 
 
 def _owner_lease_holder(pid: int) -> OwnerLeaseHolder | None:
-    start_identity = _process_field(pid, "lstart")
-    if start_identity:
-        return OwnerLeaseHolder(pid=pid, start=start_identity)
+    try:
+        generation = _precise_generation_token(pid)
+    except OwnerLeaseError:
+        if _candidate_churn(pid):
+            return None
+        raise
+    if generation:
+        return OwnerLeaseHolder(pid=pid, start=generation)
     if _process_is_zombie(pid) or _candidate_churn(pid):
         return None
-    raise OwnerLeaseError("owned lease holder start identity is unavailable")
+    raise OwnerLeaseError("owned lease holder precise generation is unavailable")
 
 
 def _parse_lsof_records(stdout: str) -> list[dict[str, str]]:
@@ -414,20 +469,54 @@ def _process_field(process_id: int, field: str) -> str:
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    except subprocess.CalledProcessError as error:
+        # `ps -p` uses status 1 for an absent PID on some platforms.  Other
+        # subprocess failures are inspection errors, never evidence of exit.
+        if error.returncode == 1:
+            return ""
+        raise OwnerLeaseError(f"process {process_id} field {field} is unknown") from error
+    except OSError as error:
+        raise OwnerLeaseError(f"process {process_id} field {field} is unknown") from error
+
+
+def _precise_generation_snapshot(process_id: int) -> str | None:
+    """Read a generation or distinguish an absent/churned PID from failure."""
+    try:
+        return _precise_generation_token(process_id)
+    except OwnerLeaseError:
+        if _candidate_churn(process_id):
+            return None
+        raise
 
 
 def _process_identity(process_id: int) -> dict[str, str] | None:
+    generation_before = _precise_generation_snapshot(process_id)
+    if generation_before is None:
+        return None
     start = _process_field(process_id, "lstart")
     command = _process_field(process_id, "command")
     try:
         process_group = str(os.getpgid(process_id))
-    except OSError:
+    except ProcessLookupError:
         return None
+    except OSError as error:
+        raise OwnerLeaseError(
+            f"process {process_id} PGID became uninspectable during identity census"
+        ) from error
+    generation_after = _precise_generation_snapshot(process_id)
+    if generation_after is None:
+        return None
+    if generation_before != generation_after:
+        raise OwnerLeaseError("process generation changed during identity census")
     if not start or not command or not process_group:
         return None
-    return {"pid": str(process_id), "start": start, "command": command, "pgid": process_group}
+    return {
+        "pid": str(process_id),
+        "start": start,
+        "generation": generation_after,
+        "command": command,
+        "pgid": process_group,
+    }
 
 
 def _reserve_process_identity(
@@ -464,9 +553,189 @@ def _reserve_process_identity(
     )
 
 
+def _linux_starttime_token_from_stat(raw_stat: bytes, process_id: int) -> str:
+    """Parse Linux /proc stat field 22 without trusting the display lstart."""
+    try:
+        text = raw_stat.decode("ascii")
+        open_paren = text.index("(")
+        close_paren = text.rindex(")")
+        raw_pid = text[:open_paren].strip()
+        if int(raw_pid) != process_id:
+            raise ValueError("/proc stat PID mismatch")
+        fields_after_comm = text[close_paren + 1 :].strip().split()
+        # The suffix begins at field 3 (state); field 22 is offset 19.
+        raw_starttime = fields_after_comm[19]
+        if not raw_starttime.isdigit() or int(raw_starttime) <= 0:
+            raise ValueError("/proc stat starttime is invalid")
+    except (UnicodeDecodeError, ValueError, IndexError) as error:
+        raise OwnerLeaseError("Linux process generation token is malformed") from error
+    return f"linux:{raw_starttime}"
+
+
+class _DarwinProcBsdInfo(ctypes.Structure):
+    """The SDK proc_bsdinfo layout used by PROC_PIDTBSDINFO."""
+
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def _darwin_start_token_from_buffer(raw_info: bytes, process_id: int) -> str:
+    expected_size = ctypes.sizeof(_DarwinProcBsdInfo)
+    if len(raw_info) != expected_size:
+        raise OwnerLeaseError("Darwin proc_pidinfo size is invalid")
+    try:
+        info = _DarwinProcBsdInfo.from_buffer_copy(raw_info)
+    except (TypeError, ValueError) as error:
+        raise OwnerLeaseError("Darwin proc_pidinfo payload is malformed") from error
+    if info.pbi_pid != process_id:
+        raise OwnerLeaseError("Darwin proc_pidinfo PID mismatch")
+    if info.pbi_start_tvsec <= 0 or not 0 <= info.pbi_start_tvusec < 1_000_000:
+        raise OwnerLeaseError("Darwin process generation token is invalid")
+    return f"darwin:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}"
+
+
+def _darwin_generation_token(process_id: int) -> str:
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        proc_pidinfo = libproc.proc_pidinfo
+        proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        proc_pidinfo.restype = ctypes.c_int
+        info = _DarwinProcBsdInfo()
+        expected_size = ctypes.sizeof(info)
+        returned_size = proc_pidinfo(
+            process_id,
+            3,  # PROC_PIDTBSDINFO
+            0,
+            ctypes.byref(info),
+            expected_size,
+        )
+    except (AttributeError, OSError, TypeError) as error:
+        raise OwnerLeaseError("Darwin proc_pidinfo is unavailable") from error
+    if returned_size != expected_size:
+        raise OwnerLeaseError("Darwin proc_pidinfo returned an unexpected size")
+    return _darwin_start_token_from_buffer(bytes(info), process_id)
+
+
+def _precise_generation_token(process_id: int) -> str:
+    """Return the kernel generation token; display lstart is never authoritative."""
+    if sys.platform.startswith("linux"):
+        try:
+            raw_stat = Path(f"/proc/{process_id}/stat").read_bytes()
+        except OSError as error:
+            raise OwnerLeaseError("Linux process generation token is unavailable") from error
+        return _linux_starttime_token_from_stat(raw_stat, process_id)
+    if sys.platform == "darwin":
+        return _darwin_generation_token(process_id)
+    raise OwnerLeaseError(f"unsupported process generation platform: {sys.platform}")
+
+
+def _validate_generation_token(token: object) -> str:
+    if not isinstance(token, str) or not re.fullmatch(r"(?:linux:\d+|darwin:\d+:\d+)", token):
+        raise OwnerLeaseError("process generation token is malformed")
+    return token
+
+
 def _process_identity_matches(process_id: int, expected: dict[str, str]) -> bool:
     current = _process_identity(process_id)
-    return current is not None and all(current[key] == expected[key] for key in ("start", "command", "pgid"))
+    try:
+        if int(expected["pid"]) != process_id:
+            return False
+        expected_generation = _validate_generation_token(expected["generation"])
+        return current is not None and all(
+            current[key] == expected[key] for key in ("command", "pgid")
+        ) and _validate_generation_token(current.get("generation")) == expected_generation
+    except (KeyError, TypeError, ValueError) as error:
+        raise OwnerLeaseError("strict process identity generation is missing") from error
+
+
+def _saved_generation_matches(process_id: int, expected: dict[str, str]) -> bool:
+    """Match a saved actor by PID generation, independent of exec/session fields."""
+    try:
+        if int(expected["pid"]) != process_id:
+            raise OwnerLeaseError("saved actor PID identity was mismatched")
+        saved_generation = _validate_generation_token(expected["generation"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise OwnerLeaseError("saved actor generation identity was malformed") from error
+    current = _process_identity(process_id)
+    if current is None:
+        try:
+            os.kill(process_id, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError as error:
+            raise OwnerLeaseError("saved actor generation identity was not inspectable") from error
+        except OSError as error:
+            raise OwnerLeaseError("saved actor generation identity inspection failed") from error
+        raise OwnerLeaseError("saved actor generation identity was unavailable")
+    current_generation = _validate_generation_token(current.get("generation"))
+    return current_generation == saved_generation
+
+
+def _generation_after_signal_is_safe(
+    process_id: int,
+    expected_generation: str,
+    observed_identity: dict[str, str] | None = None,
+) -> None:
+    """Require the same kernel generation, or an unambiguously retired PID."""
+    expected_generation = _validate_generation_token(expected_generation)
+    if observed_identity is not None:
+        try:
+            if int(observed_identity["pid"]) != process_id:
+                raise OwnerLeaseError("post-signal process PID identity changed")
+        except (KeyError, TypeError, ValueError) as error:
+            raise OwnerLeaseError("post-signal process identity was malformed") from error
+        current_generation = _validate_generation_token(observed_identity.get("generation"))
+    else:
+        try:
+            current_generation = _precise_generation_token(process_id)
+        except OwnerLeaseError:
+            state = _process_field(process_id, "stat")
+            if state.startswith("Z"):
+                return
+            if not state:
+                try:
+                    os.kill(process_id, 0)
+                except ProcessLookupError:
+                    return
+                except PermissionError as error:
+                    raise OwnerLeaseError(
+                        "process retirement could not be verified after signal"
+                    ) from error
+                except OSError as error:
+                    raise OwnerLeaseError(
+                        "process retirement inspection failed after signal"
+                    ) from error
+            raise OwnerLeaseError("process generation became uninspectable after signal")
+    if current_generation != expected_generation:
+        raise OwnerLeaseError("process generation changed after signal")
 
 
 def _process_is_zombie(process_id: int) -> bool:
@@ -498,12 +767,17 @@ def _process_group_members(process_group_id: int) -> list[dict[str, str]]:
             if _process_is_zombie(process_id) or _candidate_churn(process_id):
                 continue
             raise OwnerLeaseError("child process group member identity was unavailable")
+        # The global census row is only a candidate.  Re-read identity after
+        # the generation-stable census and never save a PID whose current
+        # PGID has already moved away from the requested group.
+        if identity["pgid"] != str(process_group_id):
+            continue
         members.append(identity)
     return members
 
 
 def _identity_key(identity: dict[str, str]) -> tuple[str, str, str, str]:
-    return identity["pid"], identity["start"], identity["command"], identity["pgid"]
+    return identity["pid"], identity["generation"], identity["command"], identity["pgid"]
 
 
 def _with_process_id(identity: dict[str, str]) -> dict[str, str]:
@@ -516,15 +790,18 @@ def _merge_process_group_members(
     saved_identity: dict[str, str],
 ) -> None:
     _leader_boundary_is_reserved(saved_identity)
-    saved_pids = {identity["pid"] for identity in saved_members}
-    saved_keys = {_identity_key(identity) for identity in saved_members}
     for identity in _process_group_members(process_group_id):
         identity_with_pid = _with_process_id(identity)
-        if identity["pid"] in saved_pids and _identity_key(identity_with_pid) in saved_keys:
-            continue
+        # A PID/generation pair may pass through A->B->A during exec.  Replace the
+        # prior tuple and append the observation so the list order records the
+        # latest complete identity, rather than preserving the first command.
+        identity_key = (identity_with_pid["pid"], identity_with_pid["generation"])
+        saved_members[:] = [
+            saved
+            for saved in saved_members
+            if (saved["pid"], saved["generation"]) != identity_key
+        ]
         saved_members.append(identity_with_pid)
-        saved_pids.add(identity["pid"])
-        saved_keys.add(_identity_key(identity_with_pid))
 
 
 def _leader_boundary_is_reserved(saved_identity: dict[str, str]) -> str:
@@ -536,12 +813,12 @@ def _leader_boundary_is_reserved(saved_identity: dict[str, str]) -> str:
     current_identity = _process_identity(int(saved_identity["pid"]))
     if current_identity is not None:
         same_owned_process = all(
-            current_identity[key] == saved_identity[key] for key in ("start", "pgid")
+            current_identity[key] == saved_identity[key] for key in ("generation", "pgid")
         )
         if same_owned_process:
             # A shebang/interpreter exec can update command after Popen while
             # the unreaped PID and PGID remain ours. Refresh only that command
-            # field; start/PGID continue to be the reuse-safe boundary.
+            # field; generation/PGID continue to be the reuse-safe boundary.
             saved_identity["command"] = current_identity["command"]
             return "live"
     leader_state = _process_field(int(saved_identity["pid"]), "stat")
@@ -636,39 +913,76 @@ def _verified_group_members(
     ]
 
 
+def _open_individual_pidfd(process_id: int, label: str) -> int | None:
+    """Open the only permitted individual-signal capability for this platform."""
+    if not sys.platform.startswith("linux"):
+        if sys.platform == "darwin":
+            raise OwnerLeaseError(
+                f"Darwin {label} individual signal has no stable kernel handle"
+            )
+        raise OwnerLeaseError(f"unsupported platform for {label} individual signal")
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise OwnerLeaseError(f"Linux {label} pidfd signal API is unavailable")
+    try:
+        return os.pidfd_open(process_id, 0)
+    except ProcessLookupError:
+        return None
+    except OSError as error:
+        if _candidate_churn(process_id):
+            return None
+        raise OwnerLeaseError(f"{label} pidfd could not be opened") from error
+
+
+def _pidfd_generation_matches(process_id: int, expected_generation: str) -> bool:
+    """Require PID plus precise kernel generation before a pidfd signal."""
+    expected = _validate_generation_token(expected_generation)
+    current = _process_identity(process_id)
+    if current is None:
+        try:
+            os.kill(process_id, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError as error:
+            raise OwnerLeaseError("pidfd generation could not be inspected") from error
+        except OSError as error:
+            raise OwnerLeaseError("pidfd generation inspection failed") from error
+        raise OwnerLeaseError("pidfd generation was unavailable")
+    current_generation = _validate_generation_token(current.get("generation"))
+    return current_generation == expected
+
+
 def _signal_saved_process(
     identity: dict[str, str],
     signum: int,
     signaled_keys: set[tuple[int, str]] | None = None,
 ) -> bool:
     process_id = int(identity["pid"])
-    identity_key = (process_id, identity["start"])
+    identity_key = (process_id, identity["generation"])
     if signaled_keys is not None and identity_key in signaled_keys:
         return False
-    pidfd: int | None = None
-    if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
-        try:
-            pidfd = os.pidfd_open(process_id, 0)
-        except ProcessLookupError:
-            return
-        except OSError as error:
-            if _candidate_churn(process_id):
-                return
-            raise OwnerLeaseError("saved child pidfd could not be opened") from error
+    pidfd = _open_individual_pidfd(process_id, "saved child")
+    if pidfd is None:
+        return False
     try:
-        if not _process_identity_matches(process_id, identity):
+        # Saved-generation authority is deliberately narrower than the
+        # strict group/lease matcher above: command and PGID may change after
+        # exec/setsid, but PID reuse (different precise generation) never passes.
+        if not _saved_generation_matches(process_id, identity):
             return
+        if signaled_keys is not None:
+            signaled_keys.add(identity_key)
         try:
-            if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
-                signal.pidfd_send_signal(pidfd, signum)
-            else:
-                os.kill(process_id, signum)
+            signal.pidfd_send_signal(pidfd, signum)
         except ProcessLookupError:
             return False
         except PermissionError as error:
             raise OwnerLeaseError("saved child process could not be signaled") from error
-        if signaled_keys is not None:
-            signaled_keys.add(identity_key)
+        except OSError as error:
+            raise OwnerLeaseError("saved child process signal failed") from error
+        current_after = _process_identity(process_id)
+        _generation_after_signal_is_safe(
+            process_id, identity["generation"], current_after
+        )
         return True
     finally:
         if pidfd is not None:
@@ -692,6 +1006,59 @@ def _saved_group_is_empty(
     saved_identity: dict[str, str],
 ) -> bool:
     return not _verified_group_members(process_group_id, saved_members, saved_identity)
+
+
+def _saved_members_are_retired(
+    saved_members: list[dict[str, str]],
+    saved_identity: dict[str, str],
+) -> bool:
+    """Require every saved actor to be absent, zombie, or a new PID generation."""
+    candidates: dict[tuple[int, str], dict[str, str]] = {}
+    for identity in saved_members:
+        candidates[(int(identity["pid"]), identity["generation"])] = identity
+    candidates.setdefault(
+        (int(saved_identity["pid"]), saved_identity["generation"]), saved_identity
+    )
+    for identity in candidates.values():
+        process_id = int(identity["pid"])
+        try:
+            state = _process_field(process_id, "stat")
+        except (OwnerLeaseError, OSError, ValueError):
+            # An inspection failure is not evidence of absence.
+            return False
+        if not state:
+            # An empty ps row is ambiguous.  It is retired only when the
+            # kernel also proves the PID is absent; a live PID with an empty
+            # row is unknown and therefore fail-closed.
+            try:
+                os.kill(process_id, 0)
+            except ProcessLookupError:
+                continue
+            except (PermissionError, OSError):
+                return False
+            return False
+        if state.startswith("Z"):
+            continue
+        try:
+            current = _process_identity(process_id)
+        except (OwnerLeaseError, OSError, ValueError):
+            return False
+        if current is None:
+            # A live process whose identity cannot be reconstructed is
+            # unknown, not retired.
+            try:
+                os.kill(process_id, 0)
+            except ProcessLookupError:
+                continue
+            except (PermissionError, OSError):
+                return False
+            return False
+        if current["generation"] != identity["generation"]:
+            continue
+        # Same-generation live actors remain owned even after setsid, command
+        # transition, or FD/lease changes; never infer a signal target here.
+        return False
+    return True
 
 
 def _freeze_lease_holders(
@@ -742,32 +1109,27 @@ def _signal_one_lease_holder(
         return False
     if signaled_keys is not None and identity_key in signaled_keys:
         return False
-    pidfd: int | None = None
-    if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
-        try:
-            pidfd = os.pidfd_open(holder.pid, 0)
-        except ProcessLookupError:
-            return False
-        except OSError as error:
-            if _candidate_churn(holder.pid):
-                return False
-            raise OwnerLeaseError("owned lease pidfd could not be opened") from error
+    pidfd = _open_individual_pidfd(holder.pid, "owned lease holder")
+    if pidfd is None:
+        return False
     try:
         if not _lease_holder_is_current(
             lease_configuration, holder, baseline_exclusions
         ):
             return False
+        if not _pidfd_generation_matches(holder.pid, holder.start):
+            return False
+        if signaled_keys is not None:
+            signaled_keys.add(identity_key)
         try:
-            if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
-                signal.pidfd_send_signal(pidfd, signum)
-            else:
-                os.kill(holder.pid, signum)
+            signal.pidfd_send_signal(pidfd, signum)
         except ProcessLookupError:
             return False
         except PermissionError as error:
             raise OwnerLeaseError("owned lease holder could not be signaled") from error
-        if signaled_keys is not None:
-            signaled_keys.add(identity_key)
+        except OSError as error:
+            raise OwnerLeaseError("owned lease holder signal failed") from error
+        _generation_after_signal_is_safe(holder.pid, holder.start)
         return True
     finally:
         if pidfd is not None:
@@ -785,7 +1147,13 @@ def _signal_lease_holders(
     if signaled_keys is None and coordinator is not None:
         signaled_keys = coordinator.phase_process_ledger(signum)
     holders = _lease_holders_except_runner(lease_configuration, baseline_exclusions)
+    first_error: OwnerLeaseError | None = None
     for holder in holders:
+        if coordinator is not None and (
+            holder.pid,
+            holder.start,
+        ) in coordinator.phase_direct_ledger(signum):
+            continue
         if covered_group_id is not None:
             covered_pairs = coordinator.group_covered.get(signum, set()) if coordinator else set()
             if coordinator is not None and (holder.pid, holder.start) in covered_pairs:
@@ -793,13 +1161,18 @@ def _signal_lease_holders(
                 # Later PGID changes do not justify a duplicate signal in
                 # the same phase.
                 continue
-        _signal_one_lease_holder(
-            lease_configuration,
-            holder,
-            signum,
-            signaled_keys,
-            baseline_exclusions,
-        )
+        try:
+            _signal_one_lease_holder(
+                lease_configuration,
+                holder,
+                signum,
+                signaled_keys,
+                baseline_exclusions,
+            )
+        except OwnerLeaseError as error:
+            first_error = first_error or error
+    if first_error is not None:
+        raise first_error
     return holders
 
 
@@ -833,30 +1206,25 @@ def _signal_one_secondary_holder(
     identity_key = (holder.pid, holder.start)
     if signaled_keys is not None and identity_key in signaled_keys:
         return False
-    pidfd: int | None = None
-    if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
-        try:
-            pidfd = os.pidfd_open(holder.pid, 0)
-        except ProcessLookupError:
-            return False
-        except OSError as error:
-            if _candidate_churn(holder.pid):
-                return False
-            raise OwnerLeaseError("stdio lease pidfd could not be opened") from error
+    pidfd = _open_individual_pidfd(holder.pid, "stdio lease holder")
+    if pidfd is None:
+        return False
     try:
         if not _secondary_holder_is_current(secondary_configuration, holder):
             return False
+        if not _pidfd_generation_matches(holder.pid, holder.start):
+            return False
+        if signaled_keys is not None:
+            signaled_keys.add(identity_key)
         try:
-            if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
-                signal.pidfd_send_signal(pidfd, signum)
-            else:
-                os.kill(holder.pid, signum)
+            signal.pidfd_send_signal(pidfd, signum)
         except ProcessLookupError:
             return False
         except PermissionError as error:
             raise OwnerLeaseError("stdio lease holder could not be signaled") from error
-        if signaled_keys is not None:
-            signaled_keys.add(identity_key)
+        except OSError as error:
+            raise OwnerLeaseError("stdio lease holder signal failed") from error
+        _generation_after_signal_is_safe(holder.pid, holder.start)
         return True
     finally:
         if pidfd is not None:
@@ -873,12 +1241,23 @@ def _signal_secondary_holders(
     if signaled_keys is None and coordinator is not None:
         signaled_keys = coordinator.phase_process_ledger(signum)
     holders = _secondary_holders_except_runner(secondary_configuration)
+    first_error: OwnerLeaseError | None = None
     for holder in holders:
+        if coordinator is not None and (
+            holder.pid,
+            holder.start,
+        ) in coordinator.phase_direct_ledger(signum):
+            continue
         if covered_group_id is not None:
             covered_pairs = coordinator.group_covered.get(signum, set()) if coordinator else set()
             if coordinator is not None and (holder.pid, holder.start) in covered_pairs:
                 continue
-        _signal_one_secondary_holder(secondary_configuration, holder, signum, signaled_keys)
+        try:
+            _signal_one_secondary_holder(secondary_configuration, holder, signum, signaled_keys)
+        except OwnerLeaseError as error:
+            first_error = first_error or error
+    if first_error is not None:
+        raise first_error
     return holders
 
 
@@ -919,7 +1298,9 @@ def _wait_for_group_exit(
 ) -> bool:
     deadline = time.monotonic() + timeout_seconds
     while True:
-        if _saved_group_is_empty(process_group_id, saved_members, saved_identity):
+        if _saved_members_are_retired(saved_members, saved_identity) and _saved_group_is_empty(
+            process_group_id, saved_members, saved_identity
+        ):
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -936,17 +1317,81 @@ def _signal_verified_group_once(
 ) -> bool:
     """Signal one verified session group at most once for each phase."""
     ledger = coordinator.phase_group_ledger(signum) if coordinator is not None else set()
-    if process_group_id in ledger:
-        return True
 
-    boundary = _leader_boundary_is_reserved(saved_identity)
-    if boundary == "live":
-        current = _process_identity(int(saved_identity["pid"]))
-        if current is None or current["start"] != saved_identity["start"] or current["pgid"] != str(process_group_id):
-            raise OwnerLeaseError("saved group leader identity changed before signal")
-    verified_members = _verified_group_members(process_group_id, saved_members, saved_identity)
+    def mark_unverified() -> None:
+        # The phase attempt remains occupied even when the syscall did not
+        # prove delivery.  Only a successful syscall may create coverage.
+        ledger.add(process_group_id)
+        if coordinator is not None:
+            coordinator.group_covered.pop(signum, None)
+            coordinator.group_unverified.setdefault(signum, set()).add(process_group_id)
+
+    def signal_exact_fallback(members: list[dict[str, str]]) -> OwnerLeaseError | None:
+        # The same PID/generation can legitimately appear more than once across an
+        # exec transition.  Keep the newest complete record instead of
+        # letting an older saved candidate suppress it.  The authority order
+        # is current verified members > latest saved member > saved leader.
+        candidates_by_key: dict[tuple[int, str], dict[str, str]] = {}
+        for identity in saved_members:
+            candidates_by_key[(int(identity["pid"]), identity["generation"])] = identity
+        candidates_by_key.setdefault(
+            (int(saved_identity["pid"]), saved_identity["generation"]), saved_identity
+        )
+        for identity in members:
+            candidates_by_key[(int(identity["pid"]), identity["generation"])] = identity
+        candidates = list(candidates_by_key.values())
+        first_error: OwnerLeaseError | None = None
+        for identity in candidates:
+            try:
+                signal_ledger = None
+                if coordinator is not None:
+                    signal_ledger = (
+                        coordinator.phase_direct_ledger(signum)
+                        if int(identity["pid"]) == int(saved_identity["pid"])
+                        else coordinator.phase_process_ledger(signum)
+                    )
+                _signal_saved_process(identity, signum, signal_ledger)
+            except OwnerLeaseError as error:
+                first_error = first_error or error
+        if first_error is not None and coordinator is not None:
+            # Keep an individual fallback failure distinct from the tolerated
+            # group syscall/verification failure; a final zero scan cannot
+            # turn an unverified exact signal into success.
+            coordinator.fallback_failures.add(signum)
+        return first_error
+
+    if process_group_id in ledger:
+        return not (
+            coordinator is not None
+            and process_group_id in coordinator.group_unverified.get(signum, set())
+        )
+
+    verified_members: list[dict[str, str]] = []
+    try:
+        if sys.platform == "darwin" and int(saved_identity["pid"]) != process_group_id:
+            raise OwnerLeaseError(
+                "Darwin group signal requires the reserved leader PID to equal PGID"
+            )
+        boundary = _leader_boundary_is_reserved(saved_identity)
+        if boundary == "live":
+            current = _process_identity(int(saved_identity["pid"]))
+            if current is None or current["generation"] != saved_identity["generation"] or current["pgid"] != str(process_group_id):
+                raise OwnerLeaseError("saved group leader identity changed before signal")
+        verified_members = _verified_group_members(process_group_id, saved_members, saved_identity)
+    except (OwnerLeaseError, PermissionError, OSError) as error:
+        mark_unverified()
+        # A failed verification has no current-members authority.  The
+        # fallback builder still receives saved_members in observation order
+        # (with the saved leader as the lowest-priority seed), so the latest
+        # merged saved generation is not replaced by a stale leader.
+        fallback_error = signal_exact_fallback(verified_members)
+        if fallback_error is not None:
+            raise fallback_error
+        if isinstance(error, OwnerLeaseError):
+            raise
+        raise OwnerLeaseError("saved process group could not be verified") from error
     verified_pairs = {
-        (int(identity["pid"]), identity["start"]) for identity in verified_members
+        (int(identity["pid"]), identity["generation"]) for identity in verified_members
     }
     if not verified_members:
         return True
@@ -963,19 +1408,37 @@ def _signal_verified_group_once(
         # Keep the phase attempt ledger: a normal cleanup followed by
         # emergency cleanup must not retry the same group syscall against a
         # reused numeric PGID.  Only successful coverage is discarded.
-        if coordinator is not None:
-            coordinator.group_covered.pop(signum, None)
-        for identity in verified_members:
-            _signal_saved_process(identity, signum, coordinator.phase_process_ledger(signum) if coordinator else None)
-        return False
+        mark_unverified()
+        fallback_error = signal_exact_fallback(verified_members)
+        if fallback_error is not None:
+            raise fallback_error
+        raise OwnerLeaseError("saved process group signal reached no group")
     except PermissionError as error:
+        mark_unverified()
+        fallback_error = signal_exact_fallback(verified_members)
+        if fallback_error is not None:
+            raise fallback_error
         raise OwnerLeaseError("saved process group could not be signaled") from error
     except OSError as error:
+        mark_unverified()
+        fallback_error = signal_exact_fallback(verified_members)
+        if fallback_error is not None:
+            raise fallback_error
         raise OwnerLeaseError("saved process group signal failed") from error
     if coordinator is not None:
         # Coverage is a proof of a successful group syscall, never merely a
         # pre-syscall observation.
         coordinator.group_covered[signum] = verified_pairs
+    try:
+        for identity in verified_members:
+            _generation_after_signal_is_safe(
+                int(identity["pid"]), identity["generation"]
+            )
+    except OwnerLeaseError:
+        if coordinator is not None:
+            coordinator.group_covered.pop(signum, None)
+            coordinator.group_unverified.setdefault(signum, set()).add(process_group_id)
+        raise
     return True
 
 
@@ -1003,11 +1466,16 @@ def terminate_process_group(
         if secondary_configuration
         else []
     )
-    if (
-        _saved_group_is_empty(process_group_id, saved_members, saved_identity)
-        and not lease_holders
-        and not secondary_holders
-    ):
+    try:
+        group_empty = _saved_members_are_retired(
+            saved_members, saved_identity
+        ) and _saved_group_is_empty(process_group_id, saved_members, saved_identity)
+    except (OwnerLeaseError, OSError):
+        # An initial group observation failure is unverified, not proof that
+        # the saved group disappeared.  Continue through exact TERM/KILL
+        # fallbacks instead of abandoning cleanup before TERM.
+        group_empty = False
+    if group_empty and not lease_holders and not secondary_holders:
         if coordinator is not None:
             coordinator.last_cleanup_result = True
         return True
@@ -1018,38 +1486,62 @@ def terminate_process_group(
     )
     if coordinator is not None:
         coordinator.phase = "term"
-    _signal_verified_group_once(
-        process_group_id, saved_members, saved_identity, signal.SIGTERM, coordinator
-    )
+    try:
+        _signal_verified_group_once(
+            process_group_id, saved_members, saved_identity, signal.SIGTERM, coordinator
+        )
+    except (OwnerLeaseError, OSError):
+        # Continue to the exact lease/stdio fallbacks before returning the
+        # normalized group observation failure to the coordinator.  An exact
+        # fallback failure is sticky in coordinator.fallback_failures.
+        pass
+    term_fallback_error: OwnerLeaseError | None = None
     if lease_configuration is not None:
-        _signal_lease_holders(
-            lease_configuration,
-            signal.SIGTERM,
-            term_signaled_keys,
-            covered_group_id=process_group_id,
-            coordinator=coordinator,
-            baseline_exclusions=baseline_exclusions,
-        )
+        try:
+            _signal_lease_holders(
+                lease_configuration,
+                signal.SIGTERM,
+                term_signaled_keys,
+                covered_group_id=process_group_id,
+                coordinator=coordinator,
+                baseline_exclusions=baseline_exclusions,
+            )
+        except OwnerLeaseError as error:
+            term_fallback_error = error
     if secondary_configuration is not None:
-        _signal_secondary_holders(
-            secondary_configuration,
-            signal.SIGTERM,
-            term_signaled_keys,
-            covered_group_id=process_group_id,
-            coordinator=coordinator,
-        )
+        try:
+            _signal_secondary_holders(
+                secondary_configuration,
+                signal.SIGTERM,
+                term_signaled_keys,
+                covered_group_id=process_group_id,
+                coordinator=coordinator,
+            )
+        except OwnerLeaseError as error:
+            term_fallback_error = term_fallback_error or error
+    # A group syscall/verification failure is not by itself terminal: the
+    # exact saved/direct/lease/stdio fallbacks must still reach the KILL phase.
+    # Fallback identity errors remain sticky and are evaluated only after the
+    # final scan, so TERM cannot short-circuit KILL.
     if coordinator is not None:
         coordinator.phase = "grace"
-    if (
-        _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
-        and (
-            lease_configuration is None
-            or _wait_for_lease_exit(
-                lease_configuration, grace_seconds, baseline_exclusions
+    try:
+        grace_complete = (
+            _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
+            and (
+                lease_configuration is None
+                or _wait_for_lease_exit(
+                    lease_configuration, grace_seconds, baseline_exclusions
+                )
             )
+            and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
         )
-        and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
-    ):
+    except (OwnerLeaseError, OSError):
+        grace_complete = False
+    grace_clean = grace_complete and not term_fallback_error
+    if coordinator is not None and coordinator.fallback_failures.intersection({signal.SIGTERM}):
+        grace_clean = False
+    if grace_clean:
         if coordinator is not None:
             coordinator.last_cleanup_result = True
         return True
@@ -1060,38 +1552,67 @@ def terminate_process_group(
     )
     if coordinator is not None:
         coordinator.phase = "kill"
-    _signal_verified_group_once(
-        process_group_id, saved_members, saved_identity, signal.SIGKILL, coordinator
-    )
+    try:
+        _signal_verified_group_once(
+            process_group_id, saved_members, saved_identity, signal.SIGKILL, coordinator
+        )
+    except (OwnerLeaseError, OSError):
+        pass
+    kill_fallback_error: OwnerLeaseError | None = None
     if lease_configuration is not None:
-        _signal_lease_holders(
-            lease_configuration,
-            signal.SIGKILL,
-            kill_signaled_keys,
-            covered_group_id=process_group_id,
-            coordinator=coordinator,
-            baseline_exclusions=baseline_exclusions,
-        )
+        try:
+            _signal_lease_holders(
+                lease_configuration,
+                signal.SIGKILL,
+                kill_signaled_keys,
+                covered_group_id=process_group_id,
+                coordinator=coordinator,
+                baseline_exclusions=baseline_exclusions,
+            )
+        except OwnerLeaseError as error:
+            kill_fallback_error = error
     if secondary_configuration is not None:
-        _signal_secondary_holders(
-            secondary_configuration,
-            signal.SIGKILL,
-            kill_signaled_keys,
-            covered_group_id=process_group_id,
-            coordinator=coordinator,
-        )
+        try:
+            _signal_secondary_holders(
+                secondary_configuration,
+                signal.SIGKILL,
+                kill_signaled_keys,
+                covered_group_id=process_group_id,
+                coordinator=coordinator,
+            )
+        except OwnerLeaseError as error:
+            kill_fallback_error = kill_fallback_error or error
+    # As above, group failure is tolerated only when the final exact scan is
+    # complete.  Individual fallback failure remains fail-closed below.
     if coordinator is not None:
         coordinator.phase = "wait"
-    result = (
-        _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
-        and (
-            lease_configuration is None
-            or _wait_for_lease_exit(
-                lease_configuration, grace_seconds, baseline_exclusions
+    try:
+        result = (
+            _wait_for_group_exit(process_group_id, saved_members, saved_identity, grace_seconds)
+            and (
+                lease_configuration is None
+                or _wait_for_lease_exit(
+                    lease_configuration, grace_seconds, baseline_exclusions
+                )
             )
+            and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
         )
-        and (secondary_configuration is None or _wait_for_secondary_exit(secondary_configuration, grace_seconds))
-    )
+    except (OwnerLeaseError, OSError):
+        # A final scan failure is not an empty result; keep the coordinator in
+        # the failed state and let the caller preserve the ownership record.
+        result = False
+    # A transient group syscall failure is covered by successful exact
+    # fallbacks and a clean final scan.  Unknown/failed individual fallback
+    # inspection is never hidden by that scan.
+    if result and (
+        term_fallback_error is not None
+        or kill_fallback_error is not None
+        or (
+            coordinator is not None
+            and {signal.SIGTERM, signal.SIGKILL} & coordinator.fallback_failures
+        )
+    ):
+        result = False
     if coordinator is not None:
         coordinator.last_cleanup_result = result
     return result
@@ -1127,7 +1648,30 @@ def _signal_reserved_group_once(
     """Use the unreaped Popen PID=PGID boundary for emergency cleanup."""
     ledger = coordinator.phase_group_ledger(signum) if coordinator is not None else set()
     if process_group_id in ledger:
-        return True
+        return not (
+            coordinator is not None
+            and process_group_id in coordinator.group_unverified.get(signum, set())
+        )
+
+    def mark_unverified() -> None:
+        ledger.add(process_group_id)
+        if coordinator is not None:
+            coordinator.group_covered.pop(signum, None)
+            coordinator.group_unverified.setdefault(signum, set()).add(process_group_id)
+
+    darwin_leader_generation: str | None = None
+    if sys.platform == "darwin":
+        # This numeric PGID is usable only because the unreaped Popen leader
+        # itself is the PID=PGID reservation.  Individual Darwin PID signals
+        # are forbidden; a failed generation census remains rc125.
+        try:
+            darwin_leader_generation = _precise_generation_token(process_group_id)
+        except OwnerLeaseError as error:
+            mark_unverified()
+            raise OwnerLeaseError(
+                "Darwin reserved group leader generation was unavailable"
+            ) from error
+
     current_group: int | None
     try:
         current_group = os.getpgid(process_group_id)
@@ -1136,20 +1680,30 @@ def _signal_reserved_group_once(
         # Popen-owned numeric PID=PGID still has live descendants.  Keep the
         # capability and attempt killpg below.
         current_group = None
+    except PermissionError as error:
+        mark_unverified()
+        raise OwnerLeaseError("reserved child process group identity was unavailable") from error
+    except OSError as error:
+        mark_unverified()
+        raise OwnerLeaseError("reserved child process group identity inspection failed") from error
     if current_group is not None and current_group != process_group_id:
+        mark_unverified()
         raise OwnerLeaseError("reserved child PID/PGID boundary changed")
     verified_pairs: set[tuple[int, str]] | None = None
-    if coordinator is not None:
+    verified_members: list[dict[str, str]] = []
+    if coordinator is not None or sys.platform == "darwin":
         try:
             verified_members = _process_group_members(process_group_id)
             verified_pairs = {
-                (int(identity["pid"]), identity["start"])
+                (int(identity["pid"]), identity["generation"])
                 for identity in verified_members
             }
-        except OwnerLeaseError:
-            # Numeric emergency capability remains valid, but no frozen
-            # coverage proof exists, so all holder paths stay eligible.
-            verified_pairs = None
+        except (OwnerLeaseError, PermissionError, OSError):
+            # An unverified phase is linearized without a group syscall.  The
+            # unreaped direct child capability and exact lease/stdio holders
+            # remain eligible for one individual signal each.
+            mark_unverified()
+            return False
     ledger.add(process_group_id)
     try:
         os.killpg(process_group_id, signum)
@@ -1159,17 +1713,77 @@ def _signal_reserved_group_once(
         # successful group coverage below is discarded.
         if coordinator is not None:
             coordinator.group_covered.pop(signum, None)
+            coordinator.group_unverified.setdefault(signum, set()).add(process_group_id)
         return False
     except PermissionError as error:
+        mark_unverified()
         raise OwnerLeaseError("reserved child process group could not be signaled") from error
     except OSError as error:
+        mark_unverified()
         raise OwnerLeaseError("reserved child process group signal failed") from error
     if coordinator is not None:
-        if verified_pairs is None:
-            coordinator.group_covered.pop(signum, None)
-        else:
-            coordinator.group_covered[signum] = verified_pairs
+        coordinator.group_unverified.get(signum, set()).discard(process_group_id)
+        coordinator.group_covered[signum] = verified_pairs or set()
+    if sys.platform == "darwin":
+        if darwin_leader_generation is None:
+            if coordinator is not None:
+                coordinator.group_covered.pop(signum, None)
+                coordinator.group_unverified.setdefault(signum, set()).add(process_group_id)
+            raise OwnerLeaseError("Darwin reserved group generation was not retained")
+        try:
+            _generation_after_signal_is_safe(process_group_id, darwin_leader_generation)
+            for identity in verified_members:
+                _generation_after_signal_is_safe(
+                    int(identity["pid"]), identity["generation"]
+                )
+        except OwnerLeaseError:
+            if coordinator is not None:
+                coordinator.group_covered.pop(signum, None)
+                coordinator.group_unverified.setdefault(signum, set()).add(process_group_id)
+            raise
     return True
+
+
+def _signal_unreaped_child_once(
+    process: subprocess.Popen[bytes],
+    signum: int,
+    coordinator: _CleanupCoordinator | None = None,
+) -> bool:
+    """Signal the unreaped direct child capability once per phase."""
+    pid = process.pid
+    try:
+        state = _process_field(pid, "stat")
+    except OSError as error:
+        raise OwnerLeaseError("unreaped direct child state inspection failed") from error
+    if not state:
+        raise OwnerLeaseError("unreaped direct child state was unavailable")
+    if state.startswith("Z"):
+        return False
+    try:
+        generation = _precise_generation_token(pid)
+    except OwnerLeaseError as error:
+        raise OwnerLeaseError("unreaped direct child generation inspection failed") from error
+    pidfd = _open_individual_pidfd(pid, "unreaped direct child")
+    if pidfd is None:
+        return False
+    identity_key = (pid, generation)
+    ledger = coordinator.phase_direct_ledger(signum) if coordinator is not None else set()
+    if identity_key in ledger:
+        os.close(pidfd)
+        return False
+    ledger.add(identity_key)
+    try:
+        signal.pidfd_send_signal(pidfd, signum)
+        _generation_after_signal_is_safe(pid, generation)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError as error:
+        raise OwnerLeaseError("unreaped direct child could not be signaled") from error
+    except OSError as error:
+        raise OwnerLeaseError("unreaped direct child signal failed") from error
+    finally:
+        os.close(pidfd)
 
 
 def _emergency_cleanup_reserved_child(
@@ -1201,12 +1815,29 @@ def _emergency_cleanup_reserved_child(
         return process.wait()
 
     scanner_error = False
+    emergency_fallback_failures: set[int] = set()
+
+    def mark_emergency_fallback_failure(signum: int) -> None:
+        emergency_fallback_failures.add(signum)
+        if coordinator is not None:
+            coordinator.emergency_fallback_failures.add(signum)
+
+    term_group_signaled = False
     try:
-        _signal_reserved_group_once(process_group_id, signal.SIGTERM, coordinator)
+        term_group_signaled = _signal_reserved_group_once(
+            process_group_id, signal.SIGTERM, coordinator
+        )
     except OwnerLeaseError:
         scanner_error = True
-    try:
-        if lease_configuration is not None:
+    if not term_group_signaled:
+        scanner_error = True
+        try:
+            _signal_unreaped_child_once(process, signal.SIGTERM, coordinator)
+        except OwnerLeaseError:
+            mark_emergency_fallback_failure(signal.SIGTERM)
+            scanner_error = True
+    if lease_configuration is not None:
+        try:
             _signal_lease_holders(
                 lease_configuration,
                 signal.SIGTERM,
@@ -1214,15 +1845,20 @@ def _emergency_cleanup_reserved_child(
                 covered_group_id=process_group_id,
                 baseline_exclusions=baseline_exclusions,
             )
-        if secondary_configuration is not None:
+        except OwnerLeaseError:
+            mark_emergency_fallback_failure(signal.SIGTERM)
+            scanner_error = True
+    if secondary_configuration is not None:
+        try:
             _signal_secondary_holders(
                 secondary_configuration,
                 signal.SIGTERM,
                 coordinator=coordinator,
                 covered_group_id=process_group_id,
             )
-    except OwnerLeaseError:
-        scanner_error = True
+        except OwnerLeaseError:
+            mark_emergency_fallback_failure(signal.SIGTERM)
+            scanner_error = True
 
     deadline = time.monotonic() + grace_seconds
     while not scanner_error:
@@ -1238,24 +1874,34 @@ def _emergency_cleanup_reserved_child(
                 secondary_configuration is None
                 or not _secondary_holders_except_runner(secondary_configuration)
             )
-        except OwnerLeaseError:
+        except (OwnerLeaseError, PermissionError, OSError):
             scanner_error = True
             break
         if group_empty and lease_empty and secondary_empty:
             reap()
-            return True
+            return not emergency_fallback_failures
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             break
         time.sleep(min(0.02, remaining))
 
+    kill_group_signaled = False
     try:
         # The unreaped Popen child keeps this numeric PGID owned for KILL too.
-        _signal_reserved_group_once(process_group_id, signal.SIGKILL, coordinator)
+        kill_group_signaled = _signal_reserved_group_once(
+            process_group_id, signal.SIGKILL, coordinator
+        )
     except OwnerLeaseError:
         scanner_error = True
-    try:
-        if lease_configuration is not None:
+    if not kill_group_signaled:
+        scanner_error = True
+        try:
+            _signal_unreaped_child_once(process, signal.SIGKILL, coordinator)
+        except OwnerLeaseError:
+            mark_emergency_fallback_failure(signal.SIGKILL)
+            scanner_error = True
+    if lease_configuration is not None:
+        try:
             _signal_lease_holders(
                 lease_configuration,
                 signal.SIGKILL,
@@ -1263,15 +1909,20 @@ def _emergency_cleanup_reserved_child(
                 covered_group_id=process_group_id,
                 baseline_exclusions=baseline_exclusions,
             )
-        if secondary_configuration is not None:
+        except OwnerLeaseError:
+            mark_emergency_fallback_failure(signal.SIGKILL)
+            scanner_error = True
+    if secondary_configuration is not None:
+        try:
             _signal_secondary_holders(
                 secondary_configuration,
                 signal.SIGKILL,
                 coordinator=coordinator,
                 covered_group_id=process_group_id,
             )
-    except OwnerLeaseError:
-        scanner_error = True
+        except OwnerLeaseError:
+            mark_emergency_fallback_failure(signal.SIGKILL)
+            scanner_error = True
 
     deadline = time.monotonic() + grace_seconds
     while True:
@@ -1287,7 +1938,7 @@ def _emergency_cleanup_reserved_child(
                 secondary_configuration is None
                 or not _secondary_holders_except_runner(secondary_configuration)
             )
-        except OwnerLeaseError:
+        except (OwnerLeaseError, PermissionError, OSError):
             scanner_error = True
             group_empty = False
             lease_empty = False
@@ -1298,7 +1949,7 @@ def _emergency_cleanup_reserved_child(
             # boundary.  A transient TERM-phase inspection failure must not
             # turn a fully reaped, survivor-free child into a false cleanup
             # failure; the caller still preserves the reservation-error rc.
-            return True
+            return not emergency_fallback_failures
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             break
@@ -1374,6 +2025,7 @@ def publish_handoff_record(
         process_group_id = int(saved_identity["pgid"])
         start_identity = saved_identity["start"]
         command_identity = saved_identity["command"]
+        generation_identity = _validate_generation_token(saved_identity["generation"])
     else:
         try:
             process_group_id = os.getpgid(process.pid)
@@ -1392,13 +2044,22 @@ def publish_handoff_record(
             ).strip()
         except (OSError, subprocess.CalledProcessError) as error:
             raise ValueError("handoff child process identity was unavailable") from error
-    if not start_identity or not command_identity:
+        try:
+            generation_identity = _validate_generation_token(
+                _precise_generation_token(process.pid)
+            )
+        except OwnerLeaseError as error:
+            raise ValueError("handoff child process generation was unavailable") from error
+    if not start_identity or not command_identity or not generation_identity:
         raise ValueError("handoff child process identity was empty")
+    # ``start`` is retained for human diagnostics only.  Precise ``generation``
+    # is the ownership authority used for reuse-safe handoff validation.
     payload = {
         "pid": process.pid,
         "pgid": process_group_id,
         "ppid": os.getpid(),
         "start": start_identity,
+        "generation": generation_identity,
         "command": command_identity,
     }
     lease_configuration = _owner_lease_configuration()
@@ -1445,8 +2106,8 @@ def run_command(
     lease_configuration = _owner_lease_configuration()
     owner_lease_fd = open_owner_lease()
     # The inherited lease generation belongs to an ancestor runner.  Freeze
-    # exact (pid,start) keys before Popen; a later PID reuse has a different
-    # start identity and therefore remains eligible for cleanup.
+    # exact (pid,generation) keys before Popen; display ``start`` is not an
+    # authority and a later PID reuse has a different precise token.
     baseline_lease_holders = (
         _freeze_lease_holders(lease_configuration)
         if lease_configuration is not None
@@ -1464,15 +2125,44 @@ def run_command(
     return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
     coordinator = _CleanupCoordinator()
 
-    def reap_process() -> int:
+    def reap_process(mark_complete: bool = False) -> int:
         nonlocal process_reaped
         if process is None:
             raise ChildProcessError("managed process was not spawned")
         if process_reaped:
             return process.returncode if process.returncode is not None else 0
-        result = coordinator.wait_once(process.wait)
-        process_reaped = True
-        return result
+        if coordinator.wait_started:
+            if process.returncode is not None:
+                process_reaped = True
+                coordinator.complete_wait(process.returncode)
+                if mark_complete:
+                    coordinator.finish(True)
+                return process.returncode
+            raise ChildProcessError("managed child wait cannot be retried")
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+        try:
+            try:
+                result = coordinator.wait_once(process.wait)
+            except BaseException:
+                # A signal may be delivered at the boundary even though the
+                # underlying waitpid already completed.  Record that reap
+                # before restoring the mask; never invoke wait a second time.
+                if process.returncode is None:
+                    raise
+                result = process.returncode
+                coordinator.complete_wait(result)
+            process_reaped = True
+            if mark_complete:
+                # Normal completion is linearized while HANDLED_SIGNALS are
+                # still blocked.  A pending signal released below observes a
+                # completed coordinator and cannot trigger a second cleanup
+                # or wait against the reaped PID.
+                coordinator.finish(True)
+            return result
+        finally:
+            # wait_result/process_reaped/coordinator wait state are complete
+            # before pending HANDLED_SIGNALS are released.
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
     def restore_reservation_mask() -> None:
         nonlocal reservation_mask, reservation_mask_active
@@ -1519,8 +2209,14 @@ def run_command(
         except OwnerLeaseError:
             return False, "fresh-scan-error", None
         coordinator.phase = "wait"
-        result = reap_process()
-        coordinator.finish(True)
+        try:
+            result = reap_process(mark_complete=True)
+        except CommandInterrupted:
+            if not process_reaped or not coordinator.wait_completed:
+                raise
+            return True, "completion-short-lived", coordinator.wait_result
+        if not coordinator.completed:
+            coordinator.finish(True)
         return True, "completion-short-lived", result
 
     def set_cleanup_signal_policy() -> None:
@@ -1534,7 +2230,7 @@ def run_command(
             return coordinator.result
         if process is None:
             coordinator.finish(True)
-            return True
+            return coordinator.result
 
         owner = "normal" if saved_identity is not None else "emergency"
         if not coordinator.begin(owner):
@@ -1555,6 +2251,14 @@ def run_command(
                     )
                 except OwnerLeaseError:
                     cleanup_succeeded = False
+                    coordinator.sticky_failure = True
+                else:
+                    # A false normal result means an exact actor or final
+                    # inspection was not proven retired.  Emergency cleanup
+                    # may continue the bounded recovery, but may not erase
+                    # this failure from the coordinator's result.
+                    if not cleanup_succeeded:
+                        coordinator.sticky_failure = True
 
             if not cleanup_succeeded and not process_reaped:
                 if not coordinator.emergency_invocations:
@@ -1577,6 +2281,19 @@ def run_command(
                 except (OwnerLeaseError, ChildProcessError):
                     cleanup_succeeded = False
 
+                if cleanup_succeeded and saved_identity is not None:
+                    try:
+                        cleanup_succeeded = _saved_members_are_retired(
+                            saved_members, saved_identity
+                        )
+                    except (OwnerLeaseError, OSError, ValueError):
+                        cleanup_succeeded = False
+                    if not cleanup_succeeded:
+                        # Emergency cleanup is allowed to complement a
+                        # failed normal pass, never to hide a surviving saved
+                        # generation or an unobservable final scan.
+                        coordinator.sticky_failure = True
+
             if cleanup_succeeded and not process_reaped:
                 coordinator.phase = "wait"
                 reap_process()
@@ -1584,6 +2301,10 @@ def run_command(
                 coordinator.finish(True)
             else:
                 coordinator.finish(False)
+            # `finish` applies the coordinator's monotonic sticky failure.
+            # Never let the mechanical emergency result leak through the
+            # local variable as a success.
+            cleanup_succeeded = coordinator.result
         except (OwnerLeaseError, ChildProcessError, OSError):
             coordinator.finish(False)
             cleanup_succeeded = False
@@ -1597,7 +2318,7 @@ def run_command(
                 f"kill_group={len(coordinator.kill_group_ledger)} "
                 f"wait={coordinator.wait_count}",
             )
-        return cleanup_succeeded
+        return coordinator.result
 
     def handle_signal(signum: int, _frame) -> None:
         if coordinator.interrupt_dispatched:
@@ -1617,15 +2338,23 @@ def run_command(
             reservation_mask = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
             reservation_mask_active = True
             try:
-                process = subprocess.Popen(
-                    command,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    env=child_environment,
-                    start_new_session=True,
-                    preexec_fn=_unblock_handled_signals_in_child,
-                    **({"pass_fds": (owner_lease_fd,)} if owner_lease_fd is not None else {}),
-                )
+                try:
+                    process = subprocess.Popen(
+                        command,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        env=child_environment,
+                        start_new_session=True,
+                        preexec_fn=_unblock_handled_signals_in_child,
+                        **({"pass_fds": (owner_lease_fd,)} if owner_lease_fd is not None else {}),
+                    )
+                except OSError:
+                    # A spawn failure has no child ownership to clean.  Restore
+                    # the parent mask before the exception reaches main; a
+                    # pending signal is then handled by the outer interrupt
+                    # path, while an ordinary failure remains rc=2.
+                    restore_reservation_mask()
+                    raise
                 reservation_identity = _process_identity(process.pid)
                 saved_identity = _reserve_process_identity(process.pid, reservation_identity)
                 saved_members.append(saved_identity)
@@ -1650,16 +2379,25 @@ def run_command(
             except subprocess.TimeoutExpired:
                 set_cleanup_signal_policy()
                 cleanup_succeeded = coordinated_cleanup()
-                _append_diagnostic(log_file, f"timeout after {timeout_seconds:g}s")
                 if cleanup_succeeded:
+                    _append_diagnostic(log_file, f"timeout after {timeout_seconds:g}s")
                     return_code = TIMEOUT_EXIT_CODE
                 else:
+                    # A sticky ownership failure is not a successful timeout
+                    # result.  Keep the failure diagnostic authoritative so a
+                    # mock/emergency pass cannot make this look like rc124.
                     _append_diagnostic(log_file, "failed to clean process group after timeout")
                     return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
             else:
                 surviving_processes = _verified_group_members(
                     int(saved_identity["pgid"]), saved_members, saved_identity
                 )
+                # A saved same-generation actor can escape the original PGID
+                # between the last group scan and this branch.  Keep normal
+                # completion fail-closed until the complete saved generation
+                # is retired; emergency cleanup must not hide that residue.
+                if not _saved_members_are_retired(saved_members, saved_identity):
+                    surviving_processes.append(saved_identity)
                 if lease_configuration is not None:
                     surviving_processes += _lease_holders_except_runner(
                         lease_configuration, baseline_lease_holders
@@ -1686,11 +2424,12 @@ def run_command(
                         )
                         return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
                 else:
-                    return_code = reap_process()
+                    return_code = reap_process(mark_complete=True)
                     # A direct child with no surviving owned members has
                     # completed cleanup by the single wait boundary.  Mark it
                     # complete before finally can inspect a reaped PID.
-                    coordinator.finish(True)
+                    if not coordinator.completed:
+                        coordinator.finish(True)
         except ProcessIdentityReservationError as error:
             completion_succeeded, fallback_reason, completed_status = (
                 reap_completed_unreserved_child()
