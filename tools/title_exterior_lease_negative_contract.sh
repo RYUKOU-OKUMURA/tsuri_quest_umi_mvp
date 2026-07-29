@@ -1501,7 +1501,6 @@ spec.loader.exec_module(module)
 module.os.environ.pop(module.OWNER_LEASE_PATH_ENV, None)
 module.os.environ.pop(module.OWNER_LEASE_ID_ENV, None)
 original_reserve = module._reserve_process_identity
-original_identity = module._process_identity
 
 def wait_child_gone(pid_path):
     child_pid = int(pid_path.read_text())
@@ -1515,15 +1514,13 @@ def wait_child_gone(pid_path):
         time.sleep(0.02)
     raise AssertionError(f"unsaved reservation descendant remained: {child_pid}")
 
-def run_case(name, reserve_failure, identity_failure=False):
+def run_case(name, reserve_failure):
     case_root = root / name
     case_root.mkdir()
     pid_path = case_root / "child.pid"
     log_path = case_root / "runner.log"
     module.os.environ["UNSAVED_RESERVATION_CHILD_PID"] = str(pid_path)
     module._reserve_process_identity = reserve_failure
-    if identity_failure:
-        module._process_identity = lambda _pid: None
     result = module.run_command(
         ["python3", str(root / "child.py")],
         timeout_seconds=5.0,
@@ -1535,7 +1532,11 @@ def run_case(name, reserve_failure, identity_failure=False):
     wait_child_gone(pid_path)
     return result
 
-def fail_owner(_pid, _initial):
+owner_reservation_reached = {"value": False}
+
+def fail_owner(pid, initial_identity):
+    stable = original_reserve(pid, initial_identity)
+    owner_reservation_reached["value"] = True
     pid_path = Path(os.environ["UNSAVED_RESERVATION_CHILD_PID"])
     for _ in range(100):
         if pid_path.exists():
@@ -1551,8 +1552,8 @@ def fail_interrupt(_pid, _initial):
         time.sleep(0.01)
     raise module.CommandInterrupted(signal.SIGTERM)
 
-assert run_case("owner", fail_owner, identity_failure=True) == 125
-module._process_identity = original_identity
+assert run_case("owner", fail_owner) == 125
+assert owner_reservation_reached["value"], "owner reservation failure injection was not reached"
 assert run_case("pending", fail_interrupt) == 128 + signal.SIGTERM
 module._reserve_process_identity = original_reserve
 print("title_exterior_lease_negative_contract: unsaved reservation/pending emergency reap pass rc125/143")
