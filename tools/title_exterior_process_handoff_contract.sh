@@ -78,31 +78,214 @@ import sys
 runner_source = Path(sys.argv[1]).read_text(encoding="utf-8")
 contract_source = Path(sys.argv[2]).read_text(encoding="utf-8")
 
+phase_generation_start = contract_source.index("\nphase_dynamic_import_template = (")
+phase_runtime_end = contract_source.index("\ndef reserve_phase_pgid_escape_identity", phase_generation_start)
+phase_runtime_source = contract_source[phase_generation_start:phase_runtime_end]
+
 # Every dynamic import must publish its module before executing it.  This
-# includes imports embedded in generated child snippets.
-for match in re.finditer(r"module_" + r"from_spec", contract_source):
+# global guard covers all contract snippets, including child fixtures.
+dynamic_import_constructor_marker = "module_" + "from_spec"
+for match in re.finditer(dynamic_import_constructor_marker, contract_source):
     suffix = contract_source[match.end(): match.end() + 320]
     exec_position = suffix.find("exec_module")
     assert exec_position >= 0 and "sys.modules" in suffix[:exec_position], match.start()
 
-phase_generation_start = contract_source.index("\nphase_generation_tools = (")
-phase_identity_start = contract_source.index("\nphase_identity_tools =", phase_generation_start)
-phase_runtime_end = contract_source.index("\nphase_exec_release =", phase_generation_start)
-phase_generation_source = contract_source[phase_generation_start:phase_identity_start]
-phase_runtime_source = contract_source[phase_generation_start:phase_runtime_end]
-assert 'f"import sys\\n"' in phase_generation_source
-assert phase_generation_source.index('f"import sys\\n"') < phase_generation_source.index(
-    'f"import importlib.util\\n"'
+# The generated phase runtime is additionally checked by the AST registry.
+for match in re.finditer(dynamic_import_constructor_marker, phase_runtime_source):
+    suffix = phase_runtime_source[match.end(): match.end() + 320]
+    exec_position = suffix.find("exec_module")
+    assert exec_position >= 0 and "sys.modules" in suffix[:exec_position], match.start()
+
+PHASE_RUNTIME_SNIPPET_NAMES = (
+    "phase_dynamic_import_template",
+    "phase_generation_tools",
+    "phase_identity_tools",
+    "phase_holder_code",
+    "phase_saved_child_code",
+    "phase_saved_child_escape_code",
+    "phase_direct_code",
+    "phase_live_pgid_escape_code",
+    "phase_exec_transition_code",
 )
-assert phase_generation_source.index("sys.modules[_generation_spec.name]") < phase_generation_source.index(
-    "_generation_spec.loader.exec_module(_generation_runner)"
+PHASE_DYNAMIC_IMPORT_SNIPPET_NAMES = frozenset(
+    {
+        "phase_dynamic_import_template",
+        "phase_generation_tools",
+        "phase_identity_tools",
+        "phase_holder_code",
+        "phase_saved_child_escape_code",
+        "phase_direct_code",
+        "phase_live_pgid_escape_code",
+    }
 )
-assert phase_runtime_source.count("phase_generation_tools") == 3
-assert phase_runtime_source.count("phase_identity_tools") == 3
-assert "phase_identity_tools = phase_generation_tools + r'''" in phase_runtime_source
-assert 'phase_holder_code = (\n    f"{phase_identity_tools}\\n"' in phase_runtime_source
-assert 'phase_saved_child_escape_code = (\n    f"{phase_generation_tools}\\n"' in phase_runtime_source
-assert 'phase_direct_code = (\n    f"{phase_identity_tools}\\n"' in phase_runtime_source
+
+def phase_assignment_nodes(source):
+    tree = ast.parse(source, filename="phase-runtime-source")
+    assignments = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            assignments[node.targets[0].id] = node
+    return tree, assignments
+
+def assert_phase_runtime_source_shape(source):
+    tree, assignments = phase_assignment_nodes(source)
+    assert set(PHASE_RUNTIME_SNIPPET_NAMES).issubset(assignments)
+    assert "phase_runtime_snippet_registry = {" in source
+    assert "phase_dynamic_import_snippet_names = frozenset(" in source
+    assert source.count("phase_dynamic_import_template = (") == 1
+    for literal in (
+        'f"import sys\\n"',
+        'f"import importlib.util\\n"',
+        "sys.modules[_generation_spec.name]",
+        "_generation_spec.loader.exec_module(_generation_runner)",
+    ):
+        assert source.count(literal) == 1, literal
+    generation_source = ast.get_source_segment(source, assignments["phase_generation_tools"])
+    assert generation_source is not None
+    assert "phase_dynamic_import_template" in generation_source
+    assert "importlib.util" not in generation_source
+    dynamic_import_assignment_names = []
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+            continue
+        assignment_source = ast.get_source_segment(source, node) or ""
+        if "importlib.util" in assignment_source or dynamic_import_constructor_marker in assignment_source:
+            dynamic_import_assignment_names.append(node.targets[0].id)
+    assert dynamic_import_assignment_names == ["phase_dynamic_import_template"]
+
+def phase_node_position(node):
+    return (node.lineno, node.col_offset)
+
+def assert_dynamic_import_order(name, source):
+    tree = ast.parse(source, filename=f"phase-runtime-snippet:{name}")
+    sys_imports = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import) and any(alias.name == "sys" for alias in node.names)
+    ]
+    sys_module_references = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "modules"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "sys"
+    ]
+    module_constructor_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == dynamic_import_constructor_marker
+    ]
+    module_registrations = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "modules"
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "sys"
+    ]
+    exec_module_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "exec_module"
+    ]
+    assert sys_imports, name
+    assert sys_module_references, name
+    assert module_constructor_calls, name
+    assert module_registrations, name
+    assert exec_module_calls, name
+    assert phase_node_position(min(sys_imports, key=phase_node_position)) < phase_node_position(
+        min(sys_module_references, key=phase_node_position)
+    )
+    assert phase_node_position(min(module_constructor_calls, key=phase_node_position)) < phase_node_position(
+        min(module_registrations, key=phase_node_position)
+    ) < phase_node_position(min(exec_module_calls, key=phase_node_position))
+
+def validate_phase_snippet_registry(registry, dynamic_names, expected_names):
+    assert set(registry) == set(expected_names)
+    assert set(dynamic_names) == set(PHASE_DYNAMIC_IMPORT_SNIPPET_NAMES)
+    for name, snippet in registry.items():
+        assert isinstance(snippet, str), name
+        ast.parse(snippet, filename=f"phase-runtime-snippet:{name}")
+        if name in dynamic_names:
+            assert_dynamic_import_order(name, snippet)
+
+assert_phase_runtime_source_shape(phase_runtime_source)
+_, phase_runtime_assignments = phase_assignment_nodes(phase_runtime_source)
+phase_runtime_values = {
+    "runner_path": "/tmp/export_command_runner.py",
+    "phase_escape_release": "/tmp/phase-escape.release",
+    "phase_escape_moved_record": "/tmp/phase-escape.moved",
+    "phase_direct_pid": "/tmp/direct.pid",
+    "phase_lease_pid": "/tmp/lease.pid",
+    "phase_stdio_pid": "/tmp/stdio.pid",
+    "phase_saved_record": "/tmp/saved.json",
+    "phase_cooperative_exit": "/tmp/cooperative.exit",
+    "root": "/tmp/phase-root",
+    "phase_root_anchor": (1, 2, 3, 4),
+    "phase_exec_release": "/tmp/phase-exec.release",
+}
+for phase_name in PHASE_RUNTIME_SNIPPET_NAMES:
+    phase_node = phase_runtime_assignments[phase_name]
+    phase_runtime_values[phase_name] = eval(
+        compile(ast.Expression(phase_node.value), "phase-runtime-assignment", "eval"),
+        phase_runtime_values,
+    )
+phase_registry_node = phase_runtime_assignments["phase_runtime_snippet_registry"]
+phase_runtime_values["phase_runtime_snippet_registry"] = eval(
+    compile(ast.Expression(phase_registry_node.value), "phase-runtime-registry", "eval"),
+    phase_runtime_values,
+)
+phase_dynamic_names_node = phase_runtime_assignments["phase_dynamic_import_snippet_names"]
+phase_runtime_values["phase_dynamic_import_snippet_names"] = eval(
+    compile(ast.Expression(phase_dynamic_names_node.value), "phase-runtime-dynamic-names", "eval"),
+    phase_runtime_values,
+)
+validate_phase_snippet_registry(
+    phase_runtime_values["phase_runtime_snippet_registry"],
+    phase_runtime_values["phase_dynamic_import_snippet_names"],
+    PHASE_RUNTIME_SNIPPET_NAMES,
+)
+
+negative_runtime_source = phase_runtime_source + (
+    "\nphase_individual_copy = (\n"
+    '    f"import importlib.util\\n"\n'
+    '    "_generation_spec=importlib.util.spec_from_file_location(phase_mutant, stub.py)\\n"\n'
+    '    "_generation_runner=importlib.util.module_from_spec(_generation_spec)\\n"\n'
+    '    "sys.modules[_generation_spec.name]=_generation_runner\\n"\n'
+    '    "_generation_spec.loader.exec_module(_generation_runner)\\n"\n'
+    ")\n"
+)
+try:
+    assert_phase_runtime_source_shape(negative_runtime_source)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("individual dynamic-import copy was not rejected")
+
+negative_registry = dict(phase_runtime_values["phase_runtime_snippet_registry"])
+negative_registry["phase_individual_copy"] = (
+    "import importlib.util\n"
+    "_generation_spec=importlib.util.spec_from_file_location('phase_mutant', 'stub.py')\n"
+    "_generation_runner=importlib.util.module_from_spec(_generation_spec)\n"
+    "sys.modules[_generation_spec.name]=_generation_runner\n"
+    "_generation_spec.loader.exec_module(_generation_runner)\n"
+)
+try:
+    validate_phase_snippet_registry(
+        negative_registry,
+        set(PHASE_DYNAMIC_IMPORT_SNIPPET_NAMES) | {"phase_individual_copy"},
+        set(PHASE_RUNTIME_SNIPPET_NAMES) | {"phase_individual_copy"},
+    )
+except AssertionError:
+    pass
+else:
+    raise AssertionError("sys-less individual dynamic-import copy was not rejected")
 
 tree = ast.parse(runner_source)
 functions = {
@@ -2155,15 +2338,18 @@ assert_sticky_main_orchestration_fixture()
 
 live_pid = root / "live.pid"
 live_code = f"import pathlib, os, time; pathlib.Path({str(live_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
-phase_generation_tools = (
+phase_dynamic_import_template = (
     f"import sys\n"
     f"import importlib.util\n"
     f"_generation_spec=importlib.util.spec_from_file_location('phase_runner_generation', {str(runner_path)!r})\n"
     "_generation_runner=importlib.util.module_from_spec(_generation_spec)\n"
     "sys.modules[_generation_spec.name]=_generation_runner\n"
     "_generation_spec.loader.exec_module(_generation_runner)\n"
-    "def precise_generation_for_pid(pid):\n"
-    "    return _generation_runner._precise_generation_token(int(pid))\n"
+)
+phase_generation_tools = (
+    phase_dynamic_import_template
+    + "def precise_generation_for_pid(pid):\n"
+    + "    return _generation_runner._precise_generation_token(int(pid))\n"
 )
 phase_identity_tools = phase_generation_tools + r'''
 import json
@@ -2401,10 +2587,11 @@ phase_holder_code = (
     "    time.sleep(0.01)"
 )
 phase_saved_child_code = (
-    "import pathlib, signal, sys, time; "
-    "cooperative_exit=pathlib.Path(sys.argv[1]); "
-    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-    "while not cooperative_exit.exists(): time.sleep(0.01)"
+    "import pathlib, signal, sys, time\n"
+    "cooperative_exit=pathlib.Path(sys.argv[1])\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "while not cooperative_exit.exists():\n"
+    "    time.sleep(0.01)"
 )
 phase_saved_child_escape_code = (
     f"{phase_generation_tools}\n"
@@ -2504,6 +2691,28 @@ phase_exec_transition_code = (
     "while not release.exists():\n"
     "    time.sleep(0.01)\n"
     f"os.execv(sys.executable, [sys.executable, '-c', {phase_direct_code!r}, sys.argv[1]])\n"
+)
+phase_runtime_snippet_registry = {
+    "phase_dynamic_import_template": phase_dynamic_import_template,
+    "phase_generation_tools": phase_generation_tools,
+    "phase_identity_tools": phase_identity_tools,
+    "phase_holder_code": phase_holder_code,
+    "phase_saved_child_code": phase_saved_child_code,
+    "phase_saved_child_escape_code": phase_saved_child_escape_code,
+    "phase_direct_code": phase_direct_code,
+    "phase_live_pgid_escape_code": phase_live_pgid_escape_code,
+    "phase_exec_transition_code": phase_exec_transition_code,
+}
+phase_dynamic_import_snippet_names = frozenset(
+    {
+        "phase_dynamic_import_template",
+        "phase_generation_tools",
+        "phase_identity_tools",
+        "phase_holder_code",
+        "phase_saved_child_escape_code",
+        "phase_direct_code",
+        "phase_live_pgid_escape_code",
+    }
 )
 
 def reserve_phase_pgid_escape_identity(process_id, _initial):
