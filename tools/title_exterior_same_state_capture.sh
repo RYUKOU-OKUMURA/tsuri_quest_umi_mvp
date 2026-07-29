@@ -4,7 +4,1159 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
 fixture_lock_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-$ROOT}"
-if [[ -z "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" && "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && ! title_exterior_is_owned_fixture_worktree "$ROOT" "$fixture_lock_root"; then
+RESOURCE_PROBE="${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}"
+RESOURCE_PROBE_ROOT_IDENTITY=""
+RESOURCE_PROBE_PARENT_IDENTITY=""
+RESOURCE_PROBE_PRIVATE_IDENTITY=""
+RESOURCE_PROBE_ANCESTOR_IDENTITY=""
+RESOURCE_PROBE_ROOT_SIGNATURE=""
+RESOURCE_PROBE_PARENT_SIGNATURE=""
+RESOURCE_PROBE_PRIVATE_SIGNATURE=""
+RESOURCE_PROBE_ANCESTOR_SIGNATURE=""
+unset \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_FD \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_FD \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_FD \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PRIVATE_IDENTITY \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_SIGNATURE \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_SIGNATURE \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PRIVATE_SIGNATURE \
+	TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_SIGNATURE
+if [[ -n "$RESOURCE_PROBE" ]]; then
+	case "$RESOURCE_PROBE" in
+		reserve-root|reserve-home|cleanup-root|precreate|cleanup-precreate|home-retire) ;;
+		*)
+			echo "same-state resource probe is not allowlisted: $RESOURCE_PROBE" >&2
+			exit 125
+			;;
+	esac
+	[[ "${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE:-0}" == "1" ]] || {
+		echo "same-state resource probe requires isolated fixture authority" >&2
+		exit 125
+	}
+	resource_probe_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
+	title_exterior_is_owned_fixture_root "$resource_probe_root" || {
+		echo "same-state resource probe requires an owned physical fixture root" >&2
+		exit 125
+	}
+	resource_probe_authority="$(
+		python3 - \
+			"$resource_probe_root" "$RESOURCE_PROBE" "$@" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+probe = sys.argv[2]
+arguments = sys.argv[3:]
+uid = os.getuid()
+directory_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def fail(message: str) -> None:
+    print(f"same-state resource probe refused: {message}", file=sys.stderr)
+    raise SystemExit(125)
+
+
+def identity(value: os.stat_result) -> tuple[int, int]:
+    return value.st_dev, value.st_ino
+
+
+def signature(value: os.stat_result) -> str:
+    return (
+        f"{value.st_dev}:{value.st_ino}:{value.st_uid}:"
+        f"{stat.S_IMODE(value.st_mode):04o}"
+    )
+
+
+def direct_child(value: str, label: str) -> Path:
+    path = Path(value)
+    if (not path.is_absolute() or path.parent != root
+            or not re.fullmatch(r"[A-Za-z0-9._ -]+", path.name)
+            or path.name in {".", ".."}):
+        fail(f"{label} is outside the held fixture root")
+    return path
+
+
+ancestor_fd = private_fd = parent_fd = root_fd = -1
+try:
+    ancestor_fd = os.open("/", directory_flags)
+    private_fd = os.open(
+        "private",
+        directory_flags,
+        dir_fd=ancestor_fd,
+    )
+    parent_fd = os.open("tmp", directory_flags, dir_fd=private_fd)
+    root_fd = os.open(root.name, directory_flags, dir_fd=parent_fd)
+    ancestor_value = os.fstat(ancestor_fd)
+    private_value = os.fstat(private_fd)
+    parent_value = os.fstat(parent_fd)
+    root_value = os.fstat(root_fd)
+    ancestor_path_value = os.stat("/", follow_symlinks=False)
+    private_path_value = os.stat("private", dir_fd=ancestor_fd, follow_symlinks=False)
+    parent_path_value = os.stat("tmp", dir_fd=private_fd, follow_symlinks=False)
+    root_path_value = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+except OSError as error:
+    fail(f"fixture root pathname is unavailable: {error}")
+try:
+    ancestor_mode = stat.S_IMODE(ancestor_value.st_mode)
+    private_mode = stat.S_IMODE(private_value.st_mode)
+    parent_mode = stat.S_IMODE(parent_value.st_mode)
+    if (root != Path(os.path.realpath(root)) or root.parent != Path("/private/tmp")
+            or not root.name.startswith("tsuri_title_")
+            or not all(stat.S_ISDIR(value.st_mode) for value in (
+                ancestor_value, private_value, parent_value, root_value,
+            ))
+            or ancestor_value.st_uid not in {0, uid}
+            or private_value.st_uid not in {0, uid}
+            or parent_value.st_uid not in {0, uid}
+            or ancestor_mode & 0o022
+            or private_mode & 0o022
+            or (parent_mode & 0o002 and not parent_mode & stat.S_ISVTX)
+            or stat.S_IMODE(root_value.st_mode) != 0o700
+            or root_value.st_uid != uid
+            or identity(ancestor_value) != identity(ancestor_path_value)
+            or identity(private_value) != identity(private_path_value)
+            or identity(parent_value) != identity(parent_path_value)
+            or identity(root_value) != identity(root_path_value)):
+        fail("fixture root fd/path/dev:ino/uid/mode binding changed")
+
+    if probe in {"reserve-root", "reserve-home"}:
+        if arguments:
+            fail("reserve-root accepts no argv capability")
+        for env_name in (
+            "TSURI_TITLE_EXTERIOR_ROOT_AFTER_RESERVATION_GATE",
+            "TSURI_TITLE_EXTERIOR_ROOT_AFTER_MKDIR_GATE",
+            "TSURI_TITLE_EXTERIOR_ROOT_BEFORE_TRANSFER_GATE",
+        ):
+            requested = os.environ.get(env_name, "")
+            if requested:
+                direct_child(requested, env_name)
+    elif probe == "cleanup-root":
+        if len(arguments) != 6:
+            fail("cleanup-root capability is incomplete")
+        child = direct_child(arguments[0], "reserved root")
+        direct_child(arguments[2], "reservation")
+        direct_child(arguments[3], "anchor")
+        if not child.name.startswith((
+            "tsuri_title_exterior_probe.",
+            "tsuri_title_exterior_baseline_home.",
+            "tsuri_title_exterior_after_home.",
+        )):
+            fail("cleanup-root target is not a probe reservation")
+    elif probe == "precreate":
+        if len(arguments) != 2:
+            fail("precreate capability is incomplete")
+        direct_child(arguments[0], "precreate source")
+        direct_child(arguments[1], "precreate target")
+        if not os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST", ""):
+            fail("precreate requires an explicit fixture manifest")
+        if (os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ASSIGNMENT_MARKER", "")
+                or os.environ.get("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ASSIGNMENT_GATE", "")):
+            fail("precreate resource probe does not accept path-based assignment hooks")
+        for env_name in (
+            "TSURI_TITLE_EXTERIOR_STAGE_TEMP_MANIFEST",
+            "TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE",
+            "TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE",
+            "TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE",
+            "TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_COMPLETE_GATE",
+        ):
+            requested = os.environ.get(env_name, "")
+            if requested:
+                direct_child(requested, env_name)
+    elif probe == "cleanup-precreate":
+        if len(arguments) != 9 or arguments[1] != str(root):
+            fail("cleanup-precreate parent/capability is invalid")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", arguments[0]):
+            fail("cleanup-precreate temp basename is invalid")
+        for index, label in ((3, "manifest"), (5, "identity manifest"), (6, "anchor")):
+            direct_child(arguments[index], label)
+    elif probe == "home-retire":
+        if len(arguments) != 6:
+            fail("home-retire capability is incomplete")
+        child = direct_child(arguments[0], "HOME root")
+        direct_child(arguments[2], "HOME reservation")
+        direct_child(arguments[3], "HOME anchor")
+        if not child.name.startswith(("tsuri_title_exterior_baseline_home.", "tsuri_title_exterior_after_home.")):
+            fail("home-retire target is not an allowlisted HOME root")
+    print(
+        f"{root_value.st_dev}:{root_value.st_ino}\t{signature(root_value)}\t"
+        f"{parent_value.st_dev}:{parent_value.st_ino}\t{signature(parent_value)}\t"
+        f"{private_value.st_dev}:{private_value.st_ino}\t{signature(private_value)}\t"
+        f"{ancestor_value.st_dev}:{ancestor_value.st_ino}\t{signature(ancestor_value)}"
+    )
+finally:
+    for descriptor in (root_fd, parent_fd, private_fd, ancestor_fd):
+        if descriptor >= 0:
+            os.close(descriptor)
+PY
+	)" || exit 125
+	IFS=$'\t' read -r \
+		RESOURCE_PROBE_ROOT_IDENTITY \
+		RESOURCE_PROBE_ROOT_SIGNATURE \
+		RESOURCE_PROBE_PARENT_IDENTITY \
+		RESOURCE_PROBE_PARENT_SIGNATURE \
+		RESOURCE_PROBE_PRIVATE_IDENTITY \
+		RESOURCE_PROBE_PRIVATE_SIGNATURE \
+		RESOURCE_PROBE_ANCESTOR_IDENTITY \
+		RESOURCE_PROBE_ANCESTOR_SIGNATURE \
+		_resource_probe_extra <<<"$resource_probe_authority"
+	[[ "$RESOURCE_PROBE_ROOT_IDENTITY" =~ ^[0-9]+:[0-9]+$ \
+		&& "$RESOURCE_PROBE_PARENT_IDENTITY" =~ ^[0-9]+:[0-9]+$ \
+		&& "$RESOURCE_PROBE_PRIVATE_IDENTITY" =~ ^[0-9]+:[0-9]+$ \
+		&& "$RESOURCE_PROBE_ANCESTOR_IDENTITY" =~ ^[0-9]+:[0-9]+$ \
+		&& "$RESOURCE_PROBE_ROOT_SIGNATURE" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-7]{4}$ \
+		&& "$RESOURCE_PROBE_PARENT_SIGNATURE" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-7]{4}$ \
+		&& "$RESOURCE_PROBE_PRIVATE_SIGNATURE" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-7]{4}$ \
+		&& "$RESOURCE_PROBE_ANCESTOR_SIGNATURE" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-7]{4}$ \
+		&& -z "${_resource_probe_extra:-}" ]] || exit 125
+	export \
+		TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY="$RESOURCE_PROBE_ROOT_IDENTITY" \
+		TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY="$RESOURCE_PROBE_PARENT_IDENTITY" \
+		TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PRIVATE_IDENTITY="$RESOURCE_PROBE_PRIVATE_IDENTITY" \
+		TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY="$RESOURCE_PROBE_ANCESTOR_IDENTITY" \
+		TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_SIGNATURE="$RESOURCE_PROBE_ROOT_SIGNATURE" \
+		TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_SIGNATURE="$RESOURCE_PROBE_PARENT_SIGNATURE" \
+		TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PRIVATE_SIGNATURE="$RESOURCE_PROBE_PRIVATE_SIGNATURE" \
+		TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_SIGNATURE="$RESOURCE_PROBE_ANCESTOR_SIGNATURE"
+fi
+
+resource_probe_python() {
+	python3 -c '
+import ctypes
+import errno
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+root_path = Path(sys.argv[1])
+probe_mode = sys.argv[2]
+target_args = sys.argv[3:]
+source = sys.stdin.buffer.read()
+directory_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+atomic_prelude = b"""import ctypes as _same_state_ctypes
+import errno as _same_state_errno
+import os as _same_state_os
+import secrets as _same_state_secrets
+import stat as _same_state_stat
+import sys as _same_state_sys
+
+
+class SameStateIsolationRefused(SystemExit):
+    def __init__(self, message):
+        print(f\"same-state atomic isolation refused: {message}\", file=_same_state_sys.stderr)
+        super().__init__(125)
+
+
+def _same_state_refuse(label, message):
+    raise SameStateIsolationRefused(f\"{label}: {message}\")
+
+
+def same_state_identity(value):
+    return f\"{value.st_dev}:{value.st_ino}\"
+
+
+def _same_state_identity_pair(value):
+    return value.st_dev, value.st_ino
+
+
+def _same_state_signature(value):
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_uid,
+        _same_state_stat.S_IFMT(value.st_mode),
+        _same_state_stat.S_IMODE(value.st_mode),
+    )
+
+
+def _same_state_expected_pair(expected, label):
+    if isinstance(expected, str):
+        fields = expected.split(\":\")
+        if len(fields) != 2:
+            _same_state_refuse(label, \"expected identity is invalid\")
+        try:
+            return int(fields[0]), int(fields[1])
+        except ValueError:
+            _same_state_refuse(label, \"expected identity is invalid\")
+    if isinstance(expected, (tuple, list)) and len(expected) == 2:
+        try:
+            return int(expected[0]), int(expected[1])
+        except (TypeError, ValueError):
+            _same_state_refuse(label, \"expected identity is invalid\")
+    if hasattr(expected, \"st_dev\") and hasattr(expected, \"st_ino\"):
+        return expected.st_dev, expected.st_ino
+    _same_state_refuse(label, \"expected identity is invalid\")
+
+
+def _same_state_require_simple_name(name, label):
+    if (not isinstance(name, str) or not name or name in {\".\", \"..\"}
+            or \"/\" in name or \"\\x00\" in name):
+        _same_state_refuse(label, \"basename is invalid\")
+
+
+_SAME_STATE_LIBC = _same_state_ctypes.CDLL(None, use_errno=True)
+_SAME_STATE_RENAME_OPERATION = None
+_SAME_STATE_RENAME_FLAG = 0
+
+
+def same_state_require_atomic_noreplace():
+    global _SAME_STATE_RENAME_OPERATION, _SAME_STATE_RENAME_FLAG
+    if _SAME_STATE_RENAME_OPERATION is not None:
+        return
+    if _same_state_sys.platform == \"darwin\":
+        operation = getattr(_SAME_STATE_LIBC, \"renameatx_np\", None)
+        flag = 0x00000004
+    elif _same_state_sys.platform.startswith(\"linux\"):
+        operation = getattr(_SAME_STATE_LIBC, \"renameat2\", None)
+        flag = 0x00000001
+    else:
+        operation = None
+        flag = 0
+    if operation is None:
+        _same_state_refuse(
+            \"platform\",
+            \"atomic no-replace rename symbol is unavailable before mutation\",
+        )
+    operation.argtypes = [
+        _same_state_ctypes.c_int,
+        _same_state_ctypes.c_char_p,
+        _same_state_ctypes.c_int,
+        _same_state_ctypes.c_char_p,
+        _same_state_ctypes.c_uint,
+    ]
+    operation.restype = _same_state_ctypes.c_int
+    # Invalid dirfds make this a side-effect-free kernel capability probe.  A
+    # loaded libc symbol backed by an older kernel must fail before any
+    # quarantine directory or target-side artifact is created.
+    _same_state_ctypes.set_errno(0)
+    probe_result = operation(
+        -1,
+        b\"tsuri-same-state-probe-source\",
+        -1,
+        b\"tsuri-same-state-probe-target\",
+        _same_state_ctypes.c_uint(flag),
+    )
+    probe_errno = _same_state_ctypes.get_errno()
+    if probe_result != -1 or probe_errno != _same_state_errno.EBADF:
+        _same_state_refuse(
+            \"platform\",
+            f\"atomic no-replace rename kernel support is unavailable \"
+            f\"before mutation (probe_result={probe_result}, errno={probe_errno})\",
+        )
+    _SAME_STATE_RENAME_OPERATION = operation
+    _SAME_STATE_RENAME_FLAG = flag
+
+
+def _same_state_rename_noreplace(
+    source_fd,
+    source_name,
+    target_fd,
+    target_name,
+    label,
+):
+    same_state_require_atomic_noreplace()
+    _same_state_require_simple_name(source_name, label)
+    _same_state_require_simple_name(target_name, label)
+    _same_state_ctypes.set_errno(0)
+    result = _SAME_STATE_RENAME_OPERATION(
+        source_fd,
+        _same_state_os.fsencode(source_name),
+        target_fd,
+        _same_state_os.fsencode(target_name),
+        _same_state_ctypes.c_uint(_SAME_STATE_RENAME_FLAG),
+    )
+    if result != 0:
+        error_number = _same_state_ctypes.get_errno()
+        raise OSError(
+            error_number,
+            _same_state_os.strerror(error_number),
+            source_name,
+            target_name,
+        )
+
+
+# Security contract: ownership linearizes at the atomic no-replace move of the
+# expected inode into an unadvertised owned 0700 quarantine.  Matching held-fd
+# and private-path fstats protect later deletion.  Independently, the original
+# public basename follows the generic root_guard policy: only ENOENT is absence,
+# and reoccupation fails closed through the final post-delete observation.
+# Deliberate same-UID mutation of the private binding remains outside this
+# boundary; POSIX has no inode-conditional unlink.
+class SameStatePrivateQuarantine:
+    def __init__(self, parent_fd, label, authority=None):
+        same_state_require_atomic_noreplace()
+        self.parent_fd = parent_fd
+        self.label = label
+        self.authority = authority
+        self.fd = -1
+        self.name = \"\"
+        self.signature = ()
+        try:
+            if self.authority is not None:
+                self.authority()
+            self.parent_signature = _same_state_signature(
+                _same_state_os.fstat(parent_fd)
+            )
+            directory_flags = (
+                _same_state_os.O_RDONLY
+                | getattr(_same_state_os, \"O_DIRECTORY\", 0)
+                | getattr(_same_state_os, \"O_NOFOLLOW\", 0)
+                | getattr(_same_state_os, \"O_NONBLOCK\", 0)
+                | getattr(_same_state_os, \"O_CLOEXEC\", 0)
+            )
+            for _attempt in range(256):
+                name = (
+                    \".tsuri-owned-quarantine-\"
+                    f\"{_same_state_secrets.token_hex(16)}\"
+                )
+                try:
+                    _same_state_os.mkdir(name, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    continue
+                quarantine_fd = _same_state_os.open(
+                    name,
+                    directory_flags,
+                    dir_fd=parent_fd,
+                )
+                held = _same_state_os.fstat(quarantine_fd)
+                current = _same_state_os.stat(
+                    name,
+                    dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+                if (not _same_state_stat.S_ISDIR(held.st_mode)
+                        or held.st_uid != _same_state_os.getuid()
+                        or _same_state_stat.S_IMODE(held.st_mode) != 0o700
+                        or _same_state_signature(held)
+                        != _same_state_signature(current)):
+                    _same_state_os.close(quarantine_fd)
+                    _same_state_refuse(
+                        label,
+                        f\"private quarantine authority is invalid at {name}\",
+                    )
+                self.fd = quarantine_fd
+                self.name = name
+                self.signature = _same_state_signature(held)
+                self.verify()
+                return
+            _same_state_refuse(label, \"private quarantine allocation failed\")
+        except SameStateIsolationRefused:
+            raise
+        except OSError as error:
+            _same_state_refuse(
+                label,
+                f\"private quarantine creation failed: {error}\",
+            )
+
+    def release(self):
+        if self.fd >= 0:
+            _same_state_os.close(self.fd)
+            self.fd = -1
+
+    def verify(self):
+        if self.fd < 0 or not self.name:
+            _same_state_refuse(self.label, \"private quarantine is unavailable\")
+        try:
+            if self.authority is not None:
+                self.authority()
+            parent = _same_state_os.fstat(self.parent_fd)
+            held = _same_state_os.fstat(self.fd)
+            current = _same_state_os.stat(
+                self.name,
+                dir_fd=self.parent_fd,
+                follow_symlinks=False,
+            )
+        except SameStateIsolationRefused:
+            raise
+        except (OSError, RuntimeError) as error:
+            _same_state_refuse(
+                self.label,
+                f\"private quarantine authority changed: {error}\",
+            )
+        if (self.parent_signature != _same_state_signature(parent)
+                or self.signature != _same_state_signature(held)
+                or self.signature != _same_state_signature(current)
+                or not _same_state_stat.S_ISDIR(held.st_mode)
+                or held.st_uid != _same_state_os.getuid()
+                or _same_state_stat.S_IMODE(held.st_mode) != 0o700):
+            _same_state_refuse(
+                self.label,
+                f\"private quarantine binding changed at {self.name}\",
+            )
+
+    def _rollback_or_retain(
+        self,
+        slot,
+        source_fd,
+        source_name,
+        moved_pair,
+        label,
+    ):
+        residue = f\"{self.name}/{slot}\"
+        identity_text = f\"{moved_pair[0]}:{moved_pair[1]}\"
+        quarantine_identity = (
+            f\"{self.signature[0]}:{self.signature[1]}\"
+            if len(self.signature) >= 2
+            else \"unknown\"
+        )
+        try:
+            self.verify()
+        except (SameStateIsolationRefused, OSError, RuntimeError) as error:
+            _same_state_refuse(
+                label,
+                f\"rollback authority unavailable: {error}; no deletion attempted; \"
+                f\"retained last-known={residue} identity={identity_text} \"
+                f\"quarantine_identity={quarantine_identity}\",
+            )
+        try:
+            current = _same_state_os.stat(
+                slot,
+                dir_fd=self.fd,
+                follow_symlinks=False,
+            )
+        except OSError as error:
+            _same_state_refuse(
+                label,
+                f\"rollback source unavailable: {error}; no deletion attempted; \"
+                f\"retained last-known={residue} identity={identity_text} \"
+                f\"quarantine_identity={quarantine_identity}\",
+            )
+        current_pair = _same_state_identity_pair(current)
+        if current_pair != moved_pair:
+            current_text = f\"{current_pair[0]}:{current_pair[1]}\"
+            _same_state_refuse(
+                label,
+                f\"rollback source was replaced; no deletion attempted; \"
+                f\"last-known={residue} current_identity={current_text} \"
+                f\"isolated_identity={identity_text} \"
+                f\"quarantine_identity={quarantine_identity}\",
+            )
+        try:
+            _same_state_rename_noreplace(
+                self.fd,
+                slot,
+                source_fd,
+                source_name,
+                label,
+            )
+        except OSError as error:
+            _same_state_refuse(
+                label,
+                f\"rollback unavailable: {error}; no deletion attempted; \"
+                f\"retained {residue} identity={identity_text} \"
+                f\"quarantine_identity={quarantine_identity}\",
+            )
+        try:
+            restored = _same_state_os.stat(
+                source_name,
+                dir_fd=source_fd,
+                follow_symlinks=False,
+            )
+        except OSError as error:
+            _same_state_refuse(
+                label,
+                f\"rollback post-check failed: {error}; no deletion attempted; \"
+                f\"restored last-known={source_name} identity={identity_text}\",
+            )
+        restored_pair = _same_state_identity_pair(restored)
+        if restored_pair != moved_pair:
+            restored_text = f\"{restored_pair[0]}:{restored_pair[1]}\"
+            _same_state_refuse(
+                label,
+                f\"rollback completed with unexpected source identity={restored_text}; \"
+                f\"no deletion attempted; isolated identity={identity_text}\",
+            )
+        _same_state_refuse(
+            label,
+            f\"source replacement was rolled back to {source_name} \"
+            f\"identity={identity_text} without deletion\",
+        )
+
+    def isolate(self, source_fd, source_name, held_fd, expected, label):
+        expected_pair = _same_state_expected_pair(expected, label)
+        _same_state_require_simple_name(source_name, label)
+        try:
+            self.verify()
+            source_parent_signature = _same_state_signature(
+                _same_state_os.fstat(source_fd)
+            )
+            held = _same_state_os.fstat(held_fd)
+            source = _same_state_os.stat(
+                source_name,
+                dir_fd=source_fd,
+                follow_symlinks=False,
+            )
+        except SameStateIsolationRefused:
+            raise
+        except OSError as error:
+            _same_state_refuse(label, f\"source binding is unavailable: {error}\")
+        if (_same_state_identity_pair(held) != expected_pair
+                or _same_state_identity_pair(source) != expected_pair):
+            _same_state_refuse(
+                label,
+                \"source fd/path identity changed before quarantine\",
+            )
+        for _attempt in range(256):
+            slot = f\"entry-{_same_state_secrets.token_hex(16)}\"
+            try:
+                self.verify()
+                source_parent_before = _same_state_os.fstat(source_fd)
+                held_before = _same_state_os.fstat(held_fd)
+                source_before = _same_state_os.stat(
+                    source_name,
+                    dir_fd=source_fd,
+                    follow_symlinks=False,
+                )
+                if (_same_state_signature(source_parent_before)
+                        != source_parent_signature
+                        or _same_state_identity_pair(held_before) != expected_pair
+                        or _same_state_identity_pair(source_before)
+                        != expected_pair):
+                    _same_state_refuse(
+                        label,
+                        \"source parent or identity changed immediately before quarantine\",
+                    )
+                _same_state_rename_noreplace(
+                    source_fd,
+                    source_name,
+                    self.fd,
+                    slot,
+                    label,
+                )
+            except OSError as error:
+                if error.errno == _same_state_errno.EEXIST:
+                    continue
+                _same_state_refuse(
+                    label,
+                    f\"atomic quarantine transition failed: {error}\",
+                )
+            binding = SameStateQuarantineBinding(
+                self,
+                slot,
+                held_fd,
+                expected_pair,
+                label,
+                source_fd,
+                source_name,
+                source_parent_signature,
+            )
+            # The public boundary is checked immediately after the ownership
+            # move.  A new occupant is never a rollback or deletion target.
+            binding.verify_source_absent()
+            try:
+                moved = _same_state_os.stat(
+                    slot,
+                    dir_fd=self.fd,
+                    follow_symlinks=False,
+                )
+                held_after = _same_state_os.fstat(held_fd)
+            except OSError as error:
+                _same_state_refuse(
+                    label,
+                    f\"quarantine post-check failed: {error}; no deletion attempted; \"
+                    f\"retained last-known={self.name}/{slot} \"
+                    f\"held_identity={expected_pair[0]}:{expected_pair[1]}\",
+                )
+            moved_pair = _same_state_identity_pair(moved)
+            if (moved_pair != expected_pair
+                    or _same_state_identity_pair(held_after) != expected_pair):
+                self._rollback_or_retain(
+                    slot,
+                    source_fd,
+                    source_name,
+                    moved_pair,
+                    label,
+                )
+            binding.verify()
+            return binding
+        _same_state_refuse(label, \"quarantine slot allocation failed\")
+
+    def finish(self):
+        self.verify()
+        try:
+            if _same_state_os.listdir(self.fd):
+                _same_state_refuse(
+                    self.label,
+                    f\"private quarantine is not empty at {self.name}\",
+                )
+            old_name = self.name
+            for _attempt in range(256):
+                rebound = (
+                    \".tsuri-owned-quarantine-final-\"
+                    f\"{_same_state_secrets.token_hex(16)}\"
+                )
+                self.verify()
+                try:
+                    _same_state_rename_noreplace(
+                        self.parent_fd,
+                        old_name,
+                        self.parent_fd,
+                        rebound,
+                        self.label,
+                    )
+                except OSError as error:
+                    if error.errno == _same_state_errno.EEXIST:
+                        continue
+                    _same_state_refuse(
+                        self.label,
+                        f\"private quarantine rebind failed: {error}\",
+                    )
+                self.name = rebound
+                current = _same_state_os.stat(
+                    rebound,
+                    dir_fd=self.parent_fd,
+                    follow_symlinks=False,
+                )
+                held = _same_state_os.fstat(self.fd)
+                if (self.signature != _same_state_signature(current)
+                        or self.signature != _same_state_signature(held)):
+                    try:
+                        _same_state_rename_noreplace(
+                            self.parent_fd,
+                            rebound,
+                            self.parent_fd,
+                            old_name,
+                            self.label,
+                        )
+                        restored = _same_state_os.stat(
+                            old_name,
+                            dir_fd=self.parent_fd,
+                            follow_symlinks=False,
+                        )
+                        if self.signature != _same_state_signature(restored):
+                            restored_pair = _same_state_identity_pair(restored)
+                            _same_state_refuse(
+                                self.label,
+                                f\"private quarantine rollback identity changed; \"
+                                f\"no deletion attempted; last-known={old_name} \"
+                                f\"current_identity={restored_pair[0]}:{restored_pair[1]} \"
+                                f\"held_identity={self.signature[0]}:{self.signature[1]}\",
+                            )
+                        self.name = old_name
+                        _same_state_refuse(
+                            self.label,
+                            f\"private quarantine mismatch was rolled back to {old_name} \"
+                            f\"identity={self.signature[0]}:{self.signature[1]} \"
+                            f\"without deletion\",
+                        )
+                    except SameStateIsolationRefused:
+                        raise
+                    except OSError as error:
+                        current_pair = _same_state_identity_pair(current)
+                        _same_state_refuse(
+                            self.label,
+                            f\"private quarantine rollback unavailable: {error}; \"
+                            f\"no deletion attempted; retained last-known={rebound} \"
+                            f\"current_identity={current_pair[0]}:{current_pair[1]} \"
+                            f\"held_identity={self.signature[0]}:{self.signature[1]}\",
+                        )
+                self.verify()
+                _same_state_os.rmdir(self.name, dir_fd=self.parent_fd)
+                try:
+                    _same_state_os.stat(
+                        self.name,
+                        dir_fd=self.parent_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    _same_state_os.fsync(self.parent_fd)
+                    self.name = \"\"
+                    self.release()
+                    return
+                _same_state_refuse(
+                    self.label,
+                    \"private quarantine basename survived final retirement\",
+                )
+            _same_state_refuse(
+                self.label,
+                \"private quarantine final rebind allocation failed\",
+            )
+        except SameStateIsolationRefused:
+            raise
+        except OSError as error:
+            _same_state_refuse(
+                self.label,
+                f\"private quarantine retirement failed: {error}\",
+            )
+
+
+class SameStateQuarantineBinding:
+    def __init__(
+        self,
+        manager,
+        slot,
+        held_fd,
+        expected_pair,
+        label,
+        source_fd,
+        source_name,
+        source_parent_signature,
+    ):
+        self.manager = manager
+        self.slot = slot
+        self.held_fd = held_fd
+        self.expected_pair = expected_pair
+        self.label = label
+        # Borrowed capabilities remain owned by the cleanup caller.
+        self.source_fd = source_fd
+        self.source_name = source_name
+        self.source_parent_signature = source_parent_signature
+        self.active = True
+
+    def verify_source_absent(self):
+        try:
+            source_parent = _same_state_os.fstat(self.source_fd)
+        except OSError as error:
+            _same_state_refuse(
+                self.label,
+                f\"public source parent fd is unavailable: {error}; \"
+                f\"refusing further cleanup\",
+            )
+        if (_same_state_signature(source_parent)
+                != self.source_parent_signature):
+            _same_state_refuse(
+                self.label,
+                \"public source parent fd identity changed; \"
+                \"refusing further cleanup\",
+            )
+        try:
+            replacement = _same_state_os.stat(
+                self.source_name,
+                dir_fd=self.source_fd,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            _same_state_refuse(
+                self.label,
+                f\"public source basename absence is indeterminate: {error}; \"
+                f\"refusing further cleanup\",
+            )
+        replacement_pair = _same_state_identity_pair(replacement)
+        _same_state_refuse(
+            self.label,
+            f\"public source basename was reoccupied at {self.source_name}; \"
+            f\"replacement_identity={replacement_pair[0]}:{replacement_pair[1]}; \"
+            f\"replacement was not renamed or deleted\",
+        )
+
+    def verify(self):
+        self.verify_source_absent()
+        if not self.active:
+            _same_state_refuse(self.label, \"quarantine binding is retired\")
+        self.manager.verify()
+        try:
+            held = _same_state_os.fstat(self.held_fd)
+            current = _same_state_os.stat(
+                self.slot,
+                dir_fd=self.manager.fd,
+                follow_symlinks=False,
+            )
+        except OSError as error:
+            _same_state_refuse(
+                self.label,
+                f\"quarantine basename binding is unavailable: {error}\",
+            )
+        if (_same_state_identity_pair(held) != self.expected_pair
+                or _same_state_identity_pair(current) != self.expected_pair):
+            _same_state_refuse(
+                self.label,
+                f\"quarantine basename no longer binds held fd at {self.manager.name}/{self.slot}\",
+            )
+
+    def rebind(self):
+        self.verify()
+        old_slot = self.slot
+        for _attempt in range(256):
+            rebound = f\"retire-{_same_state_secrets.token_hex(16)}\"
+            self.verify()
+            try:
+                _same_state_rename_noreplace(
+                    self.manager.fd,
+                    old_slot,
+                    self.manager.fd,
+                    rebound,
+                    self.label,
+                )
+            except OSError as error:
+                if error.errno == _same_state_errno.EEXIST:
+                    continue
+                _same_state_refuse(
+                    self.label,
+                    f\"quarantine basename rebind failed: {error}\",
+                )
+            try:
+                moved = _same_state_os.stat(
+                    rebound,
+                    dir_fd=self.manager.fd,
+                    follow_symlinks=False,
+                )
+                held = _same_state_os.fstat(self.held_fd)
+            except OSError as error:
+                _same_state_refuse(
+                    self.label,
+                    f\"rebound quarantine post-check failed: {error}; \"
+                    f\"no deletion attempted; retained last-known=\"
+                    f\"{self.manager.name}/{rebound} \"
+                    f\"held_identity={self.expected_pair[0]}:{self.expected_pair[1]}\",
+                )
+            moved_pair = _same_state_identity_pair(moved)
+            if (moved_pair != self.expected_pair
+                    or _same_state_identity_pair(held) != self.expected_pair):
+                self.manager._rollback_or_retain(
+                    rebound,
+                    self.manager.fd,
+                    old_slot,
+                    moved_pair,
+                    self.label,
+                )
+            self.slot = rebound
+            self.verify()
+            return
+        _same_state_refuse(self.label, \"quarantine rebind allocation failed\")
+
+    def unlink(self):
+        self.rebind()
+        self.verify()
+        slot = self.slot
+        try:
+            _same_state_os.unlink(slot, dir_fd=self.manager.fd)
+        except OSError as error:
+            _same_state_refuse(
+                self.label,
+                f\"private quarantine unlink failed: {error}\",
+            )
+        self.active = False
+        # This is the success linearization for this public basename.  A later
+        # external creation is a new event and is intentionally not tracked.
+        self.verify_source_absent()
+
+    def rmdir(self):
+        self.rebind()
+        self.verify()
+        try:
+            if _same_state_os.listdir(self.held_fd):
+                _same_state_refuse(
+                    self.label,
+                    \"quarantined directory is not empty\",
+                )
+            self.verify()
+            slot = self.slot
+            _same_state_os.rmdir(slot, dir_fd=self.manager.fd)
+        except SameStateIsolationRefused:
+            raise
+        except OSError as error:
+            _same_state_refuse(
+                self.label,
+                f\"private quarantine rmdir failed: {error}\",
+            )
+        self.active = False
+        # This is the success linearization for this public basename.  A later
+        # external creation is a new event and is intentionally not tracked.
+        self.verify_source_absent()
+
+
+def same_state_retire_exact_file(
+    parent_fd,
+    name,
+    held_fd,
+    expected,
+    label,
+    authority=None,
+):
+    manager = SameStatePrivateQuarantine(parent_fd, label, authority)
+    try:
+        binding = manager.isolate(
+            parent_fd,
+            name,
+            held_fd,
+            expected,
+            label,
+        )
+        binding.unlink()
+        binding.verify_source_absent()
+        manager.finish()
+        binding.verify_source_absent()
+    finally:
+        manager.release()
+
+
+same_state_require_atomic_noreplace()
+"""
+
+def signature(value):
+    return (
+        f"{value.st_dev}:{value.st_ino}:{value.st_uid}:"
+        f"{stat.S_IMODE(value.st_mode):04o}"
+    )
+
+if not probe_mode:
+    result = subprocess.run(
+        [sys.executable, "-", *target_args],
+        input=atomic_prelude + source,
+        check=False,
+    )
+    status = result.returncode if result.returncode >= 0 else 128 - result.returncode
+    raise SystemExit(status)
+
+expected = {
+    "root": os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_SIGNATURE"],
+    "parent": os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_SIGNATURE"],
+    "private": os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PRIVATE_SIGNATURE"],
+    "ancestor": os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_SIGNATURE"],
+}
+ancestor_fd = private_fd = parent_fd = root_fd = -1
+
+def assert_authority():
+    values = {
+        "ancestor": os.fstat(ancestor_fd),
+        "private": os.fstat(private_fd),
+        "parent": os.fstat(parent_fd),
+        "root": os.fstat(root_fd),
+    }
+    paths = {
+        "ancestor": os.stat("/", follow_symlinks=False),
+        "private": os.stat("private", dir_fd=ancestor_fd, follow_symlinks=False),
+        "parent": os.stat("tmp", dir_fd=private_fd, follow_symlinks=False),
+        "root": os.stat(root_path.name, dir_fd=parent_fd, follow_symlinks=False),
+    }
+    if any(
+        not stat.S_ISDIR(values[name].st_mode)
+        or signature(values[name]) != expected[name]
+        or signature(paths[name]) != expected[name]
+        for name in expected
+    ):
+        raise RuntimeError("resource probe held authority changed")
+
+status = 125
+post_ok = False
+try:
+    ancestor_fd = os.open("/", directory_flags)
+    private_fd = os.open("private", directory_flags, dir_fd=ancestor_fd)
+    parent_fd = os.open("tmp", directory_flags, dir_fd=private_fd)
+    root_fd = os.open(root_path.name, directory_flags, dir_fd=parent_fd)
+    assert_authority()
+    fd_prelude = b"""import os as _resource_probe_os
+import sys as _resource_probe_sys
+if (_resource_probe_sys.argv[1:2] != [\"--tsuri-resource-probe-fds\"]
+        or len(_resource_probe_sys.argv) < 5):
+    raise SystemExit(125)
+_RESOURCE_PROBE_FDS = tuple(
+    int(_resource_probe_value)
+    for _resource_probe_value in _resource_probe_sys.argv[2:5]
+)
+del _resource_probe_sys.argv[1:5]
+for _resource_probe_fd in _RESOURCE_PROBE_FDS:
+    _resource_probe_os.set_inheritable(_resource_probe_fd, False)
+del _resource_probe_fd
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-",
+            "--tsuri-resource-probe-fds",
+            str(root_fd),
+            str(parent_fd),
+            str(ancestor_fd),
+            *target_args,
+        ],
+        input=atomic_prelude + fd_prelude + source,
+        pass_fds=(root_fd, parent_fd, ancestor_fd),
+        check=False,
+    )
+    status = result.returncode if result.returncode >= 0 else 128 - result.returncode
+except Exception as error:
+    print(f"same-state resource probe broker failed: {error}", file=sys.stderr)
+    status = 125
+finally:
+    try:
+        if min(ancestor_fd, private_fd, parent_fd, root_fd) >= 0:
+            assert_authority()
+            post_ok = True
+    except Exception:
+        post_ok = False
+    for descriptor in (root_fd, parent_fd, private_fd, ancestor_fd):
+        if descriptor >= 0:
+            os.close(descriptor)
+if not post_ok:
+    raise SystemExit(125)
+raise SystemExit(status)
+' "${resource_probe_root:-}" "$RESOURCE_PROBE" "$@"
+}
+
+resource_probe_assert_held_authority() {
+	[[ -n "$RESOURCE_PROBE" ]] || return 0
+	resource_probe_python "$resource_probe_root" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+root_path = Path(sys.argv[1])
+root_fd, parent_fd, ancestor_fd = _RESOURCE_PROBE_FDS
+expected_root = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY"]
+expected_parent = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY"]
+expected_ancestor = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY"]
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+private_fd = -1
+
+
+def identity(value):
+    return f"{value.st_dev}:{value.st_ino}"
+
+
+try:
+    root_value = os.fstat(root_fd)
+    parent_value = os.fstat(parent_fd)
+    ancestor_value = os.fstat(ancestor_fd)
+    private_fd = os.open(
+        "private",
+        os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+        dir_fd=ancestor_fd,
+    )
+    parent_path_value = os.stat("tmp", dir_fd=private_fd, follow_symlinks=False)
+    root_path_value = os.stat(root_path.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (identity(root_value) != expected_root
+            or identity(parent_value) != expected_parent
+            or identity(ancestor_value) != expected_ancestor
+            or identity(parent_path_value) != expected_parent
+            or identity(root_path_value) != expected_root
+            or not stat.S_ISDIR(root_value.st_mode)
+            or root_value.st_uid != os.getuid()
+            or stat.S_IMODE(root_value.st_mode) != 0o700):
+        raise SystemExit(125)
+finally:
+    if private_fd >= 0:
+        os.close(private_fd)
+PY
+}
+
+if [[ -z "$RESOURCE_PROBE" && "$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" != "/private/tmp/tsuri_title_exterior_evidence_publish.lock" ]] && ! title_exterior_is_owned_fixture_worktree "$ROOT" "$fixture_lock_root"; then
 	echo "canonical repository same-state capture cannot override the production evidence lock path" >&2
 	exit 125
 fi
@@ -14,14 +1166,14 @@ EVIDENCE_DIR="$ROOT/docs/qa/evidence/title"
 CAPTURE_HARNESS_PATH="tools/title_preview.gd"
 SAME_STATE_FOCUSED="${TSURI_TITLE_EXTERIOR_SAME_STATE_FOCUSED:-0}"
 WORKTREE_STATUS=""
-if [[ "$SAME_STATE_FOCUSED" == "1" && -z "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" ]]; then
+if [[ "$SAME_STATE_FOCUSED" == "1" && -z "$RESOURCE_PROBE" ]]; then
 	focused_fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
 	title_exterior_is_owned_fixture_worktree "$ROOT" "$focused_fixture_root" || {
 		echo "same-state focused mode requires an owned fixture worktree" >&2
 		exit 125
 	}
 fi
-if [[ "$SAME_STATE_FOCUSED" != "1" ]]; then
+if [[ "$SAME_STATE_FOCUSED" != "1" && -z "$RESOURCE_PROBE" ]]; then
 	WORKTREE_STATUS="$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all)"
 	if [[ -n "$WORKTREE_STATUS" ]]; then
 		echo "same-state capture requires a clean after worktree before evidence publish:" >&2
@@ -159,13 +1311,17 @@ active_stage_launch_pid=""
 active_stage_start=""
 active_stage_parent=""
 active_stage_pgid=""
+active_stage_sid=""
 active_stage_command=""
+active_stage_wait_consumed=0
+active_stage_wait_state="pending"
+active_stage_wait_status=125
 
 cleanup_reserved_directory() {
 	local path="$1" expected_identity="${2:-}" reservation="${3:-}" anchor="${4:-}" anchor_inode="${5:-}" nonce="${6:-}"
 	[[ -n "$path" ]] || return 0
 	[[ -n "$reservation" ]] || reservation="$path.reservation"
-	python3 - "$path" "$reservation" "$(id -u)" "$expected_identity" "$anchor" "$anchor_inode" "$nonce" <<'PY'
+	resource_probe_python "$path" "$reservation" "$(id -u)" "$expected_identity" "$anchor" "$anchor_inode" "$nonce" <<'PY'
 import os
 import re
 import stat
@@ -177,10 +1333,20 @@ expected_uid = int(expected_uid_text)
 root = Path(root_path)
 reservation = Path(reservation_path)
 anchor = Path(anchor_path_text) if anchor_path_text else None
+probe_enabled = "_RESOURCE_PROBE_FDS" in globals()
+probe_root = Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")) if probe_enabled else None
+probe_root_fd, probe_parent_fd, probe_ancestor_fd = (
+    _RESOURCE_PROBE_FDS if probe_enabled else (-1, -1, -1)
+)
+probe_root_identity = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY", "")
+probe_parent_identity = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY", "")
+probe_ancestor_identity = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY", "")
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
 nonblock = getattr(os, "O_NONBLOCK", 0)
 cloexec = getattr(os, "O_CLOEXEC", 0)
+cleanup_public_parent_fd = -1
+retired_public_bindings = []
 
 def ident(value: os.stat_result) -> str:
     return f"{value.st_dev}:{value.st_ino}"
@@ -188,6 +1354,39 @@ def ident(value: os.stat_result) -> str:
 def fail(message: str) -> None:
     print(f"same-state reserved directory cleanup refused: {message}", file=sys.stderr)
     raise SystemExit(125)
+
+
+def assert_probe_authority() -> None:
+    if not probe_enabled:
+        return
+    private_fd = -1
+    try:
+        root_value = os.fstat(probe_root_fd)
+        parent_value = os.fstat(probe_parent_fd)
+        ancestor_value = os.fstat(probe_ancestor_fd)
+        private_fd = os.open(
+            "private",
+            os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+            dir_fd=probe_ancestor_fd,
+        )
+        parent_path_value = os.stat("tmp", dir_fd=private_fd, follow_symlinks=False)
+        root_path_value = os.stat(probe_root.name, dir_fd=probe_parent_fd, follow_symlinks=False)
+    except OSError as error:
+        fail(f"held probe authority is unavailable: {error}")
+    finally:
+        if private_fd >= 0:
+            os.close(private_fd)
+    if (root.parent != probe_root
+            or ident(root_value) != probe_root_identity
+            or ident(parent_value) != probe_parent_identity
+            or ident(ancestor_value) != probe_ancestor_identity
+            or ident(parent_path_value) != probe_parent_identity
+            or ident(root_path_value) != probe_root_identity
+            or not stat.S_ISDIR(root_value.st_mode)
+            or root_value.st_uid != expected_uid
+            or stat.S_IMODE(root_value.st_mode) != 0o700):
+        fail("held probe root/ancestor binding changed")
+
 
 def validate_entry(fd: int, name: str, parent_fd: int, kind: str) -> os.stat_result:
     value = os.fstat(fd)
@@ -203,8 +1402,35 @@ def validate_entry(fd: int, name: str, parent_fd: int, kind: str) -> os.stat_res
         fail("root is not an owned 0700 directory")
     return value
 
-def remove_tree(dir_fd: int) -> None:
+
+def retire_exact_file(
+    parent_fd: int,
+    name: str,
+    fd: int,
+    expected: str,
+    label: str,
+    directory_binding=None,
+) -> None:
+    if directory_binding is not None:
+        directory_binding.verify()
+    binding = get_quarantine_manager().isolate(
+        parent_fd,
+        name,
+        fd,
+        expected,
+        label,
+    )
+    binding.unlink()
+    binding.verify_source_absent()
+    if parent_fd == cleanup_public_parent_fd:
+        retired_public_bindings.append(binding)
+    os.fsync(parent_fd)
+
+
+def remove_tree(dir_fd: int, directory_binding) -> None:
+    directory_binding.verify()
     for name in sorted(os.listdir(dir_fd)):
+        directory_binding.verify()
         child_fd = -1
         try:
             child_fd = os.open(name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=dir_fd)
@@ -216,14 +1442,33 @@ def remove_tree(dir_fd: int) -> None:
             if stat.S_ISDIR(child.st_mode):
                 if child.st_nlink < 2 or path_child.st_nlink < 2:
                     fail(f"child directory {name!r} link count is invalid")
-                remove_tree(child_fd)
+                directory_binding.verify()
+                child_binding = get_quarantine_manager().isolate(
+                    dir_fd,
+                    name,
+                    child_fd,
+                    ident(child),
+                    f"child directory {name!r}",
+                )
+                child_binding.verify()
+                remove_tree(child_fd, child_binding)
+                child_binding.verify()
                 if os.listdir(child_fd):
                     fail(f"child directory {name!r} is not empty")
-                os.rmdir(name, dir_fd=dir_fd)
+                child_binding.verify()
+                child_binding.rmdir()
+                os.fsync(dir_fd)
             elif stat.S_ISREG(child.st_mode):
                 if child.st_nlink != 1 or path_child.st_nlink != 1:
                     fail(f"child regular {name!r} has an unexpected hardlink")
-                os.unlink(name, dir_fd=dir_fd)
+                retire_exact_file(
+                    dir_fd,
+                    name,
+                    child_fd,
+                    ident(child),
+                    f"child regular {name!r}",
+                    directory_binding,
+                )
             else:
                 fail(f"unsupported child type {name!r}")
         except FileNotFoundError:
@@ -238,7 +1483,39 @@ if (anchor is None or not anchor_identity_text or not expected_nonce
         or not re.fullmatch(r"[A-Za-z0-9._-]+", anchor.name)
         or not re.fullmatch(r"[0-9a-f]{32}", expected_nonce)):
     fail("root/reservation parent or basename is invalid")
-parent_fd = os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+assert_probe_authority()
+parent_fd = (
+    os.dup(probe_root_fd)
+    if probe_enabled
+    else os.open(root.parent, os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec)
+)
+cleanup_public_parent_fd = parent_fd
+quarantine_manager = None
+
+
+def get_quarantine_manager():
+    global quarantine_manager
+    if quarantine_manager is None:
+        quarantine_manager = SameStatePrivateQuarantine(
+            parent_fd,
+            "reserved directory cleanup",
+            assert_probe_authority,
+        )
+    return quarantine_manager
+
+
+def finish_quarantine_after_public_absence() -> None:
+    if quarantine_manager is None:
+        return
+    for retired_binding in retired_public_bindings:
+        retired_binding.verify_source_absent()
+    quarantine_manager.finish()
+    # This final observation is the cleanup rc=0 linearization.  An external
+    # creation after it is a new event and remains untouched.
+    for retired_binding in retired_public_bindings:
+        retired_binding.verify_source_absent()
+
+
 root_fd = -1
 reservation_fd = -1
 anchor_fd = -1
@@ -287,8 +1564,14 @@ try:
         root_fd = -1
     if root_fd < 0 and reservation_fd < 0:
         if anchor_fd >= 0 and anchor_state == "PENDING":
-            os.unlink(anchor.name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
+            retire_exact_file(
+                parent_fd,
+                anchor.name,
+                anchor_fd,
+                anchor_identity_text,
+                "pending anchor",
+            )
+            finish_quarantine_after_public_absence()
         elif anchor_fd >= 0:
             fail("durable anchor records a missing side effect")
         raise SystemExit(0)
@@ -320,8 +1603,13 @@ try:
                 current_reservation_path = os.stat(reservation.name, dir_fd=parent_fd, follow_symlinks=False)
                 if ident(current_reservation) != ident(current_reservation_path) or current_reservation.st_nlink != 1:
                     fail("pending reservation identity changed")
-                os.unlink(reservation.name, dir_fd=parent_fd)
-                os.fsync(parent_fd)
+                retire_exact_file(
+                    parent_fd,
+                    reservation.name,
+                    reservation_fd,
+                    ident(current_reservation),
+                    "pending reservation",
+                )
                 os.close(reservation_fd)
                 reservation_fd = -1
         if anchor_state == "RESERVED":
@@ -348,31 +1636,55 @@ try:
             fail("root identity differs from the durable reservation")
         if anchor_root_identity and anchor_root_identity != actual_identity:
             fail("root identity differs from the durable anchor")
-        remove_tree(root_fd)
+        root_binding = get_quarantine_manager().isolate(
+            parent_fd,
+            root.name,
+            root_fd,
+            actual_identity,
+            "reserved root",
+        )
+        root_binding.verify()
+        remove_tree(root_fd, root_binding)
+        root_binding.verify()
         if os.listdir(root_fd):
             fail("root is not empty after fd-relative cleanup")
         current_parent = os.fstat(parent_fd)
-        current_root_path = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
-        if ((current_parent.st_dev, current_parent.st_ino) != (parent_stat.st_dev, parent_stat.st_ino)
-                or ident(current_root_path) != actual_identity):
-            fail("parent or root changed before rmdir")
-        os.rmdir(root.name, dir_fd=parent_fd)
+        if ((current_parent.st_dev, current_parent.st_ino)
+                != (parent_stat.st_dev, parent_stat.st_ino)):
+            fail("parent changed before rmdir")
+        root_binding.verify()
+        root_binding.rmdir()
+        root_binding.verify_source_absent()
+        retired_public_bindings.append(root_binding)
         os.fsync(parent_fd)
     if reservation_fd >= 0:
         current_reservation = os.fstat(reservation_fd)
         current_reservation_path = os.stat(reservation.name, dir_fd=parent_fd, follow_symlinks=False)
         if ident(current_reservation) != ident(current_reservation_path):
             fail("reservation changed before retirement")
-        os.unlink(reservation.name, dir_fd=parent_fd)
-        os.fsync(parent_fd)
+        retire_exact_file(
+            parent_fd,
+            reservation.name,
+            reservation_fd,
+            ident(current_reservation),
+            "reservation",
+        )
     if anchor_fd >= 0:
         current_anchor = os.fstat(anchor_fd)
         current_anchor_path = os.stat(anchor.name, dir_fd=parent_fd, follow_symlinks=False)
         if ident(current_anchor) != anchor_identity_text or ident(current_anchor_path) != anchor_identity_text:
             fail("anchor changed before retirement")
-        os.unlink(anchor.name, dir_fd=parent_fd)
-        os.fsync(parent_fd)
+        retire_exact_file(
+            parent_fd,
+            anchor.name,
+            anchor_fd,
+            anchor_identity_text,
+            "anchor",
+        )
+    finish_quarantine_after_public_absence()
 finally:
+    if quarantine_manager is not None:
+        quarantine_manager.release()
     if root_fd >= 0:
         os.close(root_fd)
     if reservation_fd >= 0:
@@ -453,7 +1765,31 @@ cleanup_known_stage_pause_markers() {
 }
 
 cleanup_early_phase_pending_barrier_marker() {
-	title_exterior_cleanup_pending_barrier_marker
+	title_exterior_cleanup_barrier_marker_authority
+}
+
+assert_barrier_marker_ledger_clear() {
+	title_exterior_barrier_marker_ledgers_clear
+}
+
+sync_barrier_created_flags_after_authority() {
+	title_exterior_barrier_marker_ledgers_clear || return 125
+	if [[ "$early_phase_marker_created" == "1" && -n "$early_phase_marker" && ! -e "$early_phase_marker" && ! -L "$early_phase_marker" ]]; then
+		early_phase_marker_created=0
+	fi
+	if [[ "$early_cleanup_marker_created" == "1" && -n "$early_cleanup_marker" && ! -e "$early_cleanup_marker" && ! -L "$early_cleanup_marker" ]]; then
+		early_cleanup_marker_created=0
+	fi
+	if [[ "$resource_root_marker_created" == "1" && -n "$resource_root_marker" && ! -e "$resource_root_marker" && ! -L "$resource_root_marker" ]]; then
+		resource_root_marker_created=0
+	fi
+	if [[ "$stage_spawn_marker_created" == "1" && -n "$stage_spawn_marker" && ! -e "$stage_spawn_marker" && ! -L "$stage_spawn_marker" ]]; then
+		stage_spawn_marker_created=0
+	fi
+	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" && ! -e "$pause_marker" && ! -L "$pause_marker" ]]; then
+		pause_marker_created=0
+		pause_marker=""
+	fi
 }
 
 early_cleanup_capture() {
@@ -468,6 +1804,10 @@ early_cleanup_capture() {
 	set +e
 	if ! cleanup_early_phase_pending_barrier_marker; then
 		cleanup_failed=1
+	elif ! assert_barrier_marker_ledger_clear; then
+		cleanup_failed=1
+	else
+		sync_barrier_created_flags_after_authority || cleanup_failed=1
 	fi
 	if [[ "$cleanup_failed" == "0" && ( "$title_exterior_barrier_marker_pending" == "1" \
 		|| -n "$title_exterior_barrier_marker_path" \
@@ -480,14 +1820,27 @@ early_cleanup_capture() {
 	unset TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE
 	if [[ "$cleanup_failed" == "0" && -n "$early_cleanup_marker" ]]; then
 		if title_exterior_prepare_barrier_marker "$early_cleanup_marker" "$early_cleanup_gate"; then
-			early_cleanup_marker_created=1
+			title_exterior_copy_barrier_marker_to_hook_ledger || cleanup_failed=1
 			early_cleanup_marker_device_inode="$title_exterior_barrier_marker_inode"
 			early_cleanup_marker_owner="$title_exterior_barrier_marker_owner"
 			early_cleanup_marker_content="$title_exterior_barrier_marker_content"
-			title_exterior_acknowledge_barrier_marker
-			while [[ -e "$early_cleanup_gate" || -L "$early_cleanup_gate" ]]; do
-				sleep 0.05
-			done
+			if [[ "$cleanup_failed" == "0" ]]; then
+				early_cleanup_marker_created=1
+				title_exterior_acknowledge_barrier_marker \
+					"$title_exterior_barrier_marker_hook_path" \
+					"$title_exterior_barrier_marker_hook_tmp" \
+					"$title_exterior_barrier_marker_hook_anchor" \
+					"$title_exterior_barrier_marker_hook_anchor_inode" \
+					"$title_exterior_barrier_marker_hook_nonce" \
+					"$title_exterior_barrier_marker_hook_inode" \
+					"$title_exterior_barrier_marker_hook_owner" \
+					"$title_exterior_barrier_marker_hook_content" || cleanup_failed=1
+			fi
+			if [[ "$cleanup_failed" == "0" ]]; then
+				while [[ -e "$early_cleanup_gate" || -L "$early_cleanup_gate" ]]; do
+					sleep 0.05
+				done
+			fi
 		else
 			cleanup_failed=1
 			echo "same-state early cleanup marker preparation failed" >&2
@@ -505,31 +1858,49 @@ early_cleanup_capture() {
 		fi
 	done
 	if [[ "$early_phase_marker_created" == "1" ]]; then
-		if [[ -e "$early_phase_marker" && ! -L "$early_phase_marker" ]]; then
+		if [[ ! -e "$early_phase_marker" && ! -L "$early_phase_marker" && "$title_exterior_barrier_marker_hook_owned" == "0" ]]; then
+			early_phase_marker_created=0
+		elif [[ -e "$early_phase_marker" && ! -L "$early_phase_marker" ]]; then
 			if ! title_exterior_remove_barrier_marker_with_identity \
 				"$early_phase_marker" "$early_phase_marker_device_inode" "$early_phase_marker_owner" "$early_phase_marker_content";
 			then
 				cleanup_failed=1
+			else
+				title_exterior_clear_barrier_marker_hook_ledger
+				early_phase_marker_created=0
 			fi
+		else
+			cleanup_failed=1
 		fi
-		early_phase_marker_created=0
 	fi
 	if [[ "$early_cleanup_marker_created" == "1" ]]; then
-		if ! title_exterior_remove_barrier_marker_with_identity \
+		if [[ ! -e "$early_cleanup_marker" && ! -L "$early_cleanup_marker" && "$title_exterior_barrier_marker_hook_owned" == "0" ]]; then
+			early_cleanup_marker_created=0
+		elif ! title_exterior_remove_barrier_marker_with_identity \
 			"$early_cleanup_marker" "$early_cleanup_marker_device_inode" "$early_cleanup_marker_owner" "$early_cleanup_marker_content";
 		then
 			cleanup_failed=1
+		else
+			title_exterior_clear_barrier_marker_hook_ledger
+			early_cleanup_marker_created=0
 		fi
-		early_cleanup_marker_created=0
 	fi
 	if [[ "$resource_root_marker_created" == "1" && -e "$resource_root_marker" && ! -L "$resource_root_marker" ]]; then
 		if ! title_exterior_remove_barrier_marker_with_identity \
 			"$resource_root_marker" "$resource_root_marker_device_inode" "$resource_root_marker_owner" "$resource_root_marker_content"; then
 			cleanup_failed=1
+		else
+			resource_root_marker_created=0
+			title_exterior_clear_barrier_marker_hook_ledger
 		fi
+	elif [[ "$resource_root_marker_created" == "1" && ! -e "$resource_root_marker" && ! -L "$resource_root_marker" && "$title_exterior_barrier_marker_hook_owned" == "0" ]]; then
 		resource_root_marker_created=0
 	fi
 	if ! cleanup_early_phase_pending_barrier_marker; then
+		cleanup_failed=1
+	fi
+	if ! title_exterior_pending_supervisor_ledger_clear \
+		|| ! title_exterior_barrier_marker_ledgers_clear; then
 		cleanup_failed=1
 	fi
 	[[ "$cleanup_failed" == "0" ]] || exit_status=125
@@ -543,15 +1914,36 @@ handle_stage_signal() {
 	if [[ -z "$deferred_stage_signal" ]]; then
 		deferred_stage_signal="$signal_status"
 	fi
-	if [[ "$stage_cleanup_ready" != "1" ]]; then
-		early_cleanup_capture "$signal_status"
+	title_exterior_record_deferred_signal "$signal_status" || {
+		title_exterior_deliver_deferred_signal 125
+		return
+	}
+	if title_exterior_signal_delivery_is_deferred; then
 		return
 	fi
 	if [[ "$stage_spawn_registering" == "1" || "$stage_precreate_assigning" == "1" || "$stage_signal_delivery" == "1" ]]; then
 		return
 	fi
+	if ! title_exterior_drain_deferred_signal_if_ready; then
+		title_exterior_deliver_deferred_signal 125
+	fi
+}
+
+title_exterior_deliver_deferred_signal() {
+	local signal_status="$1"
 	stage_signal_delivery=1
-	cleanup_capture "$deferred_stage_signal"
+	if [[ "$stage_cleanup_ready" == "1" ]]; then
+		cleanup_capture "$signal_status"
+	else
+		early_cleanup_capture "$signal_status"
+	fi
+}
+
+title_exterior_deferred_signal_delivery_permitted() {
+	[[ "$stage_spawn_registering" == "0" \
+		&& "$stage_precreate_assigning" == "0" \
+		&& "$stage_signal_delivery" == "0" \
+		&& "$active_stage_wait_state" != "in_progress" ]]
 }
 trap 'handle_stage_signal 129' HUP
 trap 'handle_stage_signal 130' INT
@@ -624,8 +2016,277 @@ validate_pause_path marker "$early_cleanup_marker"
 validate_pause_path gate "$early_cleanup_gate"
 validate_pause_path marker "$resource_root_marker"
 validate_pause_path gate "$resource_root_gate"
+
+resource_probe_reserve_owned_directory() {
+	local destination="$1" prefix="$2" prefix_base nonce output
+	local candidate_name candidate_inode reservation_name anchor_name anchor_inode
+	[[ -n "$RESOURCE_PROBE" ]] || return 125
+	prefix_base="$(basename "$prefix")"
+	[[ "$prefix" == "$resource_probe_root/$prefix_base" \
+		&& "$prefix_base" =~ ^[A-Za-z0-9._-]+$ ]] || return 125
+	nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 125
+	[[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
+	output="$(
+		resource_probe_python "$prefix_base" "$nonce" <<'PY'
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+from pathlib import Path
+
+prefix, nonce = sys.argv[1:]
+uid = os.getuid()
+root_path = Path(os.environ["TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT"])
+root_fd, parent_fd, ancestor_fd = _RESOURCE_PROBE_FDS
+expected_root = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY"]
+expected_parent = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY"]
+expected_ancestor = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY"]
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+read_flags = os.O_RDONLY | nofollow | nonblock | cloexec
+
+
+def identity(value):
+    return f"{value.st_dev}:{value.st_ino}"
+
+
+def fail(message):
+    print(f"same-state resource reserve refused: {message}", file=sys.stderr)
+    raise RuntimeError(message)
+
+
+def assert_authority():
+    private_fd = -1
+    try:
+        root_value = os.fstat(root_fd)
+        parent_value = os.fstat(parent_fd)
+        ancestor_value = os.fstat(ancestor_fd)
+        private_fd = os.open(
+            "private",
+            os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+            dir_fd=ancestor_fd,
+        )
+        parent_path_value = os.stat("tmp", dir_fd=private_fd, follow_symlinks=False)
+        root_path_value = os.stat(root_path.name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as error:
+        fail(f"held authority is unavailable: {error}")
+    finally:
+        if private_fd >= 0:
+            os.close(private_fd)
+    if (identity(root_value) != expected_root
+            or identity(parent_value) != expected_parent
+            or identity(ancestor_value) != expected_ancestor
+            or identity(parent_path_value) != expected_parent
+            or identity(root_path_value) != expected_root
+            or not stat.S_ISDIR(root_value.st_mode)
+            or root_value.st_uid != uid
+            or stat.S_IMODE(root_value.st_mode) != 0o700):
+        fail("held root/ancestor pathname binding changed")
+
+
+def exact_file(fd, name, expected_identity):
+    value = os.fstat(fd)
+    path_value = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+    return (
+        stat.S_ISREG(value.st_mode)
+        and value.st_uid == uid
+        and stat.S_IMODE(value.st_mode) == 0o600
+        and value.st_nlink == 1
+        and path_value.st_nlink == 1
+        and identity(value) == expected_identity
+        and identity(path_value) == expected_identity
+    )
+
+
+def write_record(fd, name, expected_identity, record):
+    assert_authority()
+    if not exact_file(fd, name, expected_identity):
+        fail(f"{name} identity changed before write")
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, (record + "\n").encode("ascii"))
+    os.fsync(fd)
+    os.fsync(root_fd)
+
+
+def wait_gate(env_name):
+    requested = os.environ.get(env_name, "")
+    if not requested:
+        return
+    gate = Path(requested)
+    if (gate.parent != root_path
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name)):
+        fail(f"{env_name} is outside the held root")
+    assert_authority()
+    gate_fd = os.open(gate.name, os.O_WRONLY | nofollow | nonblock | cloexec, dir_fd=root_fd)
+    try:
+        gate_value = os.fstat(gate_fd)
+        gate_path_value = os.stat(gate.name, dir_fd=root_fd, follow_symlinks=False)
+        gate_identity = identity(gate_value)
+        if (not stat.S_ISREG(gate_value.st_mode)
+                or gate_value.st_uid != uid
+                or gate_value.st_nlink != 1
+                or gate_path_value.st_nlink != 1
+                or identity(gate_path_value) != gate_identity):
+            fail(f"{env_name} identity is invalid")
+        assert_authority()
+        os.ftruncate(gate_fd, 0)
+        os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(gate_fd)
+        os.fsync(root_fd)
+    finally:
+        os.close(gate_fd)
+    while True:
+        try:
+            current = os.stat(gate.name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            break
+        if identity(current) != gate_identity or not stat.S_ISREG(current.st_mode):
+            fail(f"{env_name} was replaced")
+        time.sleep(0.05)
+
+
+if not re.fullmatch(r"[A-Za-z0-9._-]+", prefix):
+    raise SystemExit(125)
+if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+    raise SystemExit(125)
+
+anchor_fd = reservation_fd = candidate_fd = -1
+anchor_identity = reservation_identity = candidate_identity = ""
+success = False
+candidate_name = reservation_name = anchor_name = ""
+try:
+    assert_authority()
+    for _attempt in range(256):
+        candidate_name = f"{prefix}.{os.getppid()}.{secrets.token_hex(8)}"
+        reservation_name = f"{candidate_name}.reservation"
+        anchor_name = f"{candidate_name}.anchor"
+        try:
+            assert_authority()
+            anchor_fd = os.open(
+                anchor_name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
+                0o600,
+                dir_fd=root_fd,
+            )
+            break
+        except FileExistsError:
+            anchor_fd = -1
+    else:
+        fail("could not allocate an exact candidate")
+    anchor_value = os.fstat(anchor_fd)
+    anchor_identity = identity(anchor_value)
+    if not exact_file(anchor_fd, anchor_name, anchor_identity):
+        fail("new anchor identity is invalid")
+    write_record(anchor_fd, anchor_name, anchor_identity, f"PENDING\t{nonce}\t{candidate_name}")
+
+    assert_authority()
+    reservation_fd = os.open(
+        reservation_name,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
+        0o600,
+        dir_fd=root_fd,
+    )
+    reservation_identity = identity(os.fstat(reservation_fd))
+    if not exact_file(reservation_fd, reservation_name, reservation_identity):
+        fail("new reservation identity is invalid")
+    write_record(reservation_fd, reservation_name, reservation_identity, f"PENDING\t{candidate_name}\t{uid}")
+    write_record(
+        anchor_fd,
+        anchor_name,
+        anchor_identity,
+        f"RESERVED\t{nonce}\t{candidate_name}\t{reservation_identity}\t{uid}",
+    )
+    wait_gate("TSURI_TITLE_EXTERIOR_ROOT_AFTER_RESERVATION_GATE")
+
+    assert_authority()
+    os.mkdir(candidate_name, 0o700, dir_fd=root_fd)
+    candidate_fd = os.open(
+        candidate_name,
+        os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+        dir_fd=root_fd,
+    )
+    candidate_value = os.fstat(candidate_fd)
+    candidate_path_value = os.stat(candidate_name, dir_fd=root_fd, follow_symlinks=False)
+    candidate_identity = identity(candidate_value)
+    if (not stat.S_ISDIR(candidate_value.st_mode)
+            or candidate_value.st_uid != uid
+            or stat.S_IMODE(candidate_value.st_mode) != 0o700
+            or candidate_value.st_nlink < 2
+            or identity(candidate_path_value) != candidate_identity):
+        fail("new reserved root identity is invalid")
+    write_record(
+        anchor_fd,
+        anchor_name,
+        anchor_identity,
+        f"ROOT\t{nonce}\t{candidate_name}\t{candidate_identity}\t"
+        f"{reservation_identity}\t{uid}\t0700\t{candidate_value.st_nlink}",
+    )
+    wait_gate("TSURI_TITLE_EXTERIOR_ROOT_AFTER_MKDIR_GATE")
+    write_record(
+        reservation_fd,
+        reservation_name,
+        reservation_identity,
+        f"READY\t{candidate_name}\t{candidate_identity}\t{uid}\t"
+        f"0700\t{candidate_value.st_nlink}\t1",
+    )
+    wait_gate("TSURI_TITLE_EXTERIOR_ROOT_BEFORE_TRANSFER_GATE")
+    assert_authority()
+    current_candidate = os.fstat(candidate_fd)
+    current_candidate_path = os.stat(candidate_name, dir_fd=root_fd, follow_symlinks=False)
+    if (identity(current_candidate) != candidate_identity
+            or identity(current_candidate_path) != candidate_identity):
+        fail("reserved root changed before transfer")
+    write_record(
+        anchor_fd,
+        anchor_name,
+        anchor_identity,
+        f"TRANSFERRED\t{nonce}\t{candidate_name}\t{candidate_identity}\t"
+        f"{reservation_identity}\t{uid}\t0700\t{current_candidate.st_nlink}\t"
+        f"{identity(os.fstat(root_fd))}",
+    )
+    assert_authority()
+    print(
+        f"{candidate_name}\t{candidate_identity}\t{reservation_name}\t"
+        f"{anchor_name}\t{anchor_identity}"
+    )
+    success = True
+finally:
+    for descriptor in (candidate_fd, reservation_fd, anchor_fd):
+        if descriptor >= 0:
+            os.close(descriptor)
+    if not success:
+        raise SystemExit(125)
+PY
+	)" || return 125
+	IFS=$'\t' read -r \
+		candidate_name candidate_inode reservation_name anchor_name anchor_inode \
+		_resource_probe_reserve_extra <<<"$output"
+	[[ "$candidate_name" =~ ^[A-Za-z0-9._-]+$ \
+		&& "$candidate_inode" =~ ^[0-9]+:[0-9]+$ \
+		&& "$reservation_name" == "$candidate_name.reservation" \
+		&& "$anchor_name" == "$candidate_name.anchor" \
+		&& "$anchor_inode" =~ ^[0-9]+:[0-9]+$ \
+		&& -z "${_resource_probe_reserve_extra:-}" ]] || return 125
+	printf -v "$destination" '%s' "$resource_probe_root/$candidate_name"
+	printf -v "${destination}_inode" '%s' "$candidate_inode"
+	printf -v "${destination}_reservation" '%s' "$resource_probe_root/$reservation_name"
+	printf -v "${destination}_anchor" '%s' "$resource_probe_root/$anchor_name"
+	printf -v "${destination}_anchor_inode" '%s' "$anchor_inode"
+	printf -v "${destination}_nonce" '%s' "$nonce"
+	printf -v "${destination}_parent_inode" '%s' "$RESOURCE_PROBE_ROOT_IDENTITY"
+}
+
 reserve_owned_directory() {
 	local destination="$1" prefix="$2" candidate reservation anchor nonce anchor_inode candidate_inode candidate_parent_inode parent_destination
+	if [[ -n "$RESOURCE_PROBE" ]]; then
+		resource_probe_reserve_owned_directory "$destination" "$prefix"
+		return $?
+	fi
 	while :; do
 		candidate="$prefix.$$.$RANDOM"
 		[[ ! -e "$candidate" && ! -L "$candidate" ]] && break
@@ -658,37 +2319,85 @@ reserve_owned_directory() {
 if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "reserve-root" ]]; then
 	fixture_root_path="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
 	title_exterior_is_owned_fixture_root "$fixture_root_path" || exit 125
-	reserve_owned_directory capture_root "$fixture_root_path/tsuri_title_exterior_probe" || exit 125
+	resource_probe_assert_held_authority || exit 125
+	if reserve_owned_directory capture_root "$fixture_root_path/tsuri_title_exterior_probe"; then
+		_resource_probe_helper_status=0
+	else
+		_resource_probe_helper_status=$?
+	fi
+	if ! resource_probe_assert_held_authority; then
+		exit 125
+	fi
+	[[ "$_resource_probe_helper_status" == "0" ]] || exit "$_resource_probe_helper_status"
 	printf '%s\t%s\t%s\t%s\t%s\n' "$capture_root" "$capture_root_reservation" "$capture_root_anchor" "$capture_root_anchor_inode" "$capture_root_nonce"
 	exit 0
 fi
+if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "reserve-home" ]]; then
+	fixture_root_path="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
+	title_exterior_is_owned_fixture_root "$fixture_root_path" || exit 125
+	resource_probe_assert_held_authority || exit 125
+	if reserve_owned_directory baseline_home "$fixture_root_path/tsuri_title_exterior_baseline_home"; then
+		_resource_probe_helper_status=0
+	else
+		_resource_probe_helper_status=$?
+	fi
+	if ! resource_probe_assert_held_authority; then
+		exit 125
+	fi
+	[[ "$_resource_probe_helper_status" == "0" ]] || exit "$_resource_probe_helper_status"
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+		"$baseline_home" "$baseline_home_inode" "$baseline_home_reservation" \
+		"$baseline_home_anchor" "$baseline_home_anchor_inode" "$baseline_home_nonce"
+	exit 0
+fi
 if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "cleanup-root" ]]; then
-	cleanup_reserved_directory "$1" "$2" "$3" "$4" "$5" "$6"
-	exit $?
+	resource_probe_assert_held_authority || exit 125
+	if cleanup_reserved_directory "$1" "$2" "$3" "$4" "$5" "$6"; then
+		_resource_probe_helper_status=0
+	else
+		_resource_probe_helper_status=$?
+	fi
+	if ! resource_probe_assert_held_authority; then
+		exit 125
+	fi
+	exit "$_resource_probe_helper_status"
 fi
 
 prepare_resource_root_hook() {
 	[[ -n "$resource_root_marker" ]] || return 0
 	title_exterior_prepare_barrier_marker "$resource_root_marker" "$resource_root_gate" || return 125
-	resource_root_marker_created=1
+	title_exterior_copy_barrier_marker_to_hook_ledger || return 125
 	resource_root_marker_device_inode="$title_exterior_barrier_marker_inode"
 	resource_root_marker_owner="$title_exterior_barrier_marker_owner"
 	resource_root_marker_content="$title_exterior_barrier_marker_content"
-	title_exterior_acknowledge_barrier_marker
+	resource_root_marker_created=1
+	title_exterior_acknowledge_barrier_marker \
+		"$title_exterior_barrier_marker_hook_path" \
+		"$title_exterior_barrier_marker_hook_tmp" \
+		"$title_exterior_barrier_marker_hook_anchor" \
+		"$title_exterior_barrier_marker_hook_anchor_inode" \
+		"$title_exterior_barrier_marker_hook_nonce" \
+		"$title_exterior_barrier_marker_hook_inode" \
+		"$title_exterior_barrier_marker_hook_owner" \
+		"$title_exterior_barrier_marker_hook_content"
 }
 
 wait_resource_root_hook() {
 	local attempt
 	[[ "$resource_root_marker_created" == "1" ]] || return 0
+	if [[ ! -e "$resource_root_marker" && ! -L "$resource_root_marker" ]] && title_exterior_barrier_marker_ledgers_clear; then
+		resource_root_marker_created=0
+		return 0
+	fi
 	for attempt in $(seq 1 600); do
 		if [[ ! -e "$resource_root_gate" && ! -L "$resource_root_gate" ]]; then
 			if ! title_exterior_remove_barrier_marker_with_identity \
 				"$resource_root_marker" "$resource_root_marker_device_inode" "$resource_root_marker_owner" "$resource_root_marker_content"; then
 				return 125
 			fi
-			resource_root_marker_created=0
-			title_exterior_acknowledge_barrier_marker
-			return 0
+				resource_root_marker_created=0
+				title_exterior_clear_barrier_marker_hook_ledger
+				return 0
 		fi
 		sleep 0.05
 	done
@@ -755,16 +2464,29 @@ prepare_early_phase_hook() {
 	# machine.  While the helper owns the pending ledger, signal cleanup removes
 	# only the exact temp/marker/anchor pair; after return the marker is nlink=1.
 	title_exterior_prepare_barrier_marker "$early_phase_marker" "$early_phase_gate" || return 125
-	early_phase_marker_created=1
+	title_exterior_copy_barrier_marker_to_hook_ledger || return 125
 	early_phase_marker_device_inode="$title_exterior_barrier_marker_inode"
 	early_phase_marker_owner="$title_exterior_barrier_marker_owner"
 	early_phase_marker_content="$title_exterior_barrier_marker_content"
-	title_exterior_acknowledge_barrier_marker
+	early_phase_marker_created=1
+	title_exterior_acknowledge_barrier_marker \
+		"$title_exterior_barrier_marker_hook_path" \
+		"$title_exterior_barrier_marker_hook_tmp" \
+		"$title_exterior_barrier_marker_hook_anchor" \
+		"$title_exterior_barrier_marker_hook_anchor_inode" \
+		"$title_exterior_barrier_marker_hook_nonce" \
+		"$title_exterior_barrier_marker_hook_inode" \
+		"$title_exterior_barrier_marker_hook_owner" \
+		"$title_exterior_barrier_marker_hook_content"
 }
 
 wait_early_phase_hook() {
 	local attempt
 	[[ "$early_phase_marker_created" == "1" ]] || return 0
+	if [[ ! -e "$early_phase_marker" && ! -L "$early_phase_marker" ]] && title_exterior_barrier_marker_ledgers_clear; then
+		early_phase_marker_created=0
+		return 0
+	fi
 	for attempt in $(seq 1 600); do
 		if [[ ! -e "$early_phase_gate" && ! -L "$early_phase_gate" ]]; then
 			if ! title_exterior_remove_barrier_marker_with_identity \
@@ -772,9 +2494,9 @@ wait_early_phase_hook() {
 			then
 				return 125
 			fi
-			early_phase_marker_created=0
-			title_exterior_acknowledge_barrier_marker
-			return 0
+				early_phase_marker_created=0
+				title_exterior_clear_barrier_marker_hook_ledger
+				return 0
 		fi
 		sleep 0.05
 	done
@@ -786,7 +2508,9 @@ cleanup_early_phase_setup_failure() {
 	trap '' HUP INT TERM
 	trap - EXIT ERR
 	set +e
-	if ! title_exterior_cleanup_pending_barrier_marker; then
+	if ! title_exterior_cleanup_barrier_marker_authority; then
+		cleanup_failed=1
+	elif ! assert_barrier_marker_ledger_clear; then
 		cleanup_failed=1
 	fi
 	for _early_path in "$capture_root" "$baseline_home" "$after_home"; do
@@ -813,21 +2537,35 @@ cleanup_early_phase_setup_failure() {
 prepare_stage_spawn_hook() {
 	[[ -n "$stage_spawn_marker" ]] || return 0
 	title_exterior_prepare_barrier_marker "$stage_spawn_marker" "$stage_spawn_gate" || return 125
-	stage_spawn_marker_created=1
+	title_exterior_copy_barrier_marker_to_hook_ledger || return 125
 	stage_spawn_marker_device_inode="$title_exterior_barrier_marker_inode"
 	stage_spawn_marker_owner="$title_exterior_barrier_marker_owner"
 	stage_spawn_marker_content="$title_exterior_barrier_marker_content"
-	title_exterior_acknowledge_barrier_marker
+	stage_spawn_marker_created=1
+	title_exterior_acknowledge_barrier_marker \
+		"$title_exterior_barrier_marker_hook_path" \
+		"$title_exterior_barrier_marker_hook_tmp" \
+		"$title_exterior_barrier_marker_hook_anchor" \
+		"$title_exterior_barrier_marker_hook_anchor_inode" \
+		"$title_exterior_barrier_marker_hook_nonce" \
+		"$title_exterior_barrier_marker_hook_inode" \
+		"$title_exterior_barrier_marker_hook_owner" \
+		"$title_exterior_barrier_marker_hook_content"
 }
 
 cleanup_stage_spawn_hook() {
 	[[ "$stage_spawn_marker_created" == "1" ]] || return 0
+	if [[ ! -e "$stage_spawn_marker" && ! -L "$stage_spawn_marker" ]] && title_exterior_barrier_marker_ledgers_clear; then
+		stage_spawn_marker_created=0
+		return 0
+	fi
 	if ! title_exterior_remove_barrier_marker_with_identity \
 		"$stage_spawn_marker" "$stage_spawn_marker_device_inode" "$stage_spawn_marker_owner" "$stage_spawn_marker_content";
 	then
 		return 125
 	fi
 	stage_spawn_marker_created=0
+	title_exterior_clear_barrier_marker_hook_ledger
 }
 
 wait_stage_spawn_hook() {
@@ -981,7 +2719,7 @@ cleanup_stage_identity_manifest() {
 	local identity_path="$1" temp_name="$2" temp_identity="$3"
 	[[ -n "$identity_path" ]] || return 0
 	[[ -e "$identity_path" && ! -L "$identity_path" ]] || return 0
-	python3 - "$identity_path" "$temp_name" "$temp_identity" "$(id -u)" <<'PY'
+	resource_probe_python "$identity_path" "$temp_name" "$temp_identity" "$(id -u)" <<'PY'
 import os
 import re
 import stat
@@ -1007,7 +2745,13 @@ try:
             or record[2] != temp_identity or not re.fullmatch(r"[0-9]+", record[3])
             or int(record[3]) != uid or record[4] != "0600" or record[5] != "1"):
         raise SystemExit(125)
-    os.unlink(path.name, dir_fd=parent_fd)
+    same_state_retire_exact_file(
+        parent_fd,
+        path.name,
+        fd,
+        (fd_stat.st_dev, fd_stat.st_ino),
+        "stage identity manifest",
+    )
     os.fsync(parent_fd)
 finally:
     if fd >= 0:
@@ -1062,7 +2806,7 @@ PY
 cleanup_stage_anchor() {
 	local anchor="$1" anchor_inode="$2" nonce="$3" temp_parent="$4" temp_name="$5" temp_identity="$6"
 	[[ -n "$anchor" ]] || return 0
-	python3 - "$anchor" "$anchor_inode" "$nonce" "$temp_parent" "$temp_name" "$temp_identity" "$(id -u)" <<'PY'
+	resource_probe_python "$anchor" "$anchor_inode" "$nonce" "$temp_parent" "$temp_name" "$temp_identity" "$(id -u)" <<'PY'
 import os
 import stat
 import sys
@@ -1080,6 +2824,19 @@ parent_fd = os.open(parent, os.O_RDONLY | directory_flag | nofollow | nonblock |
 anchor_fd = -1
 temp_parent_fd = -1
 temp_fd = -1
+
+
+def retire_exact(parent_fd: int, name: str, fd: int, expected: tuple[int, int]) -> None:
+    same_state_retire_exact_file(
+        parent_fd,
+        name,
+        fd,
+        expected,
+        f"stage anchor cleanup {name}",
+    )
+    os.fsync(parent_fd)
+
+
 try:
     anchor_fd = os.open(Path(anchor).name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=parent_fd)
     value = os.fstat(anchor_fd)
@@ -1100,8 +2857,7 @@ try:
             current_path = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
             if (current.st_dev, current.st_ino) != expected_anchor or (current_path.st_dev, current_path.st_ino) != expected_anchor:
                 raise SystemExit(125)
-            os.unlink(Path(anchor).name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
+            retire_exact(parent_fd, Path(anchor).name, anchor_fd, expected_anchor)
             raise SystemExit(0)
         try:
             temp_stat = os.fstat(temp_fd)
@@ -1116,8 +2872,12 @@ try:
                     or (temp_stat.st_dev, temp_stat.st_ino) != (temp_path.st_dev, temp_path.st_ino)
                     or (temp_stat.st_dev, temp_stat.st_ino) != expected_temp_tuple):
                 raise SystemExit(125)
-            os.unlink(Path(temp_name).name, dir_fd=temp_parent_fd)
-            os.fsync(temp_parent_fd)
+            retire_exact(
+                temp_parent_fd,
+                Path(temp_name).name,
+                temp_fd,
+                expected_temp_tuple,
+            )
         finally:
             if temp_fd >= 0:
                 os.close(temp_fd)
@@ -1125,8 +2885,7 @@ try:
             if temp_parent_fd >= 0:
                 os.close(temp_parent_fd)
                 temp_parent_fd = -1
-        os.unlink(Path(anchor).name, dir_fd=parent_fd)
-        os.fsync(parent_fd)
+        retire_exact(parent_fd, Path(anchor).name, anchor_fd, expected_anchor)
         raise SystemExit(0)
     if fields[0] not in {"READY", "IDENTITY", "COMPLETE"} or len(fields) not in {7, 11, 15}:
         raise SystemExit(125)
@@ -1148,8 +2907,7 @@ try:
         current_path = os.stat(Path(anchor).name, dir_fd=parent_fd, follow_symlinks=False)
         if (current.st_dev, current.st_ino) != expected_anchor or (current_path.st_dev, current_path.st_ino) != expected_anchor:
             raise SystemExit(125)
-        os.unlink(Path(anchor).name, dir_fd=parent_fd)
-        os.fsync(parent_fd)
+        retire_exact(parent_fd, Path(anchor).name, anchor_fd, expected_anchor)
         raise SystemExit(0)
     try:
         temp = os.fstat(temp_fd)
@@ -1158,8 +2916,7 @@ try:
         if ((temp.st_dev, temp.st_ino) != expected_temp_tuple or (temp_path.st_dev, temp_path.st_ino) != expected_temp_tuple
                 or temp.st_uid != uid or stat.S_IMODE(temp.st_mode) != 0o600 or temp.st_nlink != 1 or temp_path.st_nlink != 1):
             raise SystemExit(125)
-        os.unlink(temp_name, dir_fd=temp_parent_fd)
-        os.fsync(temp_parent_fd)
+        retire_exact(temp_parent_fd, temp_name, temp_fd, expected_temp_tuple)
     finally:
         if temp_fd >= 0:
             os.close(temp_fd)
@@ -1167,8 +2924,7 @@ try:
         if temp_parent_fd >= 0:
             os.close(temp_parent_fd)
             temp_parent_fd = -1
-    os.unlink(Path(anchor).name, dir_fd=parent_fd)
-    os.fsync(parent_fd)
+    retire_exact(parent_fd, Path(anchor).name, anchor_fd, expected_anchor)
 finally:
     if anchor_fd >= 0:
         os.close(anchor_fd)
@@ -1229,7 +2985,7 @@ cleanup_stage_temp_manifest() {
 	}
 	if [[ ! -e "$manifest_path" && ! -L "$manifest_path" ]]; then
 		if [[ -e "$temp_parent/$temp_name" || -L "$temp_parent/$temp_name" ]]; then
-			python3 - "$temp_parent" "$temp_name" "$temp_identity" "$(id -u)" <<'PY' || return 125
+			resource_probe_python "$temp_parent" "$temp_name" "$temp_identity" "$(id -u)" <<'PY' || return 125
 import os
 import re
 import stat
@@ -1246,6 +3002,10 @@ parent_fd = os.open(parent_path, os.O_RDONLY | directory_flag | nofollow | getat
 entry_fd = -1
 try:
     entry_fd = os.open(entry_name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
+except FileNotFoundError:
+    os.close(parent_fd)
+    raise SystemExit(0)
+try:
     fd_stat = os.fstat(entry_fd)
     path_stat = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
     if (
@@ -1258,10 +3018,14 @@ try:
         or (path_stat.st_dev, path_stat.st_ino) != (expected_dev, expected_ino)
     ):
         raise SystemExit(125)
-    os.unlink(entry_name, dir_fd=parent_fd)
+    same_state_retire_exact_file(
+        parent_fd,
+        entry_name,
+        entry_fd,
+        (expected_dev, expected_ino),
+        "stage temp without manifest",
+    )
     os.fsync(parent_fd)
-except FileNotFoundError:
-    pass
 finally:
     if entry_fd >= 0:
         os.close(entry_fd)
@@ -1294,7 +3058,7 @@ PY
 		return 0
 	fi
 	[[ -f "$manifest_path" && ! -L "$manifest_path" ]] || return 125
-    python3 - "$manifest_path" "$manifest_inode" "$temp_parent" "$temp_name" "$temp_identity" "$target_name" "$(id -u)" "$active_stage_temp_child_pid" <<'PY'
+	resource_probe_python "$manifest_path" "$manifest_inode" "$temp_parent" "$temp_name" "$temp_identity" "$target_name" "$(id -u)" "$active_stage_temp_child_pid" <<'PY'
 import os
 import re
 import stat
@@ -1358,8 +3122,13 @@ def unlink_exact_temp(
             or (temp_path_stat.st_dev, temp_path_stat.st_ino) != tuple(parse_identity(expected_identity))
         ):
             fail("temp identity/owner/mode/nlink changed")
-        os.unlink(entry_name, dir_fd=parent_fd)
-        os.fsync(parent_fd)
+        same_state_retire_exact_file(
+            parent_fd,
+            entry_name,
+            temp_fd,
+            expected_identity,
+            "temp",
+        )
     finally:
         if temp_fd >= 0:
             os.close(temp_fd)
@@ -1576,8 +3345,13 @@ try:
     current_manifest_path = os.stat(manifest_name, dir_fd=manifest_parent_fd, follow_symlinks=False)
     if identity(current_manifest) != expected_manifest_inode or identity(current_manifest_path) != expected_manifest_inode:
         fail("manifest identity changed before retirement")
-    os.unlink(manifest_name, dir_fd=manifest_parent_fd)
-    os.fsync(manifest_parent_fd)
+    same_state_retire_exact_file(
+        manifest_parent_fd,
+        manifest_name,
+        manifest_fd,
+        expected_manifest_inode,
+        "manifest",
+    )
 finally:
     if temp_parent_fd >= 0:
         os.close(temp_parent_fd)
@@ -1611,6 +3385,103 @@ PY
 	pending_stage_temp_nonce=""
 }
 
+resource_probe_create_direct_anchor_into() {
+	local destination="$1" anchor_path="$2" record="$3" anchor_inode
+	[[ -n "$RESOURCE_PROBE" && "$anchor_path" == "$resource_probe_root/"* ]] || return 125
+	anchor_inode="$(
+		resource_probe_python "$anchor_path" "$record" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+anchor = Path(sys.argv[1])
+record = sys.argv[2]
+root_path = Path(os.environ["TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT"])
+root_fd, parent_fd, ancestor_fd = _RESOURCE_PROBE_FDS
+expected_root = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY"]
+expected_parent = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY"]
+expected_ancestor = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY"]
+uid = os.getuid()
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+
+
+def identity(value):
+    return f"{value.st_dev}:{value.st_ino}"
+
+
+def assert_authority():
+    private_fd = -1
+    try:
+        root_value = os.fstat(root_fd)
+        parent_value = os.fstat(parent_fd)
+        ancestor_value = os.fstat(ancestor_fd)
+        private_fd = os.open(
+            "private",
+            os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+            dir_fd=ancestor_fd,
+        )
+        parent_path_value = os.stat("tmp", dir_fd=private_fd, follow_symlinks=False)
+        root_path_value = os.stat(root_path.name, dir_fd=parent_fd, follow_symlinks=False)
+    finally:
+        if private_fd >= 0:
+            os.close(private_fd)
+    if (identity(root_value) != expected_root
+            or identity(parent_value) != expected_parent
+            or identity(ancestor_value) != expected_ancestor
+            or identity(parent_path_value) != expected_parent
+            or identity(root_path_value) != expected_root
+            or not stat.S_ISDIR(root_value.st_mode)
+            or root_value.st_uid != uid
+            or stat.S_IMODE(root_value.st_mode) != 0o700):
+        raise SystemExit(125)
+
+
+if (anchor.parent != root_path
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", anchor.name)
+        or "\n" in record):
+    raise SystemExit(125)
+fd = -1
+created_identity = ""
+success = False
+try:
+    assert_authority()
+    fd = os.open(
+        anchor.name,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
+        0o600,
+        dir_fd=root_fd,
+    )
+    value = os.fstat(fd)
+    path_value = os.stat(anchor.name, dir_fd=root_fd, follow_symlinks=False)
+    created_identity = identity(value)
+    if (not stat.S_ISREG(value.st_mode)
+            or value.st_uid != uid
+            or stat.S_IMODE(value.st_mode) != 0o600
+            or value.st_nlink != 1
+            or path_value.st_nlink != 1
+            or identity(path_value) != created_identity):
+        raise SystemExit(125)
+    assert_authority()
+    os.write(fd, (record + "\n").encode("ascii"))
+    os.fsync(fd)
+    os.fsync(root_fd)
+    assert_authority()
+    print(created_identity)
+    success = True
+finally:
+    if fd >= 0:
+        os.close(fd)
+PY
+	)" || return 125
+	[[ "$anchor_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	printf -v "$destination" '%s' "$anchor_inode"
+}
+
 prepare_stage_temp_manifest() {
 	local manifest_parent manifest_base temp_parent temp_name target_name manifest_path identity_manifest_path anchor_path anchor_inode nonce anchor_record
 	temp_parent="$(dirname "$2")"
@@ -1637,7 +3508,11 @@ prepare_stage_temp_manifest() {
 	fi
 	[[ ! -e "$manifest_path" && ! -L "$manifest_path" && ! -e "$identity_manifest_path" && ! -L "$identity_manifest_path" && ! -e "$anchor_path" && ! -L "$anchor_path" ]] || return 125
 	printf -v anchor_record 'PENDING\t%s\t%s' "$nonce" "$temp_name"
-	title_exterior_create_durable_anchor_into anchor_inode "$anchor_path" "$anchor_record" || return 125
+	if [[ -n "$RESOURCE_PROBE" ]]; then
+		resource_probe_create_direct_anchor_into anchor_inode "$anchor_path" "$anchor_record" || return 125
+	else
+		title_exterior_create_durable_anchor_into anchor_inode "$anchor_path" "$anchor_record" || return 125
+	fi
 	local precreate_output precreate_status temp_identity manifest_identity
 	# Publish every basename and parent before the helper can create either
 	# artifact.  A signal or helper KILL can therefore recover temp-only,
@@ -1653,7 +3528,7 @@ prepare_stage_temp_manifest() {
 	pending_stage_temp_anchor_inode="$anchor_inode"
 	pending_stage_temp_nonce="$nonce"
 	set +e
-	precreate_output="$(python3 - "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path" "$anchor_path" "$nonce" "$anchor_inode" <<'PY'
+	precreate_output="$(resource_probe_python "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path" "$anchor_path" "$nonce" "$anchor_inode" <<'PY'
 import os
 import re
 import stat
@@ -1668,6 +3543,14 @@ anchor = Path(sys.argv[5])
 nonce = sys.argv[6]
 expected_anchor = tuple(int(part) for part in sys.argv[7].split(":", 1))
 import time
+probe_enabled = "_RESOURCE_PROBE_FDS" in globals()
+probe_root = Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")) if probe_enabled else None
+probe_root_fd, probe_parent_fd, probe_ancestor_fd = (
+    _RESOURCE_PROBE_FDS if probe_enabled else (-1, -1, -1)
+)
+expected_probe_root = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY", "")
+expected_probe_parent = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY", "")
+expected_probe_ancestor = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY", "")
 nofollow = getattr(os, "O_NOFOLLOW", 0)
 nonblock = getattr(os, "O_NONBLOCK", 0)
 directory_flag = getattr(os, "O_DIRECTORY", 0)
@@ -1688,12 +3571,41 @@ identity_fd = -1
 anchor_fd = -1
 temp_identity = None
 manifest_identity = None
-success = False
-cleanup_error = None
 
 
 def identity(value: os.stat_result) -> str:
     return f"{value.st_dev}:{value.st_ino}"
+
+
+def assert_probe_authority() -> None:
+    if not probe_enabled:
+        return
+    private_fd = -1
+    try:
+        root_value = os.fstat(probe_root_fd)
+        parent_value = os.fstat(probe_parent_fd)
+        ancestor_value = os.fstat(probe_ancestor_fd)
+        private_fd = os.open(
+            "private",
+            os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+            dir_fd=probe_ancestor_fd,
+        )
+        parent_path_value = os.stat("tmp", dir_fd=private_fd, follow_symlinks=False)
+        root_path_value = os.stat(probe_root.name, dir_fd=probe_parent_fd, follow_symlinks=False)
+    finally:
+        if private_fd >= 0:
+            os.close(private_fd)
+    if (temp_parent != probe_root or manifest_parent != probe_root
+            or anchor.parent != probe_root or identity_manifest.parent != probe_root
+            or identity(root_value) != expected_probe_root
+            or identity(parent_value) != expected_probe_parent
+            or identity(ancestor_value) != expected_probe_ancestor
+            or identity(parent_path_value) != expected_probe_parent
+            or identity(root_path_value) != expected_probe_root
+            or not stat.S_ISDIR(root_value.st_mode)
+            or root_value.st_uid != os.getuid()
+            or stat.S_IMODE(root_value.st_mode) != 0o700):
+        raise RuntimeError("same-state precreate held probe authority changed")
 
 
 def wait_precreate_gate(env_name: str) -> None:
@@ -1701,37 +3613,82 @@ def wait_precreate_gate(env_name: str) -> None:
     if not gate_name:
         return
     gate = Path(gate_name)
-    gate_fd = os.open(gate, os.O_WRONLY | nofollow | nonblock | cloexec)
+    if probe_enabled:
+        if gate.parent != probe_root or not re.fullmatch(r"[A-Za-z0-9._-]+", gate.name):
+            raise RuntimeError("same-state precreate gate is outside held root")
+        assert_probe_authority()
+        gate_fd = os.open(
+            gate.name,
+            os.O_WRONLY | nofollow | nonblock | cloexec,
+            dir_fd=probe_root_fd,
+        )
+    else:
+        gate_fd = os.open(gate, os.O_WRONLY | nofollow | nonblock | cloexec)
     try:
+        gate_value = os.fstat(gate_fd)
+        gate_path_value = os.stat(
+            gate.name if probe_enabled else gate,
+            dir_fd=probe_root_fd if probe_enabled else None,
+            follow_symlinks=False,
+        )
+        gate_identity = identity(gate_value)
+        if (not stat.S_ISREG(gate_value.st_mode)
+                or gate_value.st_uid != os.getuid()
+                or gate_value.st_nlink != 1
+                or gate_path_value.st_nlink != 1
+                or identity(gate_path_value) != gate_identity):
+            raise RuntimeError("same-state precreate gate identity changed")
+        assert_probe_authority()
         os.ftruncate(gate_fd, 0)
         os.write(gate_fd, f"{os.getpid()}\n".encode("ascii"))
         os.fsync(gate_fd)
     finally:
         os.close(gate_fd)
-    while gate.exists() or gate.is_symlink():
+    while True:
+        try:
+            current = os.stat(
+                gate.name if probe_enabled else gate,
+                dir_fd=probe_root_fd if probe_enabled else None,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            break
+        if identity(current) != gate_identity or not stat.S_ISREG(current.st_mode):
+            raise RuntimeError("same-state precreate gate was replaced")
         time.sleep(0.05)
 
 
-def unlink_if_owned(fd: int, name: str, expected: str, parent_fd: int) -> bool:
-    if fd < 0:
-        return True
+def retire_owned_file(fd: int, name: str, expected: str, parent_fd: int) -> None:
     current = os.fstat(fd)
     current_path = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if (
-        stat.S_ISREG(current.st_mode)
-        and current.st_uid == os.getuid()
-        and current.st_nlink == 1
-        and identity(current) == expected
-        and identity(current_path) == expected
-    ):
-        os.unlink(name, dir_fd=parent_fd)
-        return True
-    return False
+    if (not stat.S_ISREG(current.st_mode)
+            or current.st_uid != os.getuid()
+            or current.st_nlink != 1
+            or identity(current) != expected
+            or identity(current_path) != expected):
+        raise RuntimeError(f"{name} cannot be safely quarantined")
+    same_state_retire_exact_file(
+        parent_fd,
+        name,
+        fd,
+        expected,
+        f"precreate file {name}",
+        assert_probe_authority,
+    )
 
 
 try:
-    temp_parent_fd = os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
-    manifest_parent_fd = os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
+    assert_probe_authority()
+    temp_parent_fd = (
+        os.dup(probe_root_fd)
+        if probe_enabled
+        else os.open(temp_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
+    )
+    manifest_parent_fd = (
+        os.dup(probe_root_fd)
+        if probe_enabled
+        else os.open(manifest_parent, os.O_RDONLY | directory_flag | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec)
+    )
     anchor_fd = os.open(anchor.name, os.O_RDWR | nofollow | nonblock | cloexec, dir_fd=manifest_parent_fd)
     anchor_stat = os.fstat(anchor_fd)
     anchor_path_stat = os.stat(anchor.name, dir_fd=manifest_parent_fd, follow_symlinks=False)
@@ -1739,6 +3696,7 @@ try:
             or (anchor_path_stat.st_dev, anchor_path_stat.st_ino) != expected_anchor
             or os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n") != f"PENDING\t{nonce}\t{temp_name}"):
         raise RuntimeError("same-state precreate durable anchor changed")
+    assert_probe_authority()
     temp_fd = os.open(
         temp_name,
         os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
@@ -1754,12 +3712,14 @@ try:
         or temp_stat.st_nlink != 1
     ):
         raise RuntimeError("same-state precreated temp identity is invalid")
+    assert_probe_authority()
     os.ftruncate(anchor_fd, 0)
     os.lseek(anchor_fd, 0, os.SEEK_SET)
     os.write(anchor_fd, f"READY\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1".encode("ascii"))
     os.fsync(anchor_fd)
     os.fsync(manifest_parent_fd)
     wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_ANCHOR_GATE")
+    assert_probe_authority()
     identity_fd = os.open(
         identity_manifest_name,
         os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
@@ -1781,6 +3741,7 @@ try:
         f"PENDING{chr(9)}{temp_name}{chr(9)}{temp_identity}{chr(9)}"
         f"{os.getuid()}{chr(9)}0600{chr(9)}1{chr(10)}"
     ).encode("ascii")
+    assert_probe_authority()
     os.write(identity_fd, identity_payload)
     os.fsync(identity_fd)
     os.fsync(manifest_parent_fd)
@@ -1790,6 +3751,7 @@ try:
     os.fsync(anchor_fd)
     os.fsync(manifest_parent_fd)
     wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_TEMP_GATE")
+    assert_probe_authority()
     manifest_fd = os.open(
         manifest_name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | nonblock | cloexec,
@@ -1814,16 +3776,17 @@ try:
         wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE")
     elif partial_mode == "partial-manifest":
         partial_payload = payload[: max(1, len(payload) // 2)]
+        assert_probe_authority()
         os.write(manifest_fd, partial_payload)
         os.fsync(manifest_fd)
         wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE")
     elif partial_mode == "manifest-only":
         written = 0
+        assert_probe_authority()
         while written < len(payload):
             written += os.write(manifest_fd, payload[written:])
         os.fsync(manifest_fd)
-        os.unlink(temp_name, dir_fd=temp_parent_fd)
-        os.fsync(temp_parent_fd)
+        retire_owned_file(temp_fd, temp_name, temp_identity, temp_parent_fd)
         wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE")
     else:
         wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_MANIFEST_GATE")
@@ -1832,36 +3795,22 @@ try:
             pass
     else:
         written = 0
+        assert_probe_authority()
         while written < len(payload) and partial_mode != "manifest-only":
             written += os.write(manifest_fd, payload[written:])
     os.fsync(manifest_fd)
     os.fsync(temp_parent_fd)
     os.fsync(manifest_parent_fd)
+    assert_probe_authority()
     os.ftruncate(anchor_fd, 0)
     os.lseek(anchor_fd, 0, os.SEEK_SET)
     os.write(anchor_fd, f"COMPLETE\t{nonce}\t{temp_name}\t{temp_identity}\t{os.getuid()}\t0600\t1\t{identity_manifest_name}\t{identity(identity_stat)}\t0600\t1\t{manifest_name}\t{manifest_identity}\t0600\t1".encode("ascii"))
     os.fsync(anchor_fd)
     os.fsync(manifest_parent_fd)
     wait_precreate_gate("TSURI_TITLE_EXTERIOR_STAGE_PRECREATE_COMPLETE_GATE")
+    assert_probe_authority()
     print(f"{temp_identity}\t{manifest_identity}")
-    success = True
 finally:
-    if not success:
-        try:
-            if manifest_fd >= 0 and manifest_identity is not None:
-                if not unlink_if_owned(manifest_fd, manifest_name, manifest_identity, manifest_parent_fd):
-                    raise RuntimeError("same-state precreate manifest cleanup identity mismatch")
-                os.fsync(manifest_parent_fd)
-        except Exception as error:
-            cleanup_error = error
-        try:
-            if temp_fd >= 0 and temp_identity is not None:
-                if not unlink_if_owned(temp_fd, temp_name, temp_identity, temp_parent_fd):
-                    raise RuntimeError("same-state precreate temp cleanup identity mismatch")
-                os.fsync(temp_parent_fd)
-        except Exception as error:
-            if cleanup_error is None:
-                cleanup_error = error
     if manifest_fd >= 0:
         os.close(manifest_fd)
     if identity_fd >= 0:
@@ -1874,14 +3823,13 @@ finally:
         os.close(manifest_parent_fd)
     if temp_parent_fd >= 0:
         os.close(temp_parent_fd)
-    if cleanup_error is not None:
-        raise RuntimeError("same-state precreate cleanup failed") from cleanup_error
 PY
 )"
 	precreate_status=$?
 	set -e
 	if [[ "$precreate_status" != "0" || ! "$precreate_output" =~ ^[0-9]+:[0-9]+$'\t'[0-9]+:[0-9]+$ ]]; then
-		if recover_stage_pending_identity "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path"; then
+		if [[ -z "$RESOURCE_PROBE" ]] \
+			&& recover_stage_pending_identity "$manifest_path" "$temp_parent" "$temp_name" "$identity_manifest_path"; then
 			temp_identity="$pending_stage_temp_inode"
 			manifest_identity="$pending_stage_temp_manifest_inode"
 			cleanup_stage_temp_manifest || return 125
@@ -1891,7 +3839,10 @@ PY
 	fi
 	temp_identity="${precreate_output%%$'\t'*}"
 	manifest_identity="${precreate_output#*$'\t'}"
-	if ! prepare_stage_precreate_assignment_hook; then
+	if [[ -n "$RESOURCE_PROBE" && ( -n "$stage_precreate_assignment_marker" || -n "$stage_precreate_assignment_gate" ) ]]; then
+		return 125
+	fi
+	if [[ -z "$RESOURCE_PROBE" ]] && ! prepare_stage_precreate_assignment_hook; then
 		pending_stage_temp_name="$temp_name"
 		pending_stage_temp_parent="$temp_parent"
 		pending_stage_temp_inode="$temp_identity"
@@ -1904,7 +3855,7 @@ PY
 			pending_stage_temp_nonce="$nonce"
 		return 125
 	fi
-	if ! wait_stage_precreate_assignment_hook; then
+	if [[ -z "$RESOURCE_PROBE" ]] && ! wait_stage_precreate_assignment_hook; then
 		pending_stage_temp_name="$temp_name"
 		pending_stage_temp_parent="$temp_parent"
 		pending_stage_temp_inode="$temp_identity"
@@ -1949,87 +3900,371 @@ PY
 	pending_stage_temp_nonce=""
 }
 
+cleanup_resource_probe_stage_temp_manifest() {
+	[[ "$#" == "9" && -n "$RESOURCE_PROBE" ]] || return 125
+	resource_probe_python "$@" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+(
+    temp_name,
+    temp_parent_text,
+    expected_temp,
+    manifest_text,
+    expected_manifest,
+    identity_text,
+    anchor_text,
+    expected_anchor,
+    nonce,
+) = sys.argv[1:]
+root_path = Path(os.environ["TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT"])
+root_fd, parent_fd, ancestor_fd = _RESOURCE_PROBE_FDS
+expected_root = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY"]
+expected_parent = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY"]
+expected_ancestor = os.environ["TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY"]
+uid = os.getuid()
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+read_flags = os.O_RDONLY | nofollow | nonblock | cloexec
+manifest = Path(manifest_text)
+identity_manifest = Path(identity_text)
+anchor = Path(anchor_text)
+
+
+def ident(value):
+    return f"{value.st_dev}:{value.st_ino}"
+
+
+def fail(message):
+    print(f"same-state resource precreate cleanup refused: {message}", file=sys.stderr)
+    raise SystemExit(125)
+
+
+def valid_identity(value):
+    return bool(re.fullmatch(r"[0-9]+:[0-9]+", value))
+
+
+def assert_authority():
+    private_fd = -1
+    try:
+        root_value = os.fstat(root_fd)
+        parent_value = os.fstat(parent_fd)
+        ancestor_value = os.fstat(ancestor_fd)
+        private_fd = os.open(
+            "private",
+            os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+            dir_fd=ancestor_fd,
+        )
+        parent_path_value = os.stat("tmp", dir_fd=private_fd, follow_symlinks=False)
+        root_path_value = os.stat(root_path.name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as error:
+        fail(f"held authority is unavailable: {error}")
+    finally:
+        if private_fd >= 0:
+            os.close(private_fd)
+    if (ident(root_value) != expected_root
+            or ident(parent_value) != expected_parent
+            or ident(ancestor_value) != expected_ancestor
+            or ident(parent_path_value) != expected_parent
+            or ident(root_path_value) != expected_root
+            or not stat.S_ISDIR(root_value.st_mode)
+            or root_value.st_uid != uid
+            or stat.S_IMODE(root_value.st_mode) != 0o700):
+        fail("held root/ancestor pathname binding changed")
+
+
+def open_exact(name, expected, label):
+    if not valid_identity(expected):
+        fail(f"{label} expected identity is invalid")
+    fd = -1
+    try:
+        fd = os.open(name, read_flags, dir_fd=root_fd)
+        value = os.fstat(fd)
+        path_value = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+    except OSError as error:
+        if fd >= 0:
+            os.close(fd)
+        fail(f"{label} is unavailable: {error}")
+    if (not stat.S_ISREG(value.st_mode)
+            or value.st_uid != uid
+            or stat.S_IMODE(value.st_mode) != 0o600
+            or value.st_nlink != 1
+            or path_value.st_nlink != 1
+            or ident(value) != expected
+            or ident(path_value) != expected):
+        os.close(fd)
+        fail(f"{label} identity/owner/mode/nlink changed")
+    return fd
+
+
+def assert_absent(name, label):
+    try:
+        os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    fail(f"unexpected {label} is present")
+
+
+def unlink_exact(fd, name, expected, label):
+    value = os.fstat(fd)
+    path_value = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+    if (ident(value) != expected
+            or ident(path_value) != expected
+            or value.st_nlink != 1
+            or path_value.st_nlink != 1):
+        fail(f"{label} changed before retirement")
+    same_state_retire_exact_file(
+        root_fd,
+        name,
+        fd,
+        expected,
+        label,
+        assert_authority,
+    )
+
+
+if (temp_parent_text != str(root_path)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", temp_name)
+        or manifest.parent != root_path
+        or identity_manifest.parent != root_path
+        or anchor.parent != root_path
+        or not all(re.fullmatch(r"[A-Za-z0-9._-]+", value.name)
+                   for value in (manifest, identity_manifest, anchor))
+        or not valid_identity(expected_anchor)
+        or not re.fullmatch(r"[0-9a-f]{32}", nonce)):
+    fail("cleanup capability is outside the held fixture root")
+
+assert_authority()
+anchor_fd = temp_fd = identity_fd = manifest_fd = -1
+try:
+    anchor_fd = open_exact(anchor.name, expected_anchor, "anchor")
+    try:
+        fields = os.pread(anchor_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
+    except (OSError, UnicodeError) as error:
+        fail(f"anchor record is unreadable: {error}")
+    if len(fields) < 3 or fields[1] != nonce or fields[2] != temp_name:
+        fail("anchor capability does not match the temp")
+    state = fields[0]
+    if state == "PENDING":
+        if len(fields) != 3 or expected_temp:
+            fail("pending anchor schema is invalid")
+        assert_absent(temp_name, "pending temp")
+        assert_absent(identity_manifest.name, "identity manifest")
+        assert_absent(manifest.name, "manifest")
+    elif state == "READY":
+        if len(fields) != 7 or fields[4:7] != [str(uid), "0600", "1"]:
+            fail("ready anchor schema is invalid")
+        anchor_temp = fields[3]
+        if expected_temp and expected_temp != anchor_temp:
+            fail("ready temp identity differs from the capability")
+        expected_temp = anchor_temp
+        temp_fd = open_exact(temp_name, expected_temp, "temp")
+        assert_absent(identity_manifest.name, "identity manifest")
+        assert_absent(manifest.name, "manifest")
+    elif state in {"IDENTITY", "COMPLETE"}:
+        expected_length = 11 if state == "IDENTITY" else 15
+        if (len(fields) != expected_length
+                or fields[4:7] != [str(uid), "0600", "1"]
+                or fields[9:11] != ["0600", "1"]
+                or fields[7] != identity_manifest.name):
+            fail(f"{state.lower()} anchor schema is invalid")
+        anchor_temp = fields[3]
+        if expected_temp and expected_temp != anchor_temp:
+            fail("temp identity differs from the anchor")
+        expected_temp = anchor_temp
+        temp_fd = open_exact(temp_name, expected_temp, "temp")
+        identity_fd = open_exact(identity_manifest.name, fields[8], "identity manifest")
+        identity_fields = os.pread(identity_fd, 4096, 0).decode("ascii").rstrip("\n").split("\t")
+        if (identity_fields !=
+                ["PENDING", temp_name, expected_temp, str(uid), "0600", "1"]):
+            fail("identity manifest record changed")
+        if state == "IDENTITY":
+            assert_absent(manifest.name, "manifest")
+        else:
+            if (fields[13:15] != ["0600", "1"]
+                    or fields[11] != manifest.name
+                    or expected_manifest and expected_manifest != fields[12]):
+                fail("complete manifest capability changed")
+            expected_manifest = fields[12]
+            manifest_fd = open_exact(manifest.name, expected_manifest, "manifest")
+            manifest_fields = os.pread(manifest_fd, 4096, 0).decode("ascii").splitlines()
+            if len(manifest_fields) != 1:
+                fail("manifest record is not complete")
+            manifest_record = manifest_fields[0].split("\t")
+            if (manifest_record !=
+                    ["PENDING", temp_name, expected_temp, str(uid), "0600", "1"]):
+                fail("manifest record changed")
+    else:
+        fail("anchor state is invalid")
+
+    # Complete validation precedes every retirement so replacement/hardlink/FIFO
+    # evidence is retained without partial cleanup.
+    if temp_fd >= 0:
+        unlink_exact(temp_fd, temp_name, expected_temp, "temp")
+    if manifest_fd >= 0:
+        unlink_exact(manifest_fd, manifest.name, expected_manifest, "manifest")
+    if identity_fd >= 0:
+        unlink_exact(identity_fd, identity_manifest.name, fields[8], "identity manifest")
+    unlink_exact(anchor_fd, anchor.name, expected_anchor, "anchor")
+finally:
+    for descriptor in (manifest_fd, identity_fd, temp_fd, anchor_fd):
+        if descriptor >= 0:
+            os.close(descriptor)
+PY
+}
+
 if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "precreate" ]]; then
-	prepare_stage_temp_manifest "$1" "$2"
-	exit $?
+	resource_probe_assert_held_authority || exit 125
+	if prepare_stage_temp_manifest "$1" "$2"; then
+		_resource_probe_helper_status=0
+	else
+		_resource_probe_helper_status=$?
+	fi
+	if ! resource_probe_assert_held_authority; then
+		exit 125
+	fi
+	exit "$_resource_probe_helper_status"
 fi
 if [[ "${TSURI_TITLE_EXTERIOR_RESOURCE_PROBE:-}" == "cleanup-precreate" ]]; then
-	active_stage_temp_name="$1"
-	active_stage_temp_parent="$2"
-	active_stage_temp_inode="$3"
-	active_stage_temp_manifest="$4"
-	active_stage_temp_manifest_inode="$5"
-	active_stage_temp_identity_manifest="$6"
-	active_stage_temp_anchor="$7"
-	active_stage_temp_anchor_inode="$8"
-	active_stage_temp_nonce="$9"
-	cleanup_stage_temp_manifest
-	exit $?
+	resource_probe_assert_held_authority || exit 125
+	if cleanup_resource_probe_stage_temp_manifest "$@"; then
+		_resource_probe_helper_status=0
+	else
+		_resource_probe_helper_status=$?
+	fi
+	if ! resource_probe_assert_held_authority; then
+		exit 125
+	fi
+	exit "$_resource_probe_helper_status"
 fi
 
+stage_child_process_snapshot() {
+	local pid="$1" record
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 125
+	record="$(ps -o pid=,lstart=,ppid=,pgid=,sess=,state=,command= -p "$pid" 2>/dev/null | awk '
+		NF >= 10 {
+			pid=$1; start=$2 " " $3 " " $4 " " $5 " " $6
+			ppid=$7; pgid=$8; sid=$9; state=$10; command=""
+			for (index=11; index<=NF; index++) command=command (command ? " " : "") $index
+			print pid "\t" start "\t" ppid "\t" pgid "\t" sid "\t" state "\t" command
+			exit
+		}')"
+	[[ "$record" != *$'\n'* && -n "$record" ]] || return 125
+	printf '%s\n' "$record"
+}
+
 register_stage_child() {
-	local pid="$1" current_start current_parent current_pgid current_command previous_start="" previous_parent="" previous_pgid=""
-	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
+	local pid="$1" record current_pid current_start current_parent current_pgid current_sid current_command current_state
+	local previous_start="" previous_parent="" previous_pgid="" previous_sid="" previous_command=""
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 125
 	active_stage_launch_pid="$pid"
 	active_stage_pid=""
 	active_stage_start=""
 	active_stage_parent=""
 	active_stage_pgid=""
+	active_stage_sid=""
 	active_stage_command=""
 	for _register_try in $(seq 1 20); do
 		if kill -0 "$pid" 2>/dev/null; then
-			current_start="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
-			current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
-			current_pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
-			current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
-			if [[ -n "$current_start" && "$current_parent" == "$$" && -n "$current_pgid" && -n "$current_command" && "$current_start" == "$previous_start" && "$current_parent" == "$previous_parent" && "$current_pgid" == "$previous_pgid" ]]; then
+			record="$(stage_child_process_snapshot "$pid" 2>/dev/null || true)"
+			IFS=$'\t' read -r current_pid current_start current_parent current_pgid current_sid current_state current_command <<<"$record"
+			if [[ "$current_pid" == "$pid" && -n "$current_start" && "$current_parent" == "$$" && "$current_pgid" =~ ^[1-9][0-9]*$ \
+				&& "$current_sid" =~ ^[1-9][0-9]*$ && -n "$current_command" && -n "$current_state" && "$current_state" != Z* \
+				&& "$current_start" == "$previous_start" && "$current_parent" == "$previous_parent" \
+				&& "$current_pgid" == "$previous_pgid" && "$current_sid" == "$previous_sid" && "$current_command" == "$previous_command" ]]; then
 				active_stage_pid="$pid"
 				active_stage_start="$current_start"
 				active_stage_parent="$current_parent"
 				active_stage_pgid="$current_pgid"
+				active_stage_sid="$current_sid"
 				active_stage_command="$current_command"
 				return 0
 			fi
 			previous_start="$current_start"
 			previous_parent="$current_parent"
 			previous_pgid="$current_pgid"
+			previous_sid="$current_sid"
+			previous_command="$current_command"
 		fi
 		sleep 0.01
 	done
 	return 125
 }
 
+wait_stage_child_once() {
+	local pid="$1" wait_status retry_interrupted=0 wait_reentered=0
+	[[ "$pid" =~ ^[1-9][0-9]*$ \
+		&& "$active_stage_wait_consumed" == "0" \
+		&& ( "$active_stage_wait_state" == "pending" || "$active_stage_wait_state" == "in_progress" ) \
+		&& ( "$active_stage_launch_pid" == "$pid" || "$active_stage_pid" == "$pid" ) ]] || return 125
+	active_stage_wait_state="in_progress"
+	while :; do
+		if wait "$pid" 2>/dev/null; then
+			wait_status=0
+		else
+			wait_status=$?
+		fi
+		retry_interrupted=0
+		case "$wait_status" in
+			129|130|143)
+				if [[ -n "$deferred_stage_signal" && "$deferred_stage_signal" == "$wait_status" ]] \
+					&& kill -0 "$pid" 2>/dev/null; then
+					if [[ -n "$active_stage_pid" ]]; then
+						stage_child_identity_matches 1 || stage_child_zombie_identity_matches || return 125
+					else
+						[[ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$$" ]] || return 125
+					fi
+					retry_interrupted=1
+					wait_reentered=1
+				fi
+				;;
+		esac
+		[[ "$retry_interrupted" == "1" ]] || break
+	done
+	[[ "$wait_status" != "127" ]] || return 125
+	active_stage_wait_state="completed"
+	active_stage_wait_consumed=1
+	active_stage_wait_status="$wait_status"
+	clear_stage_child
+	if [[ -n "$deferred_stage_signal" ]]; then
+		printf 'same-state-stage-wait: deferred=%s rewait=%s reaped=1 state=completed ledger=clear result=%s\n' \
+			"$deferred_stage_signal" "$wait_reentered" "$wait_status"
+		title_exterior_drain_deferred_signal_if_ready || title_exterior_deliver_deferred_signal 125
+	fi
+}
+
 cleanup_launch_pending_stage_child() {
 	local pid="$active_stage_launch_pid" current_parent current_state
 	[[ -n "$pid" ]] || return 0
-	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 125
 	if ! kill -0 "$pid" 2>/dev/null; then
-		wait "$pid" 2>/dev/null || true
-		clear_stage_child
-		return 0
+		wait_stage_child_once "$pid"
+		return $?
 	fi
 	current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
 	current_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')"
 	[[ "$current_parent" == "$$" && -n "$current_state" ]] || return 125
 	if [[ "$current_state" == *Z* ]]; then
-		wait "$pid" 2>/dev/null || true
-		clear_stage_child
-		return 0
+		wait_stage_child_once "$pid"
+		return $?
 	fi
 	kill -TERM "$pid" 2>/dev/null || true
 	for _wait in $(seq 1 100); do
 		if ! kill -0 "$pid" 2>/dev/null; then
-			wait "$pid" 2>/dev/null || true
-			clear_stage_child
-			return 0
+			wait_stage_child_once "$pid"
+			return $?
 		fi
 		current_parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
 		current_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')"
 		[[ "$current_parent" == "$$" && -n "$current_state" ]] || return 125
 		if [[ "$current_state" == *Z* ]]; then
-			wait "$pid" 2>/dev/null || true
-			clear_stage_child
-			return 0
+			wait_stage_child_once "$pid"
+			return $?
 		fi
 		sleep 0.02
 	done
@@ -2037,23 +4272,20 @@ cleanup_launch_pending_stage_child() {
 	current_state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')"
 	[[ "$current_parent" == "$$" && "$current_state" != *Z* && -n "$current_state" ]] || return 125
 	kill -KILL "$pid" 2>/dev/null || true
-	wait "$pid" 2>/dev/null || true
-	if kill -0 "$pid" 2>/dev/null; then
-		echo "same-state launch-pending child remained live; preserving diagnostics: pid=$pid" >&2
-		return 125
-	fi
-	clear_stage_child
+	wait_stage_child_once "$pid" || return 125
+	return 0
 }
 
 stage_child_identity_matches() {
-	local allow_zombie="${1:-0}" current_start current_parent current_pgid current_state
+	local allow_zombie="${1:-0}" record current_pid current_start current_parent current_pgid current_sid current_state current_command
 	[[ -n "$active_stage_pid" ]] || return 1
 	kill -0 "$active_stage_pid" 2>/dev/null || return 1
-	current_start="$(ps -o lstart= -p "$active_stage_pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
-	current_parent="$(ps -o ppid= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
-	current_pgid="$(ps -o pgid= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
-	current_state="$(ps -o stat= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
-	[[ "$current_start" == "$active_stage_start" && "$current_parent" == "$active_stage_parent" && "$current_parent" == "$$" && "$current_pgid" == "$active_stage_pgid" && ( "$allow_zombie" == "1" || "$current_state" != *Z* ) ]]
+	record="$(stage_child_process_snapshot "$active_stage_pid" 2>/dev/null || true)"
+	IFS=$'\t' read -r current_pid current_start current_parent current_pgid current_sid current_state current_command <<<"$record"
+	[[ "$current_pid" == "$active_stage_pid" && "$current_start" == "$active_stage_start" && "$current_parent" == "$active_stage_parent" && "$current_parent" == "$$" \
+		&& "$current_pgid" == "$active_stage_pgid" && "$current_sid" == "$active_stage_sid" \
+		&& "$current_command" == "$active_stage_command" && -n "$current_state" \
+		&& ( "$allow_zombie" == "1" || "$current_state" != *Z* ) ]]
 }
 
 stage_child_is_zombie() {
@@ -2065,13 +4297,14 @@ stage_child_is_zombie() {
 }
 
 stage_child_zombie_identity_matches() {
-	local current_start current_pgid current_state
+	local record current_pid current_start current_pgid current_sid current_state current_command
 	[[ -n "$active_stage_pid" ]] || return 1
 	kill -0 "$active_stage_pid" 2>/dev/null || return 1
-	current_start="$(ps -o lstart= -p "$active_stage_pid" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ *//;s/ *$//')"
-	current_pgid="$(ps -o pgid= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
-	current_state="$(ps -o stat= -p "$active_stage_pid" 2>/dev/null | tr -d ' ')"
-	[[ "$current_start" == "$active_stage_start" && "$current_pgid" == "$active_stage_pgid" && "$current_state" == *Z* ]]
+	record="$(stage_child_process_snapshot "$active_stage_pid" 2>/dev/null || true)"
+	IFS=$'\t' read -r current_pid current_start _current_parent current_pgid current_sid current_state current_command <<<"$record"
+	[[ "$current_pid" == "$active_stage_pid" && "$current_start" == "$active_stage_start" && "$current_pgid" == "$active_stage_pgid" \
+		&& "$current_sid" == "$active_stage_sid" && "$current_command" == "$active_stage_command" \
+		&& "$current_state" == *Z* ]]
 }
 
 clear_stage_child() {
@@ -2080,6 +4313,7 @@ clear_stage_child() {
 	active_stage_start=""
 	active_stage_parent=""
 	active_stage_pgid=""
+	active_stage_sid=""
 	active_stage_command=""
 }
 
@@ -2091,15 +4325,13 @@ cleanup_active_stage_child() {
 	fi
 	[[ -n "$pid" ]] || return 0
 	if ! kill -0 "$pid" 2>/dev/null; then
-		wait "$pid" 2>/dev/null || true
-		clear_stage_child
-		return 0
+		wait_stage_child_once "$pid"
+		return $?
 	fi
 	if stage_child_is_zombie; then
 		if stage_child_identity_matches 1 || stage_child_zombie_identity_matches; then
-			wait "$pid" 2>/dev/null || true
-			clear_stage_child
-			return 0
+			wait_stage_child_once "$pid"
+			return $?
 		fi
 		current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
 		echo "same-state active stage zombie identity mismatch; preserving diagnostics: pid=$pid command=$current_command" >&2
@@ -2113,15 +4345,13 @@ cleanup_active_stage_child() {
 	kill -TERM "$pid" 2>/dev/null || true
 	for _wait in $(seq 1 100); do
 		if ! kill -0 "$pid" 2>/dev/null; then
-			wait "$pid" 2>/dev/null || true
-			clear_stage_child
-			return 0
+			wait_stage_child_once "$pid"
+			return $?
 		fi
 		if stage_child_is_zombie; then
 			if stage_child_identity_matches 1 || stage_child_zombie_identity_matches; then
-				wait "$pid" 2>/dev/null || true
-				clear_stage_child
-				return 0
+				wait_stage_child_once "$pid"
+				return $?
 			fi
 			current_command="$(ps -o command= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//')"
 			echo "same-state active stage zombie changed identity; preserving diagnostics: pid=$pid command=$current_command" >&2
@@ -2134,12 +4364,8 @@ cleanup_active_stage_child() {
 		return 125
 	fi
 	kill -KILL "$pid" 2>/dev/null || true
-	wait "$pid" 2>/dev/null || true
-	if kill -0 "$pid" 2>/dev/null; then
-		echo "same-state active stage child remained live; preserving diagnostics: pid=$pid" >&2
-		return 125
-	fi
-	clear_stage_child
+	wait_stage_child_once "$pid" || return 125
+	return 0
 }
 
 cleanup_stage_child_pid_file() {
@@ -2174,17 +4400,18 @@ stage_and_atomic_replace_locked() {
 	if ! prepare_stage_temp_manifest "$source_path" "$target_path"; then
 		stage_precreate_assigning=0
 		if [[ -n "$deferred_stage_signal" ]]; then
-			stage_signal_delivery=1
-			cleanup_capture "$deferred_stage_signal"
+			title_exterior_drain_deferred_signal_if_ready || title_exterior_deliver_deferred_signal 125
 		fi
 		return 125
 	fi
 	stage_precreate_assigning=0
 	if [[ -n "$deferred_stage_signal" ]]; then
-		stage_signal_delivery=1
-		cleanup_capture "$deferred_stage_signal"
+		title_exterior_drain_deferred_signal_if_ready || title_exterior_deliver_deferred_signal 125
 	fi
 	stage_spawn_registering=1
+	active_stage_wait_consumed=0
+	active_stage_wait_state="pending"
+	active_stage_wait_status=125
 	python3 - \
 		"$source_path" "$target_path" "$gate_path" \
 		"$TITLE_EXTERIOR_EVIDENCE_LOCK_DIR" \
@@ -2633,35 +4860,39 @@ PY
 		stage_spawn_registering=0
 		install_full_stage_signal_traps
 		cleanup_active_stage_child || true
+		[[ -z "$deferred_stage_signal" ]] || title_exterior_drain_deferred_signal_if_ready || title_exterior_deliver_deferred_signal 125
 		return 125
 	fi
 	wait_stage_spawn_hook || {
 		stage_spawn_registering=0
 		install_full_stage_signal_traps
 		cleanup_active_stage_child || true
+		[[ -z "$deferred_stage_signal" ]] || title_exterior_drain_deferred_signal_if_ready || title_exterior_deliver_deferred_signal 125
 		return 125
 	}
 	if ! register_stage_child "$stage_pid"; then
 		stage_spawn_registering=0
 		install_full_stage_signal_traps
 		cleanup_active_stage_child || true
+		[[ -z "$deferred_stage_signal" ]] || title_exterior_drain_deferred_signal_if_ready || title_exterior_deliver_deferred_signal 125
 		return 125
 	fi
 	if [[ -n "$stage_child_pid_file" ]]; then
 		printf '%s\n' "$stage_pid" >"$stage_child_pid_file" || {
+			stage_spawn_registering=0
 			cleanup_active_stage_child || true
+			[[ -z "$deferred_stage_signal" ]] || title_exterior_drain_deferred_signal_if_ready || title_exterior_deliver_deferred_signal 125
 			return 125
 		}
 	fi
 	if [[ -n "$deferred_stage_signal" ]]; then
-		stage_signal_delivery=1
 		stage_spawn_registering=0
-		cleanup_capture "$deferred_stage_signal"
+		title_exterior_drain_deferred_signal_if_ready || title_exterior_deliver_deferred_signal 125
 	fi
 	stage_spawn_registering=0
 	install_full_stage_signal_traps
-	wait "$stage_pid" || stage_status=$?
-	clear_stage_child
+	wait_stage_child_once "$stage_pid" || return 125
+	stage_status="$active_stage_wait_status"
 	if [[ -n "$stage_child_pid_file" ]]; then
 		unlink "$stage_child_pid_file" 2>/dev/null || true
 	fi
@@ -2709,16 +4940,29 @@ rollback_transaction() {
 			barrier_marker="$TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_MARKER"
 			barrier_gate="${TSURI_TITLE_EXTERIOR_ROLLBACK_AFTER_CHECK_GATE:-}"
 			title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || return 1
+			title_exterior_copy_barrier_marker_to_hook_ledger || return 125
+			title_exterior_acknowledge_barrier_marker \
+				"$title_exterior_barrier_marker_hook_path" \
+				"$title_exterior_barrier_marker_hook_tmp" \
+				"$title_exterior_barrier_marker_hook_anchor" \
+				"$title_exterior_barrier_marker_hook_anchor_inode" \
+				"$title_exterior_barrier_marker_hook_nonce" \
+				"$title_exterior_barrier_marker_hook_inode" \
+				"$title_exterior_barrier_marker_hook_owner" \
+				"$title_exterior_barrier_marker_hook_content" || return 125
 		fi
 		if ! atomic_replace_locked "$restore_tmp" "$target" "$barrier_gate"; then
 			mkdir -p "$transaction_root/recovery"
 			recovery_tmp="$transaction_root/recovery/${target_base}.$$.restore"
 			mv -f "$restore_tmp" "$recovery_tmp" || return 1
-			[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || true
+			title_exterior_cleanup_barrier_marker_authority || true
 			echo "same-state rollback refused at atomic restore boundary; retained staged recovery: $recovery_tmp" >&2
 			return 1
 		fi
-		[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || return 1
+		if [[ -n "$barrier_marker" ]]; then
+			title_exterior_remove_barrier_marker "$barrier_marker" || return 1
+			title_exterior_cleanup_barrier_marker_authority || return 125
+		fi
 	done
 }
 
@@ -2730,18 +4974,23 @@ cleanup_capture() {
 	trap - EXIT ERR
 	trap '' HUP INT TERM
 	set +e
-	if ! title_exterior_cleanup_pending_barrier_marker; then
+	if ! title_exterior_cleanup_barrier_marker_authority; then
 		exit_status=125
 		pre_cleanup_failed=1
+	elif ! assert_barrier_marker_ledger_clear; then
+		exit_status=125
+		pre_cleanup_failed=1
+		echo "same-state barrier marker ledger was not completely retired" >&2
+	else
+		sync_barrier_created_flags_after_authority || {
+			pre_cleanup_failed=1
+			exit_status=125
+		}
 	fi
 	if ! cleanup_active_stage_child; then
 		child_cleanup_failed=1
 		exit_status=125
 		echo "same-state active stage child cleanup failed; preserving diagnostic root: $capture_root" >&2
-	fi
-	if [[ "$child_cleanup_failed" == "1" ]]; then
-		trap - HUP INT TERM
-		exit "$exit_status"
 	fi
 	if ! cleanup_stage_child_pid_file; then
 		exit_status=125
@@ -2768,9 +5017,10 @@ cleanup_capture() {
 		exit_status=125
 		echo "same-state stage temp manifest cleanup failed; preserving diagnostic root: $capture_root" >&2
 	fi
-	if [[ "$pre_cleanup_failed" == "1" ]]; then
-		trap - HUP INT TERM
-		exit "$exit_status"
+	if ! title_exterior_cleanup_barrier_marker_authority; then
+		pre_cleanup_failed=1
+		exit_status=125
+		echo "same-state final barrier authority cleanup failed; preserving diagnostic root: $capture_root" >&2
 	fi
 	if [[ "$transaction_committed" != "1" ]]; then
 		if ! rollback_transaction; then
@@ -2794,17 +5044,32 @@ cleanup_capture() {
 		fi
 	fi
 	if [[ "$pause_marker_created" == "1" && -n "$pause_marker" ]]; then
-		if ! title_exterior_remove_barrier_marker_with_identity \
+		if [[ ! -e "$pause_marker" && ! -L "$pause_marker" ]] && title_exterior_barrier_marker_ledgers_clear; then
+			pause_marker_created=0
+			pause_marker=""
+		elif ! title_exterior_remove_barrier_marker_with_identity \
 			"$pause_marker" "$pause_marker_device_inode" "$pause_marker_owner" "$pause_marker_content";
 		then
 			exit_status=125
 			echo "same-state pause marker ownership/content changed; refusing cleanup: $pause_marker" >&2
-		fi
+		else
+				title_exterior_clear_barrier_marker_hook_ledger
+				pause_marker_created=0
+			fi
+	fi
+	if ! title_exterior_cleanup_barrier_marker_authority \
+		|| ! title_exterior_pending_supervisor_ledger_clear \
+		|| ! title_exterior_barrier_marker_ledgers_clear; then
+		exit_status=125
+		echo "same-state cleanup retained durable authority; refusing successful exit" >&2
+	elif [[ -n "$deferred_stage_signal" && "$exit_status" != "125" ]]; then
+		exit_status="$deferred_stage_signal"
 	fi
 	release_title_exterior_evidence_lock
 	trap - HUP INT TERM
 	exit "$exit_status"
 }
+if [[ "$RESOURCE_PROBE" != "home-retire" ]]; then
 if ! prepare_early_phase_hook; then
 	cleanup_early_phase_setup_failure || true
 	exit 125
@@ -2901,6 +5166,380 @@ run_bounded_import() {
 		return 1
 	fi
 }
+fi
+
+retire_same_state_home_exact() {
+	local home="$1" expected_identity="$2" reservation="$3" anchor="$4" anchor_identity="$5" nonce="$6"
+	[[ -n "$home" && -d "$home" && ! -L "$home" \
+		&& "$expected_identity" =~ ^[0-9]+:[0-9]+$ \
+		&& "$anchor_identity" =~ ^[0-9]+:[0-9]+$ \
+		&& "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 125
+	resource_probe_python "$home" "$expected_identity" "$reservation" "$anchor" "$anchor_identity" "$nonce" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+expected_identity = sys.argv[2]
+reservation = Path(sys.argv[3])
+anchor = Path(sys.argv[4])
+expected_anchor_identity = sys.argv[5]
+expected_nonce = sys.argv[6]
+expected_uid = os.getuid()
+probe_enabled = "_RESOURCE_PROBE_FDS" in globals()
+probe_root = Path(os.environ.get("TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT", "")) if probe_enabled else None
+probe_root_fd, probe_parent_fd, probe_ancestor_fd = (
+    _RESOURCE_PROBE_FDS if probe_enabled else (-1, -1, -1)
+)
+expected_probe_root = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ROOT_IDENTITY", "")
+expected_probe_parent = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_PARENT_IDENTITY", "")
+expected_probe_ancestor = os.environ.get("TSURI_TITLE_EXTERIOR_RESOURCE_PROBE_ANCESTOR_IDENTITY", "")
+directory_flag = getattr(os, "O_DIRECTORY", 0)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+nonblock = getattr(os, "O_NONBLOCK", 0)
+cloexec = getattr(os, "O_CLOEXEC", 0)
+allowed_root_entries = {"Library"}
+
+
+def fail(message: str) -> None:
+    print(f"same-state HOME retirement refused: {message}", file=sys.stderr)
+    raise SystemExit(125)
+
+
+def identity(value: os.stat_result) -> str:
+    return f"{value.st_dev}:{value.st_ino}"
+
+
+def assert_probe_authority() -> None:
+    if not probe_enabled:
+        return
+    private_fd = -1
+    try:
+        root_value = os.fstat(probe_root_fd)
+        parent_value = os.fstat(probe_parent_fd)
+        ancestor_value = os.fstat(probe_ancestor_fd)
+        private_fd = os.open(
+            "private",
+            os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+            dir_fd=probe_ancestor_fd,
+        )
+        parent_path_value = os.stat("tmp", dir_fd=private_fd, follow_symlinks=False)
+        root_path_value = os.stat(probe_root.name, dir_fd=probe_parent_fd, follow_symlinks=False)
+    except OSError as error:
+        fail(f"held probe authority is unavailable: {error}")
+    finally:
+        if private_fd >= 0:
+            os.close(private_fd)
+    if (root.parent != probe_root
+            or identity(root_value) != expected_probe_root
+            or identity(parent_value) != expected_probe_parent
+            or identity(ancestor_value) != expected_probe_ancestor
+            or identity(parent_path_value) != expected_probe_parent
+            or identity(root_path_value) != expected_probe_root
+            or not stat.S_ISDIR(root_value.st_mode)
+            or root_value.st_uid != expected_uid
+            or stat.S_IMODE(root_value.st_mode) != 0o700):
+        fail("held probe root/ancestor pathname binding changed")
+
+
+def read_ascii(fd: int) -> str:
+    try:
+        return os.pread(fd, 4096, 0).decode("ascii").rstrip("\n")
+    except (OSError, UnicodeError) as error:
+        fail(f"authority record is unreadable: {error}")
+
+
+def root_path_is_bound(parent_fd: int, root_fd: int) -> os.stat_result:
+    assert_probe_authority()
+    root_value = os.fstat(root_fd)
+    try:
+        path_value = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as error:
+        fail(f"HOME pathname changed: {error}")
+    if (identity(root_value) != expected_identity
+            or identity(path_value) != expected_identity
+            or not stat.S_ISDIR(root_value.st_mode)
+            or not stat.S_ISDIR(path_value.st_mode)
+            or root_value.st_uid != expected_uid
+            or path_value.st_uid != expected_uid
+            or stat.S_IMODE(root_value.st_mode) != 0o700
+            or stat.S_IMODE(path_value.st_mode) != 0o700
+            or root_value.st_nlink < 2 or path_value.st_nlink < 2):
+        fail("HOME root fd/path/dev:ino/uid/mode binding changed")
+    return root_value
+
+
+def open_child(parent_fd: int, name: str) -> tuple[int, os.stat_result]:
+    try:
+        child_fd = os.open(
+            name,
+            os.O_RDONLY | nofollow | nonblock | cloexec,
+            dir_fd=parent_fd,
+        )
+    except OSError as error:
+        fail(f"HOME entry {name!r} is not an openable non-symlink: {error}")
+    value = os.fstat(child_fd)
+    try:
+        path_value = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as error:
+        os.close(child_fd)
+        fail(f"HOME entry {name!r} pathname changed: {error}")
+    if (identity(value) != identity(path_value)
+            or value.st_uid != expected_uid
+            or path_value.st_uid != expected_uid
+            or value.st_nlink < 1 or path_value.st_nlink < 1):
+        os.close(child_fd)
+        fail(f"HOME entry {name!r} identity changed")
+    return child_fd, value
+
+
+def validate_tree(directory_fd: int) -> dict[str, tuple[str, object]]:
+    snapshot: dict[str, tuple[str, object]] = {}
+    for name in sorted(os.listdir(directory_fd)):
+        if not name or "/" in name or name in {".", ".."}:
+            fail("HOME entry basename is invalid")
+        child_fd, value = open_child(directory_fd, name)
+        try:
+            if stat.S_ISDIR(value.st_mode):
+                if stat.S_IMODE(value.st_mode) & 0o022 or value.st_nlink < 2:
+                    fail(f"HOME directory {name!r} mode/link count is unsafe")
+                snapshot[name] = ("directory", (identity(value), validate_tree(child_fd)))
+            elif stat.S_ISREG(value.st_mode):
+                if value.st_nlink != 1:
+                    fail(f"HOME regular file {name!r} has an extra hardlink")
+                snapshot[name] = ("regular", identity(value))
+            else:
+                fail(f"HOME entry {name!r} has an unsupported or symlink type")
+        finally:
+            os.close(child_fd)
+    return snapshot
+
+
+def retire_tree(
+    root_parent_fd: int,
+    root_fd: int,
+    directory_fd: int,
+    snapshot: dict[str, tuple[str, object]],
+    directory_binding,
+    retired_top_level_bindings: list,
+) -> None:
+    root_path_is_bound(root_parent_fd, root_fd)
+    if directory_binding is not None:
+        directory_binding.verify()
+    for name in sorted(snapshot):
+        root_path_is_bound(root_parent_fd, root_fd)
+        if directory_binding is not None:
+            directory_binding.verify()
+        kind, saved = snapshot[name]
+        child_fd, value = open_child(directory_fd, name)
+        try:
+            if kind == "directory":
+                saved_identity, children = saved
+                if not stat.S_ISDIR(value.st_mode) or identity(value) != saved_identity:
+                    fail(f"HOME directory {name!r} changed before retirement")
+                root_path_is_bound(root_parent_fd, root_fd)
+                if directory_binding is not None:
+                    directory_binding.verify()
+                child_binding = quarantine_manager.isolate(
+                    directory_fd,
+                    name,
+                    child_fd,
+                    saved_identity,
+                    f"HOME directory {name!r}",
+                )
+                child_binding.verify()
+                retire_tree(
+                    root_parent_fd,
+                    root_fd,
+                    child_fd,
+                    children,
+                    child_binding,
+                    retired_top_level_bindings,
+                )
+                child_binding.verify()
+                if os.listdir(child_fd):
+                    fail(f"HOME directory {name!r} is not empty after exact retirement")
+                child_binding.verify()
+                child_binding.rmdir()
+                if directory_binding is None:
+                    child_binding.verify_source_absent()
+                    retired_top_level_bindings.append(child_binding)
+                os.fsync(directory_fd)
+            else:
+                if (not stat.S_ISREG(value.st_mode)
+                        or value.st_nlink != 1
+                        or identity(value) != saved):
+                    fail(f"HOME regular file {name!r} changed before retirement")
+                root_path_is_bound(root_parent_fd, root_fd)
+                if directory_binding is not None:
+                    directory_binding.verify()
+                child_binding = quarantine_manager.isolate(
+                    directory_fd,
+                    name,
+                    child_fd,
+                    saved,
+                    f"HOME regular file {name!r}",
+                )
+                child_binding.unlink()
+                if directory_binding is None:
+                    child_binding.verify_source_absent()
+                    retired_top_level_bindings.append(child_binding)
+                os.fsync(directory_fd)
+        finally:
+            os.close(child_fd)
+    root_path_is_bound(root_parent_fd, root_fd)
+    if directory_binding is not None:
+        directory_binding.verify()
+    os.fsync(directory_fd)
+
+
+if (not root.is_absolute() or root.parent != reservation.parent
+        or root.parent != anchor.parent
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", root.name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", reservation.name)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", anchor.name)):
+    fail("HOME authority paths are not sibling simple names")
+
+assert_probe_authority()
+parent_fd = (
+    os.dup(probe_root_fd)
+    if probe_enabled
+    else os.open(
+        root.parent,
+        os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+    )
+)
+root_fd = reservation_fd = anchor_fd = -1
+quarantine_manager = None
+retired_top_level_bindings = []
+
+
+def assert_retirement_authority() -> None:
+    root_path_is_bound(parent_fd, root_fd)
+
+
+def verify_retired_top_level_absence() -> None:
+    root_path_is_bound(parent_fd, root_fd)
+    for retired_binding in retired_top_level_bindings:
+        retired_binding.verify_source_absent()
+
+
+def finish_home_quarantine_after_public_absence() -> None:
+    verify_retired_top_level_absence()
+    quarantine_manager.finish()
+    # This final finite observation is the HOME retirement rc=0 linearization.
+    # A later external creation is a new event and remains untouched.
+    verify_retired_top_level_absence()
+
+
+try:
+    root_fd = os.open(
+        root.name,
+        os.O_RDONLY | directory_flag | nofollow | nonblock | cloexec,
+        dir_fd=parent_fd,
+    )
+    reservation_fd = os.open(
+        reservation.name,
+        os.O_RDONLY | nofollow | nonblock | cloexec,
+        dir_fd=parent_fd,
+    )
+    anchor_fd = os.open(
+        anchor.name,
+        os.O_RDONLY | nofollow | nonblock | cloexec,
+        dir_fd=parent_fd,
+    )
+    root_value = root_path_is_bound(parent_fd, root_fd)
+    parent_identity = identity(os.fstat(parent_fd))
+    reservation_value = os.fstat(reservation_fd)
+    reservation_path_value = os.stat(
+        reservation.name, dir_fd=parent_fd, follow_symlinks=False
+    )
+    anchor_value = os.fstat(anchor_fd)
+    anchor_path_value = os.stat(anchor.name, dir_fd=parent_fd, follow_symlinks=False)
+    if (not stat.S_ISREG(reservation_value.st_mode)
+            or reservation_value.st_uid != expected_uid
+            or stat.S_IMODE(reservation_value.st_mode) != 0o600
+            or reservation_value.st_nlink != 1
+            or identity(reservation_value) != identity(reservation_path_value)):
+        fail("HOME reservation identity/owner/mode changed")
+    if (not stat.S_ISREG(anchor_value.st_mode)
+            or anchor_value.st_uid != expected_uid
+            or stat.S_IMODE(anchor_value.st_mode) != 0o600
+            or anchor_value.st_nlink != 1
+            or identity(anchor_value) != expected_anchor_identity
+            or identity(anchor_path_value) != expected_anchor_identity):
+        fail("HOME anchor identity/owner/mode changed")
+    reservation_fields = read_ascii(reservation_fd).split("\t")
+    if (len(reservation_fields) != 7
+            or reservation_fields[0] != "READY"
+            or reservation_fields[1] != root.name
+            or reservation_fields[2] != expected_identity
+            or reservation_fields[3] != str(expected_uid)
+            or reservation_fields[4] != "0700"):
+        fail("HOME reservation record is not bound to the root")
+    anchor_fields = read_ascii(anchor_fd).split("\t")
+    if (len(anchor_fields) != 9
+            or anchor_fields[0] != "TRANSFERRED"
+            or anchor_fields[1] != expected_nonce
+            or anchor_fields[2] != root.name
+            or anchor_fields[3] != expected_identity
+            or anchor_fields[4] != identity(reservation_value)
+            or anchor_fields[5] != str(expected_uid)
+            or anchor_fields[6] != "0700"
+            or anchor_fields[8] != parent_identity):
+        fail("HOME transferred anchor is not bound to the held root")
+    root_path_is_bound(parent_fd, root_fd)
+    top_names = set(os.listdir(root_fd))
+    if not top_names.issubset(allowed_root_entries):
+        fail(f"HOME contains non-allowlisted top-level entries: {sorted(top_names)}")
+    root_path_is_bound(parent_fd, root_fd)
+    snapshot = validate_tree(root_fd)
+    root_path_is_bound(parent_fd, root_fd)
+    quarantine_manager = SameStatePrivateQuarantine(
+        parent_fd,
+        "HOME retirement",
+        assert_retirement_authority,
+    )
+    retire_tree(
+        parent_fd,
+        root_fd,
+        root_fd,
+        snapshot,
+        None,
+        retired_top_level_bindings,
+    )
+    root_path_is_bound(parent_fd, root_fd)
+    if os.listdir(root_fd):
+        fail("HOME root is not empty after exact child retirement")
+    final_root = root_path_is_bound(parent_fd, root_fd)
+    if (identity(final_root) != expected_identity
+            or stat.S_IMODE(final_root.st_mode) != stat.S_IMODE(root_value.st_mode)
+            or final_root.st_uid != root_value.st_uid):
+        fail("HOME root inode/mode/uid changed during retirement")
+    finish_home_quarantine_after_public_absence()
+finally:
+    if quarantine_manager is not None:
+        quarantine_manager.release()
+    for descriptor in (anchor_fd, reservation_fd, root_fd, parent_fd):
+        if descriptor >= 0:
+            os.close(descriptor)
+PY
+}
+
+if [[ "$RESOURCE_PROBE" == "home-retire" ]]; then
+	resource_probe_assert_held_authority || exit 125
+	if retire_same_state_home_exact "$1" "$2" "$3" "$4" "$5" "$6"; then
+		_resource_probe_helper_status=0
+	else
+		_resource_probe_helper_status=$?
+	fi
+	if ! resource_probe_assert_held_authority; then
+		exit 125
+	fi
+	exit "$_resource_probe_helper_status"
+fi
 
 # A fresh archive has no Godot import/class cache. Complete that scan before the
 # first visible capture so the baseline run cannot race project initialization.
@@ -2914,6 +5553,11 @@ capture_state() {
 	local home_root="$2"
 	local state="$3"
 	local output="$4"
+	local home_identity="$5"
+	local home_reservation="$6"
+	local home_anchor="$7"
+	local home_anchor_identity="$8"
+	local home_nonce="$9"
 	local capture_log="$capture_root/$(basename "$project_root")_${state}.log"
 	local -a capture_env=(
 		TSURI_QA_SANDBOX=1
@@ -2926,7 +5570,9 @@ capture_state() {
 	if [[ "$state" != "normal" ]]; then
 		capture_env+=(TSURI_TITLE_PREVIEW_MODE="$state")
 	fi
-	rm -rf "$home_root"
+	retire_same_state_home_exact \
+		"$home_root" "$home_identity" "$home_reservation" \
+		"$home_anchor" "$home_anchor_identity" "$home_nonce"
 	mkdir -p "$home_root/Library/Application Support/tsuri_quest_umi/shader_cache"
 	if ! python3 "$ROOT/tools/export_command_runner.py" run \
 		--timeout-seconds 60 --term-grace-seconds 1 --log "$capture_log" -- \
@@ -2940,8 +5586,12 @@ capture_state() {
 }
 
 for state in normal empty occupied 3slot difficulty overwrite storage_blocked invalid_artifact; do
-	capture_state "$baseline_root" "$baseline_home" "$state" "$capture_root/baseline/$state.png"
-	capture_state "$ROOT" "$after_home" "$state" "$capture_root/after/$state.png"
+	capture_state "$baseline_root" "$baseline_home" "$state" "$capture_root/baseline/$state.png" \
+		"$baseline_home_inode" "$baseline_home_reservation" "$baseline_home_anchor" \
+		"$baseline_home_anchor_inode" "$baseline_home_nonce"
+	capture_state "$ROOT" "$after_home" "$state" "$capture_root/after/$state.png" \
+		"$after_home_inode" "$after_home_reservation" "$after_home_anchor" \
+		"$after_home_anchor_inode" "$after_home_nonce"
 done
 
 # No tracked evidence is touched until all 16 captures, comparisons, and
@@ -2991,14 +5641,27 @@ done
 assert_clean_after_source
 if [[ -n "$pause_marker" ]]; then
 	title_exterior_prepare_barrier_marker "$pause_marker" "$pause_gate" || exit 125
-	pause_marker_created=1
+	title_exterior_copy_barrier_marker_to_hook_ledger || exit 125
 	pause_marker_device_inode="$title_exterior_barrier_marker_inode"
 	pause_marker_owner="$title_exterior_barrier_marker_owner"
 	pause_marker_content="$title_exterior_barrier_marker_content"
-	title_exterior_acknowledge_barrier_marker
+	pause_marker_created=1
+	title_exterior_acknowledge_barrier_marker \
+		"$title_exterior_barrier_marker_hook_path" \
+		"$title_exterior_barrier_marker_hook_tmp" \
+		"$title_exterior_barrier_marker_hook_anchor" \
+		"$title_exterior_barrier_marker_hook_anchor_inode" \
+		"$title_exterior_barrier_marker_hook_nonce" \
+		"$title_exterior_barrier_marker_hook_inode" \
+		"$title_exterior_barrier_marker_hook_owner" \
+		"$title_exterior_barrier_marker_hook_content" || exit 125
 	while [[ -e "$pause_gate" || -L "$pause_gate" ]]; do
 		sleep 0.05
 	done
+	title_exterior_remove_barrier_marker "$pause_marker" || exit 125
+	title_exterior_cleanup_barrier_marker_authority || exit 125
+	pause_marker_created=0
+	pause_marker=""
 fi
 publish_move_count=0
 for target in "${transaction_targets[@]}"; do
@@ -3009,13 +5672,27 @@ for target in "${transaction_targets[@]}"; do
 		barrier_marker="$TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_MARKER"
 		barrier_gate="${TSURI_TITLE_EXTERIOR_PUBLISH_AFTER_CHECK_GATE:-}"
 		title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || exit 125
+		title_exterior_copy_barrier_marker_to_hook_ledger || exit 125
+		title_exterior_acknowledge_barrier_marker \
+			"$title_exterior_barrier_marker_hook_path" \
+			"$title_exterior_barrier_marker_hook_tmp" \
+			"$title_exterior_barrier_marker_hook_anchor" \
+			"$title_exterior_barrier_marker_hook_anchor_inode" \
+			"$title_exterior_barrier_marker_hook_nonce" \
+			"$title_exterior_barrier_marker_hook_inode" \
+			"$title_exterior_barrier_marker_hook_owner" \
+			"$title_exterior_barrier_marker_hook_content" || exit 125
 	fi
 	if ! stage_and_atomic_replace_locked "$transaction_root/stage/${target##*/}" "$target" "$barrier_gate"; then
+		title_exterior_cleanup_barrier_marker_authority || true
 		[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || true
 		echo "same-state publish refused at atomic replace boundary" >&2
 		exit 125
 	fi
-	[[ -z "$barrier_marker" ]] || title_exterior_remove_barrier_marker "$barrier_marker" || exit 125
+	if [[ -n "$barrier_marker" ]]; then
+		title_exterior_remove_barrier_marker "$barrier_marker" || exit 125
+		title_exterior_cleanup_barrier_marker_authority || exit 125
+	fi
 	publish_move_count=$((publish_move_count + 1))
 	if [[ "${TSURI_TITLE_EXTERIOR_FAIL_AFTER_PUBLISH_MOVES:-}" == "$publish_move_count" ]]; then
 		echo "injected same-state publish failure after move $publish_move_count" >&2

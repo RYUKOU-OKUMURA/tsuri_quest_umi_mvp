@@ -8,18 +8,60 @@ publish_lock_failed=0
 publish_tmp=""
 publish_barrier_marker=""
 publish_barrier_gate=""
+publish_cleanup_running=0
 
-early_cleanup_publish() {
-	local exit_status="${1:-$?}"
-	trap - EXIT HUP INT TERM
-	if [[ -n "$publish_tmp" && -e "$publish_tmp" && ! -L "$publish_tmp" ]]; then
-		unlink "$publish_tmp"
+cleanup_publish_resources() {
+	local cleanup_status=0
+	if [[ "$publish_cleanup_running" == "1" ]]; then
+		return 125
 	fi
-	exit "$exit_status"
+	publish_cleanup_running=1
+	if ! title_exterior_cleanup_barrier_marker_authority; then
+		cleanup_status=125
+		publish_lock_failed=1
+		echo "boot publish retained barrier authority for recovery" >&2
+	elif ! title_exterior_pending_supervisor_ledger_clear \
+		|| ! title_exterior_barrier_marker_ledgers_clear; then
+		cleanup_status=125
+		publish_lock_failed=1
+		echo "boot publish cleanup did not consume all authority ledgers" >&2
+	fi
+	if [[ -n "$publish_tmp" && -e "$publish_tmp" && ! -L "$publish_tmp" ]]; then
+		if [[ "$publish_lock_failed" == "1" ]]; then
+			echo "boot publish retained temporary output for recovery: $publish_tmp" >&2
+		elif ! unlink "$publish_tmp"; then
+			cleanup_status=125
+		fi
+	fi
+	publish_cleanup_running=0
+	return "$cleanup_status"
 }
-trap 'early_cleanup_publish 129' HUP
-trap 'early_cleanup_publish 130' INT
-trap 'early_cleanup_publish 143' TERM
+
+title_exterior_deliver_deferred_signal() {
+	local signal_status="$1"
+	trap - EXIT HUP INT TERM
+	if ! cleanup_publish_resources; then
+		signal_status=125
+	fi
+	exit "$signal_status"
+}
+
+handle_publish_signal() {
+	local signal_status="$1"
+	title_exterior_record_deferred_signal "$signal_status" || {
+		title_exterior_deliver_deferred_signal 125
+		return
+	}
+	if title_exterior_signal_delivery_is_deferred; then
+		return
+	fi
+	if ! title_exterior_drain_deferred_signal_if_ready; then
+		title_exterior_deliver_deferred_signal 125
+	fi
+}
+trap 'handle_publish_signal 129' HUP
+trap 'handle_publish_signal 130' INT
+trap 'handle_publish_signal 143' TERM
 
 assert_inherited_lock_owner() {
 	if [[ "$publish_lock_guarded" == "1" ]] && ! lock_matches_snapshot; then
@@ -100,25 +142,10 @@ elif [[ -n "${TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID:-}" || "${TSURI_TITLE
 	publish_lock_guarded=1
 fi
 publish_tmp="$(mktemp "$target_parent/.title_exterior_boot_publish.XXXXXX")"
-cleanup_publish() {
-	if [[ -n "$publish_barrier_marker" ]]; then
-		if title_exterior_remove_barrier_marker "$publish_barrier_marker"; then
-			publish_barrier_marker=""
-		else
-			publish_lock_failed=1
-			echo "boot publish retained barrier marker for recovery: $publish_barrier_marker" >&2
-		fi
-	fi
-	if [[ "$publish_lock_failed" != "1" && -e "$publish_tmp" ]]; then
-		unlink "$publish_tmp"
-	elif [[ "$publish_lock_failed" == "1" && -e "$publish_tmp" ]]; then
-		echo "boot publish retained temporary output for recovery: $publish_tmp" >&2
-	fi
-}
-trap cleanup_publish EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap cleanup_publish_resources EXIT
+trap 'handle_publish_signal 129' HUP
+trap 'handle_publish_signal 130' INT
+trap 'handle_publish_signal 143' TERM
 cp "$source_path" "$publish_tmp"
 assert_inherited_lock_owner || exit 125
 if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_MARKER:-}" ]]; then
@@ -134,6 +161,16 @@ if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_BEFORE_REPLACE_MARKER:-}" ]]; then
 	[[ "$marker_parent" == "$pause_root" && "$gate_parent" == "$pause_root" && "$(dirname "$marker")" == "$pause_root" && "$(dirname "$gate")" == "$pause_root" && "$marker_base" =~ ^[A-Za-z0-9._-]+$ && "$gate_base" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "boot publish pause marker/gate must be direct children of its owned fixture root" >&2; exit 125; }
 	[[ ! -e "$marker" && ! -L "$marker" && -f "$gate" && ! -L "$gate" ]] || { echo "boot publish pause files invalid" >&2; exit 125; }
 	title_exterior_prepare_barrier_marker "$marker" "$gate" || { publish_lock_failed=1; exit 125; }
+	title_exterior_copy_barrier_marker_to_hook_ledger || { publish_lock_failed=1; exit 125; }
+	title_exterior_acknowledge_barrier_marker \
+		"$title_exterior_barrier_marker_hook_path" \
+		"$title_exterior_barrier_marker_hook_tmp" \
+		"$title_exterior_barrier_marker_hook_anchor" \
+		"$title_exterior_barrier_marker_hook_anchor_inode" \
+		"$title_exterior_barrier_marker_hook_nonce" \
+		"$title_exterior_barrier_marker_hook_inode" \
+		"$title_exterior_barrier_marker_hook_owner" \
+		"$title_exterior_barrier_marker_hook_content" || { publish_lock_failed=1; exit 125; }
 	publish_barrier_marker="$marker"
 	publish_barrier_gate="$gate"
 	title_exterior_wait_barrier_gate "$marker" "$gate" || { publish_lock_failed=1; exit 125; }
@@ -145,6 +182,16 @@ if [[ -n "${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER:-}" ]]; t
 	barrier_marker="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_MARKER}"
 	barrier_gate="${TSURI_TITLE_EXTERIOR_BOOT_PUBLISH_AFTER_FINAL_CHECK_GATE:-}"
 	title_exterior_prepare_barrier_marker "$barrier_marker" "$barrier_gate" || { publish_lock_failed=1; echo "boot publish final-check barrier could not be created" >&2; exit 125; }
+	title_exterior_copy_barrier_marker_to_hook_ledger || { publish_lock_failed=1; exit 125; }
+	title_exterior_acknowledge_barrier_marker \
+		"$title_exterior_barrier_marker_hook_path" \
+		"$title_exterior_barrier_marker_hook_tmp" \
+		"$title_exterior_barrier_marker_hook_anchor" \
+		"$title_exterior_barrier_marker_hook_anchor_inode" \
+		"$title_exterior_barrier_marker_hook_nonce" \
+		"$title_exterior_barrier_marker_hook_inode" \
+		"$title_exterior_barrier_marker_hook_owner" \
+		"$title_exterior_barrier_marker_hook_content" || { publish_lock_failed=1; exit 125; }
 	publish_barrier_marker="$barrier_marker"
 	publish_barrier_gate="$barrier_gate"
 fi
@@ -163,17 +210,19 @@ if [[ -n "$publish_barrier_gate" ]]; then
 fi
 	if ! python3 "$atomic_helper" "${atomic_args[@]}"; then
 		publish_lock_failed=1
-		if [[ -n "$publish_barrier_marker" ]]; then
-			if title_exterior_remove_barrier_marker "$publish_barrier_marker"; then
-				publish_barrier_marker=""
-			fi
-		fi
+		title_exterior_cleanup_barrier_marker_authority || true
 	echo "boot publish refused at atomic replace boundary" >&2
 	exit 125
 fi
 if [[ -n "$publish_barrier_marker" ]]; then
-	title_exterior_remove_barrier_marker "$publish_barrier_marker" || { publish_lock_failed=1; exit 125; }
+	title_exterior_cleanup_barrier_marker_authority || { publish_lock_failed=1; exit 125; }
 	publish_barrier_marker=""
+fi
+if ! title_exterior_pending_supervisor_ledger_clear \
+	|| ! title_exterior_barrier_marker_ledgers_clear; then
+	publish_lock_failed=1
+	echo "boot publish refused success with unconsumed durable authority" >&2
+	exit 125
 fi
 publish_tmp=""
 trap - EXIT

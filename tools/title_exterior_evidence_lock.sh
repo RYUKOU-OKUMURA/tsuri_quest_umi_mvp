@@ -23,6 +23,14 @@ TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_PID=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_INODE=""
 TITLE_EXTERIOR_EVIDENCE_LOCK_SNAPSHOT_TOKEN_INODE=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE=""
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_CONSUMED=0
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_STATE="pending"
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_RESULT=125
+TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_ACKNOWLEDGED=0
+TITLE_EXTERIOR_EVIDENCE_LOCK_SUPERVISOR_PUBLICATION_DEPTH=0
 TITLE_EXTERIOR_EVIDENCE_LOCK_HELPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 title_exterior_is_owned_fixture_root() {
@@ -55,7 +63,7 @@ title_exterior_is_owned_fixture_worktree() {
 
 title_exterior_create_durable_anchor_into() {
 	local destination="$1" anchor="$2" record="$3" root_path="${4:-}" root_reservation="${5:-}" root_destination="${6:-}" uid supervisor_pid ready_path ack_path ack_nonce ack_inode parent_inode
-	local ready_inode verified_anchor_inode supervisor_status wait_try root_binding=""
+	local ready_inode verified_anchor_inode supervisor_status wait_try root_binding="" supervisor_previous_identity=""
 	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
 	[[ -n "$anchor" && ! -e "$anchor" && ! -L "$anchor" ]] || return 125
 	uid="$(id -u)" || return 125
@@ -70,6 +78,7 @@ title_exterior_create_durable_anchor_into() {
 	# exposes READY through a caller-selected O_EXCL sidecar and receives only a
 	# wake signal.  The caller-created nonce sidecar is the actual capability;
 	# raw SIGUSR1 from another process can never complete this transaction.
+	title_exterior_begin_supervisor_publication || return 125
 	python3 - "$anchor" "$record" "$uid" "$$" "$ready_path" "$ack_path" "$root_path" "$root_reservation" 3< <(printf '%s\n' "$ack_nonce") <<'PY' &
 import errno
 import os
@@ -80,6 +89,15 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+try:
+    os.setsid()
+except OSError:
+    raise SystemExit(125)
+supervisor_session_pid = os.getpid()
+if (os.getpgrp() != supervisor_session_pid
+        or os.getsid(0) != supervisor_session_pid):
+    raise SystemExit(125)
 
 anchor_path = Path(sys.argv[1])
 expected = sys.argv[2]
@@ -222,6 +240,7 @@ def wait_gate(env_name):
     while True:
         if aborted:
             raise SystemExit(125)
+        assert_original_parent()
         try:
             os.stat(gate.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -271,16 +290,26 @@ def cleanup_partial():
     os.fsync(parent_fd)
     return True
 
-def process_start(pid):
+def process_identity(pid):
     try:
         value = subprocess.check_output(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
+            ["ps", "-o", "pid=,lstart=,ppid=,pgid=,sess=,state=,command=", "-p", str(pid)],
             text=True,
             stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
-        return ""
-    return " ".join(value.split())
+        return None
+    fields = value.strip().split(None, 10)
+    if len(fields) != 11:
+        return None
+    observed_pid = int(fields[0]) if fields[0].isdigit() else 0
+    start = " ".join(fields[1:6])
+    ppid, pgid, sid = fields[6:9]
+    state, command = fields[9:11]
+    if (observed_pid != pid or not ppid.isdigit() or not pgid.isdigit() or not sid.isdigit()
+            or not start or not command or state.startswith("Z")):
+        return None
+    return (observed_pid, start, int(ppid), int(pgid), int(sid), command)
 
 def reopen_parent_chain(path):
     if not path.is_absolute():
@@ -305,7 +334,16 @@ def reopen_parent_chain(path):
             os.close(current_fd)
         raise
 
-caller_start = process_start(caller_pid)
+caller_identity = process_identity(caller_pid)
+if caller_identity is None:
+    raise SystemExit(125)
+
+def original_parent_alive():
+    return process_identity(caller_pid) == caller_identity
+
+def assert_original_parent():
+    if not original_parent_alive():
+        raise SystemExit(125)
 
 def verify_transfer_boundary():
     """Rebind the final ownership transfer to the original parent generation.
@@ -315,16 +353,14 @@ def verify_transfer_boundary():
     caller is checked again immediately before the TRANSFERRED write; a
     mismatch fails closed and leaves the held-FD cleanup path in control.
     """
-    if os.getppid() != caller_pid or not caller_start or process_start(caller_pid) != caller_start:
-        raise SystemExit(125)
+    assert_original_parent()
     probe_fd, chain = reopen_parent_chain(anchor_path.parent)
     try:
         if chain != parent_chain or identity(os.fstat(probe_fd)) != parent_identity:
             raise SystemExit(125)
     finally:
         os.close(probe_fd)
-    if os.getppid() != caller_pid or not caller_start or process_start(caller_pid) != caller_start:
-        raise SystemExit(125)
+    assert_original_parent()
 
 def transfer_root_ownership():
     global transferred
@@ -348,6 +384,80 @@ def transfer_root_ownership():
         f"{parent_identity[0]}:{parent_identity[1]}"
     )
     transferred = True
+
+def decoded_wait_status(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 125
+
+def terminate_and_reap_pre_ack_worker(worker_pid):
+    """Consume the supervisor's direct-child wait exactly once."""
+    waited_pid, reaped_status = os.waitpid(worker_pid, os.WNOHANG)
+    if waited_pid == worker_pid:
+        return decoded_wait_status(reaped_status)
+    reaped_status = None
+    try:
+        os.kill(worker_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        waited_pid, status = os.waitpid(worker_pid, os.WNOHANG)
+        if waited_pid == worker_pid:
+            reaped_status = status
+            break
+        time.sleep(0.02)
+    if reaped_status is None:
+        try:
+            os.kill(worker_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        waited_pid, reaped_status = os.waitpid(worker_pid, 0)
+        if waited_pid != worker_pid:
+            raise SystemExit(125)
+    return decoded_wait_status(reaped_status)
+
+def supervise_pre_ack_worker(worker_pid):
+    """Monitor the original shell identity until the worker is reaped.
+
+    The ACK signal is only forwarded while the original PID/start/ppid/pgid/
+    session/command tuple is still live.  Before that forwarding, parent loss,
+    identity replacement, abort, or timeout terminates and reaps the worker.
+    """
+    ack_forwarded = False
+    deadline = time.monotonic() + 300.0
+    while time.monotonic() < deadline:
+        waited_pid, status = os.waitpid(worker_pid, os.WNOHANG)
+        if waited_pid == worker_pid:
+            return decoded_wait_status(status)
+        if aborted or not original_parent_alive():
+            if not ack_forwarded:
+                terminate_and_reap_pre_ack_worker(worker_pid)
+                return 125
+            terminate_and_reap_pre_ack_worker(worker_pid)
+            return 125
+        if acknowledged and not ack_forwarded:
+            if not original_parent_alive():
+                terminate_and_reap_pre_ack_worker(worker_pid)
+                return 125
+            try:
+                os.kill(worker_pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                terminate_and_reap_pre_ack_worker(worker_pid)
+                return 125
+            ack_forwarded = True
+        time.sleep(0.02)
+    terminate_and_reap_pre_ack_worker(worker_pid)
+    return 125
+
+supervised_worker_pid = os.fork()
+if supervised_worker_pid != 0:
+    raise SystemExit(supervise_pre_ack_worker(supervised_worker_pid))
+worker_supervisor_pid = os.getppid()
+acknowledged = False
+aborted = False
 
 try:
     parent_fd, parent_chain = reopen_parent_chain(anchor_path.parent)
@@ -421,9 +531,11 @@ try:
     if root_enabled:
         ack_payload += f"\t{root_identity[0]}:{root_identity[1]}"
     while True:
-        if os.getppid() != caller_pid or aborted:
+        if os.getppid() != worker_supervisor_pid or aborted:
             raise SystemExit(125)
+        assert_original_parent()
         if acknowledged:
+            assert_original_parent()
             if not exact_regular(anchor_fd, anchor_path.name, anchor_identity, anchor_content):
                 raise SystemExit(125)
             if root_enabled:
@@ -482,16 +594,40 @@ finally:
                 pass
 PY
 	supervisor_pid=$!
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID="$supervisor_pid"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE="pid"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_CONSUMED=0
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_STATE="pending"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_RESULT=125
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_ACKNOWLEDGED=0
 	supervisor_identity=""
 	for wait_try in $(seq 1 50); do
 		if title_exterior_capture_process_identity_into supervisor_identity "$supervisor_pid"; then
-			break
+			if [[ "$supervisor_identity" == "$supervisor_previous_identity" ]]; then
+				break
+			fi
+			supervisor_previous_identity="$supervisor_identity"
 		fi
 		sleep 0.01
 	done
-	if [[ "$supervisor_identity" != "$supervisor_pid|"* ]]; then
+	if [[ "$supervisor_identity" != "$supervisor_pid|"* \
+		|| "$supervisor_identity" != "$supervisor_previous_identity" ]] \
+		|| ! title_exterior_parse_expected_process_identity "$supervisor_pid" "$supervisor_identity" \
+		|| [[ "$TITLE_EXTERIOR_EXPECTED_PPID" != "$$" \
+			|| "$TITLE_EXTERIOR_EXPECTED_PGID" != "$supervisor_pid" \
+			|| "$TITLE_EXTERIOR_EXPECTED_SID" != "$supervisor_pid" ]]; then
+		title_exterior_finish_supervisor_publication || return 125
+		title_exterior_cleanup_pending_supervisor_authority || return 125
+		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
 	fi
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY="$supervisor_identity"
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE="complete"
+	title_exterior_finish_supervisor_publication || {
+		title_exterior_cleanup_pending_supervisor_authority || true
+		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
+		return 125
+	}
 	ready_inode=""
 	for wait_try in $(seq 1 250); do
 		if [[ -e "$ready_path" || -L "$ready_path" ]]; then
@@ -581,7 +717,11 @@ PY
 		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
 	}
-	[[ "$verified_anchor_inode" =~ ^[0-9]+:[0-9]+$ ]] || return 125
+	if [[ ! "$verified_anchor_inode" =~ ^[0-9]+:[0-9]+$ ]]; then
+		title_exterior_cleanup_pending_supervisor_authority || true
+		title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
+		return 125
+	fi
 	printf -v "$destination" '%s' "$verified_anchor_inode"
 	local ack_gate="${TSURI_TITLE_EXTERIOR_ACK_BEFORE_CREATE_GATE:-}"
 	if [[ -n "$ack_gate" ]]; then
@@ -592,9 +732,16 @@ PY
 			return 125
 		fi
 		printf '%s\n' "$supervisor_pid" >"$ack_gate"
-		while [[ -e "$ack_gate" || -L "$ack_gate" ]]; do
+		for wait_try in $(seq 1 30000); do
+			[[ -e "$ack_gate" || -L "$ack_gate" ]] || break
+			title_exterior_process_identity_matches "$supervisor_pid" "$supervisor_identity" || break
 			sleep 0.01
 		done
+		if [[ -e "$ack_gate" || -L "$ack_gate" ]]; then
+			title_exterior_cleanup_pending_supervisor_authority || true
+			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
+			return 125
+		fi
 	fi
 	title_exterior_create_ack_sidecar_into ack_inode "$ack_path" "$ack_nonce" "$verified_anchor_inode" "$root_binding" || {
 		title_exterior_signal_owned "$supervisor_pid" "$supervisor_identity" TERM || true
@@ -609,9 +756,11 @@ PY
 			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
 	}
+	TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_ACKNOWLEDGED=1
 	title_exterior_wait_bounded "$supervisor_pid" "$supervisor_identity"
 	supervisor_status="$TITLE_EXTERIOR_WAIT_STATUS"
-	if [[ "$supervisor_status" != "0" ]]; then
+	if [[ "$supervisor_status" != "0" ]] || ! title_exterior_pending_supervisor_ledger_clear; then
+			title_exterior_cleanup_pending_supervisor_authority || true
 			title_exterior_remove_ack_sidecar "$ack_path" "$ack_inode" "$ack_nonce" "$verified_anchor_inode" "$root_binding" || true
 			title_exterior_cleanup_durable_anchor_on_failure "$anchor" "$record" || true
 		return 125
@@ -684,50 +833,57 @@ TITLE_EXTERIOR_PROCESS_CLASS=""
 title_exterior_capture_process_identity_into() {
 	local destination="$1" pid="$2" output
 	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
-	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
-	output="$(ps -o ppid= -o lstart= -p "$pid" 2>/dev/null | awk '{$1=$1; print}')" || return 125
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 125
+	output="$(ps -o pid=,lstart=,ppid=,pgid=,sess=,state=,command= -p "$pid" 2>/dev/null | awk '
+		NF >= 10 {
+			pid=$1; start=$2 " " $3 " " $4 " " $5 " " $6
+			ppid=$7; pgid=$8; sid=$9; state=$10; command=""
+			for (index=11; index<=NF; index++) command=command (command ? " " : "") $index
+			if (state !~ /^Z/) print pid "|" start "|" ppid "|" pgid "|" sid "|" command
+			exit
+		}')" || return 125
 	[[ -n "$output" && "$output" != *$'\n'* ]] || return 125
-	[[ "$output" =~ ^[0-9]+[[:space:]][^[:space:]].*$ ]] || return 125
-	printf -v "$destination" '%s|%s' "$pid" "$output"
+	[[ "$output" =~ ^[1-9][0-9]*\|[^|]+\|[1-9][0-9]*\|[1-9][0-9]*\|[1-9][0-9]*\|.+$ ]] || return 125
+	printf -v "$destination" '%s' "$output"
 }
 
 title_exterior_parse_expected_process_identity() {
 	local pid="$1" expected="$2"
-	[[ "$expected" =~ ^([0-9]+)\|([0-9]+)[[:space:]]([^[:space:]].*)$ ]] || return 1
+	[[ "$expected" =~ ^([1-9][0-9]*)\|([^|]+)\|([1-9][0-9]*)\|([1-9][0-9]*)\|([1-9][0-9]*)\|(.+)$ ]] || return 1
 	[[ "${BASH_REMATCH[1]}" == "$pid" ]] || return 1
-	TITLE_EXTERIOR_EXPECTED_PPID="${BASH_REMATCH[2]}"
-	TITLE_EXTERIOR_EXPECTED_START="${BASH_REMATCH[3]}"
+	TITLE_EXTERIOR_EXPECTED_START="${BASH_REMATCH[2]}"
+	TITLE_EXTERIOR_EXPECTED_PPID="${BASH_REMATCH[3]}"
+	TITLE_EXTERIOR_EXPECTED_PGID="${BASH_REMATCH[4]}"
+	TITLE_EXTERIOR_EXPECTED_SID="${BASH_REMATCH[5]}"
+	TITLE_EXTERIOR_EXPECTED_COMMAND="${BASH_REMATCH[6]}"
 }
 
 title_exterior_capture_process_snapshot_into() {
 	local destination="$1" pid="$2" output
 	[[ "$destination" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 125
-	[[ "$pid" =~ ^[0-9]+$ ]] || return 125
-	output="$(ps -o pid= -o stat= -o ppid= -o lstart= -p "$pid" 2>/dev/null | awk '
-		NF {
-			pid=$1
-			state=$2
-			ppid=$3
-			$1=""
-			$2=""
-			$3=""
-			sub(/^[[:space:]]+/, "", $0)
-			gsub(/[[:space:]]+/, " ", $0)
-			print pid "|" state "|" ppid " " $0
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 125
+	output="$(ps -o pid=,lstart=,ppid=,pgid=,sess=,state=,command= -p "$pid" 2>/dev/null | awk '
+		NF >= 10 {
+			pid=$1; start=$2 " " $3 " " $4 " " $5 " " $6
+			ppid=$7; pgid=$8; sid=$9; state=$10; command=""
+			for (index=11; index<=NF; index++) command=command (command ? " " : "") $index
+			print pid "|" state "|" start "|" ppid "|" pgid "|" sid "|" command
 			exit
-		}
-	')" || return 125
+		}')" || return 125
 	[[ -n "$output" && "$output" != *$'\n'* ]] || return 125
 	printf -v "$destination" '%s' "$output"
 }
 
 title_exterior_parse_process_snapshot() {
 	local snapshot="$1"
-	[[ "$snapshot" =~ ^([0-9]+)\|([^|[:space:]]+)\|([0-9]+)[[:space:]]([^[:space:]].*)$ ]] || return 1
+	[[ "$snapshot" =~ ^([1-9][0-9]*)\|([^|[:space:]]+)\|([^|]+)\|([1-9][0-9]*)\|([1-9][0-9]*)\|([1-9][0-9]*)\|(.+)$ ]] || return 1
 	TITLE_EXTERIOR_OBSERVED_PID="${BASH_REMATCH[1]}"
 	TITLE_EXTERIOR_OBSERVED_STATE="${BASH_REMATCH[2]}"
-	TITLE_EXTERIOR_OBSERVED_PPID="${BASH_REMATCH[3]}"
-	TITLE_EXTERIOR_OBSERVED_START="${BASH_REMATCH[4]}"
+	TITLE_EXTERIOR_OBSERVED_START="${BASH_REMATCH[3]}"
+	TITLE_EXTERIOR_OBSERVED_PPID="${BASH_REMATCH[4]}"
+	TITLE_EXTERIOR_OBSERVED_PGID="${BASH_REMATCH[5]}"
+	TITLE_EXTERIOR_OBSERVED_SID="${BASH_REMATCH[6]}"
+	TITLE_EXTERIOR_OBSERVED_COMMAND="${BASH_REMATCH[7]}"
 }
 
 title_exterior_process_identity_matches() {
@@ -755,7 +911,10 @@ title_exterior_classify_process() {
 		fi
 		if [[ "$TITLE_EXTERIOR_OBSERVED_PID" != "$pid" \
 			|| "$TITLE_EXTERIOR_OBSERVED_PPID" != "$TITLE_EXTERIOR_EXPECTED_PPID" \
-			|| "$TITLE_EXTERIOR_OBSERVED_START" != "$TITLE_EXTERIOR_EXPECTED_START" ]]; then
+			|| "$TITLE_EXTERIOR_OBSERVED_PGID" != "$TITLE_EXTERIOR_EXPECTED_PGID" \
+			|| "$TITLE_EXTERIOR_OBSERVED_SID" != "$TITLE_EXTERIOR_EXPECTED_SID" \
+			|| "$TITLE_EXTERIOR_OBSERVED_START" != "$TITLE_EXTERIOR_EXPECTED_START" \
+			|| "$TITLE_EXTERIOR_OBSERVED_COMMAND" != "$TITLE_EXTERIOR_EXPECTED_COMMAND" ]]; then
 			TITLE_EXTERIOR_PROCESS_CLASS="mismatch"
 			return 0
 		fi
@@ -777,6 +936,64 @@ title_exterior_signal_owned() {
 	kill "-$signal_name" "$pid" 2>/dev/null
 }
 
+title_exterior_finalize_waited_child() {
+	local pid="$1" expected="$2"
+	if [[ "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID:-}" == "$pid" ]]; then
+		[[ -z "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY:-}" \
+			|| "$expected" == "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY" ]] || return 125
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID=""
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY=""
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE=""
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_ACKNOWLEDGED=0
+	fi
+}
+
+title_exterior_wait_direct_child_once() {
+	local pid="$1" expected="${2:-}" wait_status retry_interrupted=0
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 125
+	if [[ "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID:-}" == "$pid" ]]; then
+		[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_CONSUMED" == "0" ]] || return 125
+		[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_STATE" == "pending" \
+			|| "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_STATE" == "in_progress" ]] || return 125
+		[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE" == "pid" \
+			|| "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE" == "complete" ]] || return 125
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_STATE="in_progress"
+	fi
+	while :; do
+		if wait "$pid" 2>/dev/null; then
+			wait_status=0
+		else
+			wait_status=$?
+		fi
+		retry_interrupted=0
+		case "$wait_status" in
+			129|130|143)
+				if [[ "$title_exterior_barrier_marker_deferred_signal_status" == "$wait_status" ]] \
+					&& kill -0 "$pid" 2>/dev/null; then
+					if [[ -n "$expected" ]]; then
+						title_exterior_classify_process "$pid" "$expected"
+						[[ "$TITLE_EXTERIOR_PROCESS_CLASS" == "live" \
+							|| "$TITLE_EXTERIOR_PROCESS_CLASS" == "zombie" ]] || return 125
+					else
+						[[ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$$" ]] || return 125
+					fi
+					retry_interrupted=1
+				fi
+				;;
+		esac
+		[[ "$retry_interrupted" == "1" ]] || break
+	done
+	[[ "$wait_status" != "127" ]] || return 125
+	if [[ "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID:-}" == "$pid" ]]; then
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_STATE="completed"
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_RESULT="$wait_status"
+		TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_CONSUMED=1
+	fi
+	TITLE_EXTERIOR_WAIT_STATUS="$wait_status"
+	title_exterior_finalize_waited_child "$pid" "$expected" || return 125
+	title_exterior_drain_deferred_signal_if_ready
+}
+
 title_exterior_wait_bounded() {
 	local pid="$1" expected="$2" wait_try
 	TITLE_EXTERIOR_WAIT_STATUS=125
@@ -785,11 +1002,7 @@ title_exterior_wait_bounded() {
 		title_exterior_classify_process "$pid" "$expected"
 		case "$TITLE_EXTERIOR_PROCESS_CLASS" in
 			gone|zombie)
-				if wait "$pid" 2>/dev/null; then
-					TITLE_EXTERIOR_WAIT_STATUS=0
-				else
-					TITLE_EXTERIOR_WAIT_STATUS=$?
-				fi
+				title_exterior_wait_direct_child_once "$pid" "$expected" || return 125
 				return 0
 				;;
 			mismatch) return 0 ;;
@@ -805,11 +1018,7 @@ title_exterior_wait_bounded() {
 		title_exterior_classify_process "$pid" "$expected"
 		case "$TITLE_EXTERIOR_PROCESS_CLASS" in
 			gone|zombie)
-				if wait "$pid" 2>/dev/null; then
-					TITLE_EXTERIOR_WAIT_STATUS=0
-				else
-					TITLE_EXTERIOR_WAIT_STATUS=$?
-				fi
+				title_exterior_wait_direct_child_once "$pid" "$expected" || return 125
 				return 0
 				;;
 			mismatch) return 0 ;;
@@ -825,11 +1034,7 @@ title_exterior_wait_bounded() {
 		title_exterior_classify_process "$pid" "$expected"
 		case "$TITLE_EXTERIOR_PROCESS_CLASS" in
 			gone|zombie)
-				if wait "$pid" 2>/dev/null; then
-					TITLE_EXTERIOR_WAIT_STATUS=0
-				else
-					TITLE_EXTERIOR_WAIT_STATUS=$?
-				fi
+				title_exterior_wait_direct_child_once "$pid" "$expected" || return 125
 				return 0
 				;;
 			mismatch) return 0 ;;
@@ -837,6 +1042,85 @@ title_exterior_wait_bounded() {
 		esac
 		sleep 0.01
 	done
+}
+
+title_exterior_reap_direct_child_capability() {
+	local pid="$1" parent state wait_try
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 125
+	if [[ "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID:-}" == "$pid" ]]; then
+		[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE" == "pid" \
+			&& -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY" \
+			&& "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_CONSUMED" == "0" \
+			&& "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_STATE" == "pending" ]] || return 125
+	fi
+	if kill -0 "$pid" 2>/dev/null; then
+		parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+		state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')"
+		[[ "$parent" == "$$" && -n "$state" ]] || return 125
+		if [[ "$state" != Z* ]]; then
+			kill -TERM "$pid" 2>/dev/null || return 125
+		fi
+		for wait_try in $(seq 1 100); do
+			if ! kill -0 "$pid" 2>/dev/null; then
+				break
+			fi
+			parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+			state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')"
+			[[ "$parent" == "$$" && -n "$state" ]] || return 125
+			[[ "$state" != Z* ]] || break
+			sleep 0.01
+		done
+		if kill -0 "$pid" 2>/dev/null; then
+			parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+			state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')"
+			[[ "$parent" == "$$" && -n "$state" ]] || return 125
+			if [[ "$state" != Z* ]]; then
+				kill -KILL "$pid" 2>/dev/null || return 125
+				for wait_try in $(seq 1 100); do
+					if ! kill -0 "$pid" 2>/dev/null; then
+						break
+					fi
+					state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')"
+					[[ -n "$state" ]] || break
+					[[ "$state" != Z* ]] || break
+					sleep 0.01
+				done
+			fi
+		fi
+	fi
+	if kill -0 "$pid" 2>/dev/null; then
+		state="$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')"
+		[[ "$state" == Z* ]] || return 125
+	fi
+	title_exterior_wait_direct_child_once "$pid" ""
+}
+
+title_exterior_pending_supervisor_ledger_clear() {
+	[[ -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID" \
+		&& -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY" \
+		&& -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE" ]]
+}
+
+title_exterior_cleanup_pending_supervisor_authority() {
+	local pid="$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_PID"
+	[[ -n "$pid" ]] || {
+		title_exterior_pending_supervisor_ledger_clear
+		return $?
+	}
+	case "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_STATE" in
+		pid)
+			[[ -z "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY" ]] || return 125
+			title_exterior_reap_direct_child_capability "$pid" || return 125
+			;;
+		complete)
+			[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY" == "$pid|"* ]] || return 125
+			title_exterior_signal_owned "$pid" "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY" TERM || true
+			title_exterior_wait_bounded "$pid" "$TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_IDENTITY"
+			[[ "$TITLE_EXTERIOR_WAIT_STATUS" != "125" ]] || return 125
+			;;
+		*) return 125 ;;
+	esac
+	title_exterior_pending_supervisor_ledger_clear
 }
 
 title_exterior_create_ack_sidecar_into() {
@@ -1049,19 +1333,180 @@ title_exterior_barrier_marker_anchor_inode=""
 title_exterior_barrier_marker_nonce=""
 title_exterior_barrier_marker_retired=0
 title_exterior_barrier_marker_keep=0
+title_exterior_barrier_marker_hook_owned=0
+title_exterior_barrier_marker_hook_path=""
+title_exterior_barrier_marker_hook_tmp=""
+title_exterior_barrier_marker_hook_anchor=""
+title_exterior_barrier_marker_hook_anchor_inode=""
+title_exterior_barrier_marker_hook_nonce=""
+title_exterior_barrier_marker_hook_inode=""
+title_exterior_barrier_marker_hook_owner=""
+title_exterior_barrier_marker_hook_content=""
+title_exterior_barrier_marker_generic_clear_depth=0
+title_exterior_barrier_marker_hook_clear_depth=0
+title_exterior_barrier_marker_generic_cleanup_deferred=0
+title_exterior_barrier_marker_hook_cleanup_deferred=0
+title_exterior_barrier_marker_cleanup_draining=0
+title_exterior_barrier_marker_deferred_signal_status=""
+title_exterior_barrier_marker_signal_draining=0
+
+title_exterior_begin_supervisor_publication() {
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SUPERVISOR_PUBLICATION_DEPTH=$((TITLE_EXTERIOR_EVIDENCE_LOCK_SUPERVISOR_PUBLICATION_DEPTH + 1))
+}
+
+title_exterior_finish_supervisor_publication() {
+	[[ "$TITLE_EXTERIOR_EVIDENCE_LOCK_SUPERVISOR_PUBLICATION_DEPTH" -gt 0 ]] || return 125
+	TITLE_EXTERIOR_EVIDENCE_LOCK_SUPERVISOR_PUBLICATION_DEPTH=$((TITLE_EXTERIOR_EVIDENCE_LOCK_SUPERVISOR_PUBLICATION_DEPTH - 1))
+	title_exterior_drain_deferred_signal_if_ready
+}
+
+title_exterior_record_deferred_signal() {
+	local signal_status="$1"
+	[[ "$signal_status" =~ ^[0-9]+$ && "$signal_status" -gt 0 ]] || return 125
+	if [[ -z "$title_exterior_barrier_marker_deferred_signal_status" ]]; then
+		title_exterior_barrier_marker_deferred_signal_status="$signal_status"
+	fi
+}
+
+title_exterior_signal_delivery_is_deferred() {
+	[[ "$title_exterior_barrier_marker_generic_clear_depth" != "0" \
+		|| "$title_exterior_barrier_marker_hook_clear_depth" != "0" \
+		|| "$title_exterior_barrier_marker_cleanup_draining" != "0" \
+		|| "$title_exterior_barrier_marker_signal_draining" != "0" \
+		|| "${TITLE_EXTERIOR_EVIDENCE_LOCK_PENDING_SUPERVISOR_WAIT_STATE:-pending}" == "in_progress" \
+		|| "${active_stage_wait_state:-pending}" == "in_progress" \
+		|| "$TITLE_EXTERIOR_EVIDENCE_LOCK_SUPERVISOR_PUBLICATION_DEPTH" != "0" ]]
+}
+
+title_exterior_drain_deferred_signal_if_ready() {
+	local signal_status cleanup_status=0
+	[[ -n "$title_exterior_barrier_marker_deferred_signal_status" ]] || return 0
+	title_exterior_signal_delivery_is_deferred && return 0
+	[[ "$(type -t title_exterior_deliver_deferred_signal 2>/dev/null || true)" == "function" ]] || return 0
+	if [[ "$(type -t title_exterior_deferred_signal_delivery_permitted 2>/dev/null || true)" == "function" ]] \
+		&& ! title_exterior_deferred_signal_delivery_permitted; then
+		return 0
+	fi
+	title_exterior_barrier_marker_signal_draining=1
+	title_exterior_cleanup_pending_supervisor_authority || cleanup_status=125
+	if [[ "$cleanup_status" == "0" ]]; then
+		title_exterior_cleanup_barrier_marker_authority || cleanup_status=125
+	fi
+	if [[ "$cleanup_status" == "0" ]]; then
+		title_exterior_pending_supervisor_ledger_clear || cleanup_status=125
+		title_exterior_barrier_marker_ledgers_clear || cleanup_status=125
+	fi
+	signal_status="$title_exterior_barrier_marker_deferred_signal_status"
+	title_exterior_barrier_marker_signal_draining=0
+	[[ "$cleanup_status" == "0" ]] || return 125
+	title_exterior_barrier_marker_deferred_signal_status=""
+	title_exterior_deliver_deferred_signal "$signal_status"
+}
+
+title_exterior_begin_barrier_marker_clear() {
+	local kind="$1"
+	case "$kind" in
+		generic) title_exterior_barrier_marker_generic_clear_depth=$((title_exterior_barrier_marker_generic_clear_depth + 1)) ;;
+		hook) title_exterior_barrier_marker_hook_clear_depth=$((title_exterior_barrier_marker_hook_clear_depth + 1)) ;;
+		*) return 125 ;;
+	esac
+}
+
+title_exterior_finish_barrier_marker_clear() {
+	local kind="$1"
+	case "$kind" in
+		generic)
+			[[ "$title_exterior_barrier_marker_generic_clear_depth" -gt 0 ]] || return 125
+			title_exterior_barrier_marker_generic_clear_depth=$((title_exterior_barrier_marker_generic_clear_depth - 1))
+			;;
+		hook)
+			[[ "$title_exterior_barrier_marker_hook_clear_depth" -gt 0 ]] || return 125
+			title_exterior_barrier_marker_hook_clear_depth=$((title_exterior_barrier_marker_hook_clear_depth - 1))
+			;;
+		*) return 125 ;;
+	esac
+	if [[ "$title_exterior_barrier_marker_generic_clear_depth" == "0" \
+		&& "$title_exterior_barrier_marker_hook_clear_depth" == "0" \
+		&& "$title_exterior_barrier_marker_cleanup_draining" == "0" \
+		&& ( "$title_exterior_barrier_marker_generic_cleanup_deferred" == "1" \
+			|| "$title_exterior_barrier_marker_hook_cleanup_deferred" == "1" ) ]]; then
+		local deferred_rc=0
+		title_exterior_barrier_marker_cleanup_draining=1
+		title_exterior_barrier_marker_generic_cleanup_deferred=0
+		title_exterior_barrier_marker_hook_cleanup_deferred=0
+		title_exterior_cleanup_barrier_marker_authority || deferred_rc=$?
+		title_exterior_barrier_marker_cleanup_draining=0
+		if [[ "$deferred_rc" != "0" ]]; then
+			title_exterior_barrier_marker_generic_cleanup_deferred=1
+			title_exterior_barrier_marker_hook_cleanup_deferred=1
+			return 125
+		fi
+	fi
+	title_exterior_drain_deferred_signal_if_ready
+}
 
 title_exterior_clear_barrier_marker_ledger() {
-	title_exterior_barrier_marker_pending=0
-	title_exterior_barrier_marker_path=""
-	title_exterior_barrier_marker_tmp=""
-	title_exterior_barrier_marker_anchor=""
-	title_exterior_barrier_marker_anchor_inode=""
-	title_exterior_barrier_marker_nonce=""
-	title_exterior_barrier_marker_retired=0
-	title_exterior_barrier_marker_keep=0
-	title_exterior_barrier_marker_inode=""
-	title_exterior_barrier_marker_owner=""
-	title_exterior_barrier_marker_content=""
+	local outer=0
+	[[ "$title_exterior_barrier_marker_generic_clear_depth" == "0" ]] && outer=1
+	title_exterior_begin_barrier_marker_clear generic || return 125
+	if [[ "$outer" == "1" ]]; then
+		title_exterior_barrier_marker_pending=0
+		title_exterior_barrier_marker_path=""
+		title_exterior_barrier_marker_tmp=""
+		title_exterior_barrier_marker_anchor=""
+		title_exterior_barrier_marker_anchor_inode=""
+		title_exterior_barrier_marker_nonce=""
+		title_exterior_barrier_marker_retired=0
+		title_exterior_barrier_marker_keep=0
+		title_exterior_barrier_marker_inode=""
+		title_exterior_barrier_marker_owner=""
+		title_exterior_barrier_marker_content=""
+	fi
+	title_exterior_finish_barrier_marker_clear generic || return 125
+}
+
+title_exterior_clear_barrier_marker_hook_ledger() {
+	local outer=0
+	[[ "$title_exterior_barrier_marker_hook_clear_depth" == "0" ]] && outer=1
+	title_exterior_begin_barrier_marker_clear hook || return 125
+	if [[ "$outer" == "1" ]]; then
+		title_exterior_barrier_marker_hook_owned=0
+		title_exterior_barrier_marker_hook_path=""
+		title_exterior_barrier_marker_hook_tmp=""
+		title_exterior_barrier_marker_hook_anchor=""
+		title_exterior_barrier_marker_hook_anchor_inode=""
+		title_exterior_barrier_marker_hook_nonce=""
+		title_exterior_barrier_marker_hook_inode=""
+		title_exterior_barrier_marker_hook_owner=""
+		title_exterior_barrier_marker_hook_content=""
+	fi
+	title_exterior_finish_barrier_marker_clear hook || return 125
+}
+
+title_exterior_copy_barrier_marker_to_hook_ledger() {
+	[[ "$title_exterior_barrier_marker_hook_owned" == "0" ]] || return 125
+	[[ "$title_exterior_barrier_marker_pending" == "1" \
+		&& "$title_exterior_barrier_marker_retired" == "0" \
+		&& "$title_exterior_barrier_marker_keep" == "0" \
+		&& -n "$title_exterior_barrier_marker_path" \
+		&& -n "$title_exterior_barrier_marker_tmp" \
+		&& -n "$title_exterior_barrier_marker_anchor" \
+		&& "$title_exterior_barrier_marker_anchor_inode" =~ ^[0-9]+:[0-9]+$ \
+		&& "$title_exterior_barrier_marker_nonce" =~ ^[0-9a-f]{32}$ \
+		&& "$title_exterior_barrier_marker_inode" =~ ^[0-9]+:[0-9]+$ \
+		&& -n "$title_exterior_barrier_marker_owner" \
+		&& -n "$title_exterior_barrier_marker_content" ]] || return 125
+	title_exterior_barrier_marker_hook_owned=2
+	printf -v title_exterior_barrier_marker_hook_path '%s' "$title_exterior_barrier_marker_path"
+	printf -v title_exterior_barrier_marker_hook_tmp '%s' "$title_exterior_barrier_marker_tmp"
+	printf -v title_exterior_barrier_marker_hook_anchor '%s' "$title_exterior_barrier_marker_anchor"
+	printf -v title_exterior_barrier_marker_hook_anchor_inode '%s' "$title_exterior_barrier_marker_anchor_inode"
+	printf -v title_exterior_barrier_marker_hook_nonce '%s' "$title_exterior_barrier_marker_nonce"
+	printf -v title_exterior_barrier_marker_hook_inode '%s' "$title_exterior_barrier_marker_inode"
+	printf -v title_exterior_barrier_marker_hook_owner '%s' "$title_exterior_barrier_marker_owner"
+	printf -v title_exterior_barrier_marker_hook_content '%s' "$title_exterior_barrier_marker_content"
+	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_COPY_GATE || return 125
+	title_exterior_barrier_marker_hook_owned=1
 }
 
 title_exterior_remove_pending_barrier_path() {
@@ -1130,7 +1575,7 @@ title_exterior_cleanup_pending_barrier_marker() {
 		if [[ -e "$title_exterior_barrier_marker_path" ]]; then
 			title_exterior_remove_barrier_marker "$title_exterior_barrier_marker_path" || return 125
 		fi
-		title_exterior_clear_barrier_marker_ledger
+		title_exterior_clear_barrier_marker_ledger || return 125
 		return 0
 	fi
 	if [[ -n "$title_exterior_barrier_marker_anchor" ]]; then
@@ -1144,7 +1589,7 @@ title_exterior_cleanup_pending_barrier_marker() {
 			local pending_record
 			printf -v pending_record 'PENDING\t%s\t%s' "$title_exterior_barrier_marker_nonce" "$(basename "$title_exterior_barrier_marker_tmp")"
 			if title_exterior_cleanup_durable_anchor_on_failure "$title_exterior_barrier_marker_anchor" "$pending_record"; then
-				title_exterior_clear_barrier_marker_ledger
+			title_exterior_clear_barrier_marker_ledger || return 125
 				return 0
 			fi
 			return 125
@@ -1164,15 +1609,15 @@ title_exterior_cleanup_pending_barrier_marker() {
 			elif [[ -L "$title_exterior_barrier_marker_path" ]]; then
 				return 125
 			fi
-			title_exterior_clear_barrier_marker_ledger
+			title_exterior_clear_barrier_marker_ledger || return 125
 			return 0
 		fi
 		if ! title_exterior_remove_barrier_entries_from_anchor \
 			"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
-			"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$expected_uid" "$title_exterior_barrier_marker_content" "$title_exterior_barrier_marker_keep"; then
+			"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$expected_uid" "$title_exterior_barrier_marker_content" 0; then
 			return 125
 		fi
-		title_exterior_clear_barrier_marker_ledger
+				title_exterior_clear_barrier_marker_ledger || return 125
 		return 0
 	fi
 	if [[ -n "$title_exterior_barrier_marker_anchor_inode" || -n "$title_exterior_barrier_marker_anchor" ]]; then
@@ -1183,8 +1628,112 @@ title_exterior_cleanup_pending_barrier_marker() {
 	fi
 	# A pending ledger with no anchor identity and no side effect is safe to
 	# retire: there is no pathname-derived object to adopt or remove.
-	title_exterior_clear_barrier_marker_ledger
+			title_exterior_clear_barrier_marker_ledger || return 125
 	return 0
+}
+
+title_exterior_generic_barrier_marker_ledger_clear() {
+	[[ "$title_exterior_barrier_marker_pending" == "0" \
+		&& "$title_exterior_barrier_marker_retired" == "0" \
+		&& "$title_exterior_barrier_marker_keep" == "0" \
+		&& -z "$title_exterior_barrier_marker_path" \
+		&& -z "$title_exterior_barrier_marker_tmp" \
+		&& -z "$title_exterior_barrier_marker_anchor" \
+		&& -z "$title_exterior_barrier_marker_anchor_inode" \
+		&& -z "$title_exterior_barrier_marker_nonce" \
+		&& -z "$title_exterior_barrier_marker_inode" \
+		&& -z "$title_exterior_barrier_marker_owner" \
+		&& -z "$title_exterior_barrier_marker_content" ]]
+}
+
+title_exterior_barrier_marker_ledgers_clear() {
+	[[ "$title_exterior_barrier_marker_generic_clear_depth" == "0" \
+		&& "$title_exterior_barrier_marker_hook_clear_depth" == "0" ]] || return 125
+	title_exterior_generic_barrier_marker_ledger_clear \
+		&& [[ "$title_exterior_barrier_marker_hook_owned" == "0" \
+		&& -z "$title_exterior_barrier_marker_hook_path" \
+		&& -z "$title_exterior_barrier_marker_hook_tmp" \
+		&& -z "$title_exterior_barrier_marker_hook_anchor" \
+		&& -z "$title_exterior_barrier_marker_hook_anchor_inode" \
+		&& -z "$title_exterior_barrier_marker_hook_nonce" \
+		&& -z "$title_exterior_barrier_marker_hook_inode" \
+		&& -z "$title_exterior_barrier_marker_hook_owner" \
+		&& -z "$title_exterior_barrier_marker_hook_content" ]]
+}
+
+# The generic ledger is the first authority during every failure/EXIT path.
+# A complete hook tuple is only a second owner after the caller has copied it
+# and acknowledged it.  Partial copies and mismatches remain diagnostic and
+# fail closed; pathname guesses are never adopted or deleted.
+title_exterior_cleanup_barrier_marker_authority_once() {
+	local generic_hook_owned=0
+	if [[ "$title_exterior_barrier_marker_generic_clear_depth" != "0" \
+		|| "$title_exterior_barrier_marker_hook_clear_depth" != "0" ]]; then
+		[[ "$title_exterior_barrier_marker_pending" == "1" \
+			|| "$title_exterior_barrier_marker_hook_owned" != "0" ]] || return 125
+		[[ "$title_exterior_barrier_marker_pending" == "0" \
+			|| "$title_exterior_barrier_marker_generic_cleanup_deferred" == "0" ]] && \
+			title_exterior_barrier_marker_generic_cleanup_deferred=1
+		[[ "$title_exterior_barrier_marker_hook_owned" == "0" \
+			|| "$title_exterior_barrier_marker_hook_cleanup_deferred" == "0" ]] && \
+			title_exterior_barrier_marker_hook_cleanup_deferred=1
+		return 0
+	fi
+	if [[ "$title_exterior_barrier_marker_hook_owned" == "2" ]]; then
+		# The copy is not yet caller-owned.  The generic pending ledger is the
+		# only authority and must be retired first; the partial hook tuple is
+		# never used as a pathname source.  Only a successful generic retirement
+		# permits force-finalizing the in-memory partial copy.
+		[[ "$title_exterior_barrier_marker_pending" == "1" ]] || return 125
+		title_exterior_cleanup_pending_barrier_marker || return 125
+		title_exterior_generic_barrier_marker_ledger_clear || return 125
+		title_exterior_clear_barrier_marker_hook_ledger || return 125
+		title_exterior_barrier_marker_ledgers_clear || return 125
+		return 0
+	fi
+	if [[ "$title_exterior_barrier_marker_pending" == "1" ]]; then
+		if [[ "$title_exterior_barrier_marker_hook_owned" == "1" ]]; then
+			[[ "$title_exterior_barrier_marker_hook_path" == "$title_exterior_barrier_marker_path" \
+				&& "$title_exterior_barrier_marker_hook_tmp" == "$title_exterior_barrier_marker_tmp" \
+				&& "$title_exterior_barrier_marker_hook_anchor" == "$title_exterior_barrier_marker_anchor" \
+				&& "$title_exterior_barrier_marker_hook_anchor_inode" == "$title_exterior_barrier_marker_anchor_inode" \
+				&& "$title_exterior_barrier_marker_hook_nonce" == "$title_exterior_barrier_marker_nonce" \
+				&& "$title_exterior_barrier_marker_hook_inode" == "$title_exterior_barrier_marker_inode" \
+				&& "$title_exterior_barrier_marker_hook_owner" == "$title_exterior_barrier_marker_owner" \
+				&& "$title_exterior_barrier_marker_hook_content" == "$title_exterior_barrier_marker_content" ]] || return 125
+			generic_hook_owned=1
+		fi
+		title_exterior_cleanup_pending_barrier_marker || return 125
+		[[ "$title_exterior_barrier_marker_pending" == "0" ]] || return 125
+		if [[ "$generic_hook_owned" == "1" ]]; then
+			title_exterior_clear_barrier_marker_hook_ledger || return 125
+		fi
+	elif [[ "$title_exterior_barrier_marker_hook_owned" == "1" ]]; then
+		# ACK has retired the generic lease but deliberately leaves the published
+		# marker with the hook owner.  Remove only that exact hook tuple now.
+		title_exterior_remove_barrier_marker "$title_exterior_barrier_marker_hook_path" || return 125
+	fi
+	title_exterior_barrier_marker_ledgers_clear || return 125
+	title_exterior_barrier_marker_generic_cleanup_deferred=0
+	title_exterior_barrier_marker_hook_cleanup_deferred=0
+}
+
+title_exterior_cleanup_barrier_marker_authority() {
+	local cleanup_status=0
+	if [[ "$title_exterior_barrier_marker_cleanup_draining" != "0" ]]; then
+		title_exterior_cleanup_barrier_marker_authority_once
+		return $?
+	fi
+	title_exterior_barrier_marker_cleanup_draining=1
+	title_exterior_cleanup_pending_supervisor_authority || cleanup_status=125
+	if [[ "$cleanup_status" == "0" ]]; then
+		title_exterior_cleanup_barrier_marker_authority_once || cleanup_status=125
+	fi
+	title_exterior_barrier_marker_cleanup_draining=0
+	if [[ "$cleanup_status" == "0" ]]; then
+		title_exterior_drain_deferred_signal_if_ready || cleanup_status=125
+	fi
+	return "$cleanup_status"
 }
 
 title_exterior_remove_barrier_entries_from_anchor() {
@@ -1400,11 +1949,34 @@ PY
 }
 
 title_exterior_acknowledge_barrier_marker() {
-	# The caller has copied the exact identity into its hook-owned ledger before
-	# acknowledging.  Do not leave a generic path/identity ledger behind: a
-	# later early-phase signal must not mistake transferred state for pending
-	# cleanup work.
-	title_exterior_clear_barrier_marker_ledger
+	local path="$1" tmp="$2" anchor="$3" anchor_inode="$4" nonce="$5" inode="$6" owner="$7" content="$8" expected_uid
+	[[ "$title_exterior_barrier_marker_hook_owned" == "1" ]] || return 125
+	[[ "$path" == "$title_exterior_barrier_marker_hook_path" \
+		&& "$tmp" == "$title_exterior_barrier_marker_hook_tmp" \
+		&& "$anchor" == "$title_exterior_barrier_marker_hook_anchor" \
+		&& "$anchor_inode" == "$title_exterior_barrier_marker_hook_anchor_inode" \
+		&& "$nonce" == "$title_exterior_barrier_marker_hook_nonce" \
+		&& "$inode" == "$title_exterior_barrier_marker_hook_inode" \
+		&& "$owner" == "$title_exterior_barrier_marker_hook_owner" \
+		&& "$content" == "$title_exterior_barrier_marker_hook_content" ]] || return 125
+	[[ "$path" == "$title_exterior_barrier_marker_path" \
+		&& "$tmp" == "$title_exterior_barrier_marker_tmp" \
+		&& "$anchor" == "$title_exterior_barrier_marker_anchor" \
+		&& "$anchor_inode" == "$title_exterior_barrier_marker_anchor_inode" \
+		&& "$nonce" == "$title_exterior_barrier_marker_nonce" \
+		&& "$inode" == "$title_exterior_barrier_marker_inode" \
+		&& "$owner" == "$title_exterior_barrier_marker_owner" \
+		&& "$content" == "$title_exterior_barrier_marker_content" ]] || return 125
+	expected_uid="$(id -u "$owner" 2>/dev/null || true)"
+	[[ "$expected_uid" =~ ^[0-9]+$ ]] || return 125
+	title_exterior_remove_barrier_entries_from_anchor \
+		"$anchor" "$anchor_inode" "$nonce" "$tmp" "$path" "$expected_uid" "$content" 1 || return 125
+	title_exterior_barrier_marker_retired=1
+	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_RETIRE_GATE || return 125
+	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_ACK_GATE || return 125
+	# Generic cleanup authority is released only after the exact LINKED -> retired
+	# transition and its optional retirement gate have completed.
+			title_exterior_clear_barrier_marker_ledger || return 125
 }
 
 title_exterior_wait_barrier_creation_gate() {
@@ -1603,7 +2175,9 @@ PY
 
 title_exterior_prepare_barrier_marker() {
 	local marker="$1" gate="$2" fixture_root parent gate_parent marker_base gate_base
-	title_exterior_barrier_marker_keep=0
+	# Do this before even normalizing keep=0: a stale or partially copied
+	# ledger is an occupied single slot and cannot be silently overwritten.
+	title_exterior_barrier_marker_ledgers_clear || return 125
 	fixture_root="${TSURI_TITLE_EXTERIOR_ISOLATED_FIXTURE_ROOT:-}"
 	title_exterior_is_owned_fixture_root "$fixture_root" || return 1
 	parent="$(dirname "$marker")"
@@ -1649,30 +2223,20 @@ title_exterior_prepare_barrier_marker() {
 		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
 		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$marker" || return 125
 	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_LINK_GATE || return 1
-	title_exterior_barrier_marker_keep=1
-	title_exterior_remove_barrier_entries_from_anchor \
-		"$title_exterior_barrier_marker_anchor" "$title_exterior_barrier_marker_anchor_inode" \
-		"$title_exterior_barrier_marker_nonce" "$title_exterior_barrier_marker_tmp" "$title_exterior_barrier_marker_path" "$(id -u)" "$title_exterior_barrier_marker_content" 1 || return 125
-	title_exterior_barrier_marker_retired=1
-	title_exterior_wait_barrier_creation_gate TSURI_TITLE_EXTERIOR_BARRIER_AFTER_RETIRE_GATE || return 1
-	# The marker remains published; the helper above only retires the temporary
-	# hardlink and its lease, after verifying the exact shared inode.
-	title_exterior_barrier_marker_tmp=""
-	title_exterior_barrier_marker_anchor=""
-	title_exterior_barrier_marker_anchor_inode=""
-	title_exterior_barrier_marker_nonce=""
+	# Ownership is still generic/pending here.  The caller must copy this complete
+	# tuple into its hook ledger and invoke acknowledge_barrier_marker explicitly.
 }
 
 title_exterior_remove_barrier_marker() {
-	if title_exterior_remove_barrier_marker_with_identity \
-		"$1" \
-		"$title_exterior_barrier_marker_inode" \
-		"$title_exterior_barrier_marker_owner" \
-		"$title_exterior_barrier_marker_content"; then
-		title_exterior_acknowledge_barrier_marker
-	else
-		return 1
-	fi
+	local marker="$1"
+	[[ "$title_exterior_barrier_marker_hook_owned" == "1" ]] || return 125
+	[[ "$marker" == "$title_exterior_barrier_marker_hook_path" ]] || return 125
+	title_exterior_remove_barrier_marker_with_identity \
+		"$marker" \
+		"$title_exterior_barrier_marker_hook_inode" \
+		"$title_exterior_barrier_marker_hook_owner" \
+		"$title_exterior_barrier_marker_hook_content" || return 1
+		title_exterior_clear_barrier_marker_hook_ledger || return 125
 }
 
 title_exterior_remove_barrier_marker_with_identity() {
