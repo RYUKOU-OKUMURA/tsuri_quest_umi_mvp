@@ -6493,7 +6493,7 @@ failure_events, failure_original_kill, failure_original_killpg = install_phase_s
 original_owned_pgid_scan = runner._owned_pgid_has_live_members
 def persistent_final_scan_failure(_group):
     raise runner.OwnerLeaseError("fixture persistent final scan failure")
-for ready_path in (phase_direct_pid, phase_lease_pid, phase_stdio_pid, phase_saved_record, phase_ready_ack):
+for ready_path in (phase_direct_pid, phase_lease_pid, phase_stdio_pid, phase_saved_record, phase_ready_ack, phase_cooperative_exit):
     try:
         ready_path.unlink()
     except FileNotFoundError:
@@ -6616,7 +6616,7 @@ def run_phase_registration_guard_case():
     phase_authoritative_tuples = {}
     phase_ready_complete = False
     phase_ready_log_path = root / "phase-registration-guard.log"
-    for ready_path in (phase_direct_pid, phase_lease_pid, phase_stdio_pid, phase_saved_record, phase_ready_ack):
+    for ready_path in (phase_direct_pid, phase_lease_pid, phase_stdio_pid, phase_saved_record, phase_ready_ack, phase_cooperative_exit):
         try:
             ready_path.unlink()
         except FileNotFoundError:
