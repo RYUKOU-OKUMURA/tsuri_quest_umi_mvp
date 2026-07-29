@@ -543,6 +543,7 @@ if [[ "$short_lived_identity_focus" == "1" ]]; then
     cat >"$short_lived_identity_fixture" <<'PY'
 import importlib.util
 import atexit
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -771,13 +772,16 @@ def phase_update_record(entry):
         return False
     if current is None or not parent:
         return False
+    command = phase_command_fingerprint(current["command"])
+    if command is None:
+        return False
     entry.update({
         "start": current["start"],
         "process_generation": current["generation"],
         "parent": parent,
         "pgid": current["pgid"],
         "sid": session,
-        "command": current["command"],
+        "command": command,
     })
     entry["key"] = phase_registry_key(
         entry["generation"], entry["role"], entry["pid"], entry["process_generation"]
@@ -992,6 +996,42 @@ def phase_capture_popen(*args, **kwargs):
     phase_register_record("direct-managed", process.pid, process, phase_generation)
     return process
 
+def phase_command_fingerprint(command):
+    if not isinstance(command, str) or not command:
+        return None
+    return "sha256:" + hashlib.sha256(command.encode("utf-8")).hexdigest()
+
+def phase_command_fingerprint_is_valid(value):
+    return (
+        isinstance(value, str)
+        and value.startswith("sha256:")
+        and len(value) == len("sha256:") + 64
+        and all(character in "0123456789abcdef" for character in value[len("sha256:"):])
+    )
+
+def phase_command_matches(current, expected):
+    if not isinstance(current, str) or not current or not isinstance(expected, str):
+        return False
+    if not phase_command_fingerprint_is_valid(expected):
+        return False
+    return expected == phase_command_fingerprint(current)
+
+def assert_phase_command_fingerprint_fixture():
+    command = "python3 /private/tmp/phase-direct.runtime.py phase-generation"
+    fingerprint = phase_command_fingerprint(command)
+    assert isinstance(fingerprint, str)
+    assert phase_command_fingerprint_is_valid(fingerprint)
+    assert phase_command_fingerprint("") is None
+    assert not phase_command_fingerprint_is_valid(command)
+    assert not phase_command_fingerprint_is_valid(fingerprint[:-1] + "g")
+    assert phase_command_matches(command, fingerprint)
+    assert not phase_command_matches(command + "x", fingerprint)
+    assert not phase_command_matches("", fingerprint)
+    assert not phase_command_matches(command, fingerprint[:-1] + "g")
+    assert not phase_command_matches(command, command)
+
+assert_phase_command_fingerprint_fixture()
+
 def phase_record_matches(entry):
     if entry.get("generation") != phase_generation:
         return False
@@ -1052,7 +1092,7 @@ def phase_record_matches(entry):
         and parent_matches
         and current["pgid"] == entry["pgid"]
         and session == entry["sid"]
-        and current["command"] == entry["command"]
+        and phase_command_matches(current["command"], entry["command"])
     )
 
 def phase_current_matches_record(record):
@@ -1072,7 +1112,7 @@ def phase_current_matches_record(record):
         and parent == str(record["ppid"])
         and current["pgid"] == str(record["pgid"])
         and session == str(record["sid"])
-        and current["command"] == record["command"]
+        and phase_command_matches(current["command"], record["command"])
         and record.get("generation") == phase_generation
     )
 
@@ -2358,6 +2398,36 @@ phase_dynamic_import_template = (
 )
 phase_generation_tools = (
     phase_dynamic_import_template
+    + "import hashlib\n"
+    + "IDENTITY_STABLE_FIELDS=('pid', 'start', 'ppid', 'pgid', 'sid', 'command', 'process_generation')\n"
+    + "def command_identity(command):\n"
+    + "    if not isinstance(command, str) or not command:\n"
+    + "        raise RuntimeError('process command identity was unavailable')\n"
+    + "    return 'sha256:' + hashlib.sha256(command.encode('utf-8')).hexdigest()\n"
+    + "def identity_samples_match(first, second):\n"
+    + "    if not isinstance(first, dict) or not isinstance(second, dict):\n"
+    + "        return False\n"
+    + "    required_fields=IDENTITY_STABLE_FIELDS + ('state',)\n"
+    + "    if any(not sample.get(field) for sample in (first, second) for field in required_fields):\n"
+    + "        return False\n"
+    + "    if any(sample['state'].startswith('Z') for sample in (first, second)):\n"
+    + "        return False\n"
+    + "    return all(first[field] == second[field] for field in IDENTITY_STABLE_FIELDS)\n"
+    + "def assert_identity_sampling_fixture():\n"
+    + "    stable={'pid': 1, 'start': 'start', 'ppid': 2, 'pgid': 3, 'sid': 4, 'command': 'sha256:' + 'a' * 64, 'process_generation': 'darwin:1:1', 'state': 'S'}\n"
+    + "    transitioned={**stable, 'state': 'Ss'}\n"
+    + "    assert identity_samples_match(stable, transitioned)\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'state': 'Z'})\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'state': ''})\n"
+    + "    assert not identity_samples_match(stable, {**stable, 'command': ''})\n"
+    + "    assert command_identity('x') != command_identity('x!')\n"
+    + "    try:\n"
+    + "        command_identity('')\n"
+    + "    except RuntimeError:\n"
+    + "        pass\n"
+    + "    else:\n"
+    + "        raise AssertionError('empty command identity was accepted')\n"
+    + "assert_identity_sampling_fixture()\n"
     + "def precise_generation_for_pid(pid):\n"
     + "    return _generation_runner._precise_generation_token(int(pid))\n"
 )
@@ -2411,14 +2481,15 @@ def _ps_field(pid, field):
 
 def _identity_sample(pid):
     pid = int(pid)
+    command = _ps_field(pid, "command")
     sample = {
         "pid": pid,
         "start": _ps_field(pid, "lstart"),
         "ppid": int(_ps_field(pid, "ppid")),
         "pgid": int(_ps_field(pid, "pgid")),
-        "sid": int(_ps_field(pid, "sid")),
+        "sid": os.getsid(pid),
         "state": _ps_field(pid, "stat"),
-        "command": _ps_field(pid, "command"),
+        "command": command_identity(command),
         "process_generation": precise_generation_for_pid(pid),
     }
     if (
@@ -2438,7 +2509,7 @@ def identity_for_pid(pid, role, generation):
     previous = None
     for _attempt in range(2):
         current = _identity_sample(pid)
-        if previous == current:
+        if previous is not None and identity_samples_match(previous, current):
             return {**current, "role": role, "generation": generation}
         previous = current
         time.sleep(0.01)
@@ -2612,7 +2683,7 @@ phase_saved_child_escape_code = (
     "os.setsid()\n"
     "def field(name):\n"
     "    return subprocess.check_output(['ps', '-o', name + '=', '-p', str(os.getpid())], text=True).strip()\n"
-    "payload=json.dumps({'pid': str(os.getpid()), 'start': field('lstart'), 'process_generation': precise_generation_for_pid(os.getpid()), 'ppid': field('ppid'), 'pgid': field('pgid'), 'sid': field('sid'), 'state': field('stat'), 'command': field('command'), 'role': 'saved-only', 'generation': generation}, sort_keys=True).encode('utf-8') + b'\\n'\n"
+    "payload=json.dumps({'pid': str(os.getpid()), 'start': field('lstart'), 'process_generation': precise_generation_for_pid(os.getpid()), 'ppid': field('ppid'), 'pgid': field('pgid'), 'sid': str(os.getsid(os.getpid())), 'state': field('stat'), 'command': command_identity(field('command')), 'role': 'saved-only', 'generation': generation}, sort_keys=True).encode('utf-8') + b'\\n'\n"
     "moved_fd=os.open(moved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)\n"
     "try:\n"
     "    os.write(moved_fd, payload); os.fsync(moved_fd)\n"
