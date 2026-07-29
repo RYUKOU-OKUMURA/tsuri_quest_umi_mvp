@@ -1228,7 +1228,10 @@ trap 'early_cleanup_persist 130' INT
 trap 'early_cleanup_persist 143' TERM
 
 capture_process_collection() {
-	local snapshot pid start generation ppid pgid sid state command
+	local snapshot pid start generation ppid pgid sid state command requested_pid="${1:-}"
+	local -a python_args=("$ROOT/tools/export_command_runner.py")
+	[[ -z "$requested_pid" || "$requested_pid" =~ ^[1-9][0-9]*$ ]] || return 125
+	[[ -z "$requested_pid" ]] || python_args+=("$requested_pid")
 	managed_collection_pids=()
 	managed_collection_starts=()
 	managed_collection_generations=()
@@ -1239,7 +1242,7 @@ capture_process_collection() {
 	managed_collection_commands=()
 	if ! snapshot="$(
 		close_owned_tree_authority_fds_for_child || exit 125
-		LC_ALL=C python3 - "$ROOT/tools/export_command_runner.py" <<'PY'
+		LC_ALL=C python3 - "${python_args[@]}" <<'PY'
 import importlib.util
 import os
 import re
@@ -1258,6 +1261,13 @@ sys.modules[module_name] = module
 spec.loader.exec_module(module)
 
 generation_pattern = re.compile(r"(?:linux:[0-9]+|darwin:[0-9]+:[0-9]+)\Z")
+requested_pid = None
+if len(sys.argv) == 3:
+    if not re.fullmatch(r"[1-9][0-9]*", sys.argv[2]):
+        raise SystemExit(125)
+    requested_pid = int(sys.argv[2])
+elif len(sys.argv) != 2:
+    raise SystemExit(125)
 try:
     precise_generation = module._precise_generation_token
     generation_error = module.OwnerLeaseError
@@ -1277,6 +1287,76 @@ def generation_or_none(pid):
     if not isinstance(token, str) or not generation_pattern.fullmatch(token):
         raise SystemExit(125)
     return token
+
+if requested_pid is not None:
+    try:
+        before = generation_or_none(requested_pid)
+        if before is None:
+            raise SystemExit(0)
+        diagnostic_output = subprocess.check_output(
+            [
+                "ps",
+                "-p",
+                str(requested_pid),
+                "-o",
+                "pid=,uid=,lstart=,ppid=,pgid=,sess=,state=,command=",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+        )
+        lines = diagnostic_output.splitlines()
+        if len(lines) != 1:
+            if not lines and candidate_churn(requested_pid):
+                raise SystemExit(0)
+            raise SystemExit(125)
+        fields = lines[0].split(None, 11)
+        if len(fields) != 12:
+            raise SystemExit(125)
+        (
+            raw_pid,
+            raw_uid,
+            weekday,
+            month,
+            day,
+            clock,
+            year,
+            raw_ppid,
+            raw_pgid,
+            raw_sid,
+            state,
+            command,
+        ) = fields
+        numeric = (raw_pid, raw_uid, raw_ppid, raw_pgid, raw_sid)
+        if not all(field.isdigit() for field in numeric):
+            raise SystemExit(125)
+        pid, process_uid, ppid, pgid, sid = map(int, numeric)
+        if process_uid != os.getuid() or pid != requested_pid:
+            if candidate_churn(requested_pid):
+                raise SystemExit(0)
+            raise SystemExit(125)
+        start = " ".join((weekday, month, day, clock, year))
+        command = command.replace("\t", " ")
+        if pid <= 0 or ppid < 0 or pgid <= 0 or sid <= 0 or not state or not command:
+            raise SystemExit(125)
+        after = generation_or_none(requested_pid)
+        if after is None:
+            raise SystemExit(0)
+        if after != before:
+            raise SystemExit(125)
+        print("\t".join(map(str, (pid, start, before, ppid, pgid, sid, state, command))))
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            try:
+                retired = candidate_churn(requested_pid)
+            except generation_error:
+                raise SystemExit(125)
+            if retired:
+                raise SystemExit(0)
+        raise SystemExit(125)
+    except (OSError, subprocess.TimeoutExpired, generation_error):
+        raise SystemExit(125)
+    raise SystemExit(0)
 
 try:
     pid_output = subprocess.check_output(
@@ -1376,7 +1456,12 @@ PY
 	)"; then
 		return 125
 	fi
-	[[ -n "$snapshot" ]] || return 125
+	if [[ -z "$snapshot" ]]; then
+		[[ -n "$requested_pid" ]] || return 125
+		managed_process_snapshot=""
+		managed_collection_epoch=$((managed_collection_epoch + 1))
+		return 0
+	fi
 	managed_process_snapshot="$snapshot"
 	while IFS=$'\t' read -r pid start generation ppid pgid sid state command; do
 		[[ "$pid" =~ ^[1-9][0-9]*$ && "$ppid" =~ ^[0-9]+$ \
@@ -1479,7 +1564,7 @@ capture_pending_managed_identity() {
 	index="$(spawn_ledger_index_for "$pid" "$role")" || return 125
 	[[ "${managed_spawn_ledger_states[$index]}" == "pending" ]] || return 125
 	for _pending_try in $(seq 1 100); do
-		capture_process_collection || return 125
+		capture_process_collection "$pid" || return 125
 		if ! load_process_record_from_collection "$pid"; then
 			return 125
 		fi
@@ -1604,7 +1689,7 @@ cleanup_fixture_owned_spawn() {
 	saved_pgid="$managed_record_pgid"
 	saved_sid="$managed_record_sid"
 	saved_command="$managed_record_command"
-	capture_process_collection || return 125
+	capture_process_collection "$pid" || return 125
 	if load_process_record_from_collection "$pid"; then
 		if [[ "$managed_record_state" != Z* ]]; then
 			[[ "$managed_record_pid" == "$pid" \
@@ -1643,7 +1728,7 @@ wait_owned_child_once() {
 		else
 			status=$?
 		fi
-		capture_process_collection || {
+		capture_process_collection "$pid" || {
 			managed_spawn_ledger_wait_states[$index]=interrupted
 			return 125
 		}
@@ -3554,7 +3639,7 @@ managed_runner_identity_matches() {
 	if [[ -z "$pid" || "$pid" != "$managed_child_pid" ]]; then
 		return 1
 	fi
-	capture_process_collection || return 1
+	capture_process_collection "$pid" || return 1
 	load_process_record_from_collection "$pid" || return 1
 	[[ "$managed_record_pid" == "$managed_child_pid" \
 		&& "$managed_record_generation" == "$managed_child_generation" \
@@ -4965,7 +5050,7 @@ if [[ "${1:-}" == "--consumer-cleanup-authority-static-fixtures" && "$#" -eq 1 ]
 		&& "$wait_cleanup_source" == *'$SECONDS'* \
 		&& "$wait_cleanup_source" == *'managed_cleanup_fixture_mode'* ]] || exit 1
 
-	# Both process-table subprocesses have an explicit finite timeout, and both
+	# All process-table subprocesses have an explicit finite timeout, and all
 	# timeout exceptions map the collection to rc125.
 	process_collection_source="$(declare -f capture_process_collection)" || exit 125
 	ps_timeout_argument='timeout=1.0,'
@@ -4981,8 +5066,8 @@ if [[ "${1:-}" == "--consumer-cleanup-authority-static-fixtures" && "$#" -eq 1 ]
 		process_collection_source="${process_collection_source#*"$ps_timeout_exception"}"
 		ps_timeout_exception_count=$((ps_timeout_exception_count + 1))
 	done
-	[[ "$ps_timeout_argument_count" == "2" \
-		&& "$ps_timeout_exception_count" == "2" ]] || exit 1
+	[[ "$ps_timeout_argument_count" == "3" \
+		&& "$ps_timeout_exception_count" == "3" ]] || exit 1
 
 	# (e) Exact source allowlist for every raw HUP/INT/TERM/KILL statement.
 	# The only fixture raw-signal permission is the explicit narrow marker.
