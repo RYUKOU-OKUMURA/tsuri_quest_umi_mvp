@@ -30,6 +30,27 @@ REGISTRY_BARRIER_WAIT_ATTEMPTS=1500
 PENDING_WAIT_BARRIER_ATTEMPTS=1500
 PENDING_WAIT_EXEC_REFRESH_ATTEMPTS=150
 
+assert_runner_exit_policy_contract() {
+  local runner_source="$ROOT/tools/export_command_runner.py"
+  local export_source="$ROOT/tools/export_launch_verify.sh"
+  if ! grep -Fq 'DEFAULT_SURVIVOR_EXIT_POLICY = "strict"' "$runner_source" \
+    || ! grep -Fq 'PRESERVE_SURVIVOR_EXIT_POLICY = "preserve-original-on-verified-cleanup"' "$runner_source" \
+    || ! grep -Fq 'unknown survivor exit policy' "$runner_source"; then
+    echo "runnerのstrict default/verified policy/unknown拒否契約がありません。" >&2
+    exit 125
+  fi
+  if ! grep -Fq -- '--survivor-exit-policy preserve-original-on-verified-cleanup' "$GUARD"; then
+    echo "title guardのverified cleanup opt-inがありません。" >&2
+    exit 125
+  fi
+  if grep -Fq -- '--survivor-exit-policy' "$export_source"; then
+    echo "通常export consumerがsurvivor exit policyをopt-inしています。" >&2
+    exit 125
+  fi
+}
+
+assert_runner_exit_policy_contract
+
 path_identity() {
   local target="$1"
   if [[ "$(uname -s)" == "Darwin" ]]; then

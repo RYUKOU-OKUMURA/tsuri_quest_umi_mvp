@@ -1813,6 +1813,7 @@ run_bounded() {
     python3 "$COMMAND_RUNNER" run \
     --timeout-seconds "$COMMAND_TIMEOUT_SECONDS" \
     --term-grace-seconds "$TERM_GRACE_SECONDS" \
+    --survivor-exit-policy preserve-original-on-verified-cleanup \
     --log "$log_path" -- "$@" &
   ACTIVE_RUNNER_PID=$!
   if ! test_barrier_wait spawn; then

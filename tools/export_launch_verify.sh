@@ -360,6 +360,40 @@ validate_focus_parent() {
 	[[ "$mode" == "700" ]]
 }
 
+run_wrapper_contract_focus() {
+	local focus_status focus_parent focus_root child_script focus_log focus_output
+	SPAWN_FOCUS_PARENT="${TSURI_EXPORT_FOCUS_PARENT:-}"
+	SPAWN_FOCUS_PARENT_CREATED=0
+	if [[ -z "$SPAWN_FOCUS_PARENT" ]]; then
+		SPAWN_FOCUS_PARENT="$(mktemp -d /private/tmp/tsuri_export_focus_parent.XXXXXX)"
+		SPAWN_FOCUS_PARENT_CREATED=1
+	fi
+	trap cleanup_spawn_focus EXIT
+	validate_focus_parent "$SPAWN_FOCUS_PARENT" || return 125
+	[[ -f "$COMMAND_RUNNER" && ! -L "$COMMAND_RUNNER" ]] || return 125
+	[[ "$ACTIVE_RUNNER_STATE" == "idle" && -z "$ACTIVE_RUNNER_PID" ]] || return 125
+	focus_root="$(mktemp -d "$SPAWN_FOCUS_PARENT/tsuri_export_wrapper_contract_focus.XXXXXX")"
+	SPAWN_FOCUS_ROOT="$focus_root"
+	child_script="$focus_root/child.py"
+	focus_log="$focus_root/runner.log"
+	focus_output="$focus_root/wrapper.output"
+	cat >"$child_script" <<'PY'
+import sys
+
+print("ERROR: EXPORT_LAUNCH_PREFLIGHT_FAILED: focus-no-replay")
+raise SystemExit(7)
+PY
+	set +e
+	run_export_command 3 "$focus_log" no python3 "$child_script" >"$focus_output" 2>&1
+	focus_status=$?
+	set -e
+	[[ "$focus_status" == "7" ]] || return 125
+	[[ ! -s "$focus_output" ]] || return 125
+	rg -q 'ERROR: EXPORT_LAUNCH_PREFLIGHT_FAILED: focus-no-replay' "$focus_log" || return 125
+	[[ "$ACTIVE_RUNNER_STATE" == "idle" && -z "$ACTIVE_RUNNER_PID" ]] || return 125
+	echo "export_launch_verify: runner-wrapper focus pass rc=7"
+}
+
 wait_for_focus_ready() {
 	local marker="$1" pid_path="$2" require_pid="$3"
 	for _focus_wait_attempt in $(seq 1 300); do
@@ -589,17 +623,37 @@ PY
 	echo "export_launch_verify: $phase lifecycle focus pass rc=$focus_status elapsed=${elapsed_ms}ms"
 }
 
-if [[ "${1:-}" == "--spawn-window-focus" ]]; then
-	run_spawn_window_focus
-	run_spawn_identity_mismatch_focus
-	run_signal_phase_focus wait-term 143 wait TERM
-	run_signal_phase_focus wait-int 130 wait INT
-	run_signal_phase_focus wait-hup 129 wait HUP
-	run_signal_phase_focus clearing 143 clear TERM
-	run_signal_phase_focus exec-transition 143 transition TERM
-	run_signal_phase_focus identity-failure 125 mismatch TERM
-	exit $?
-fi
+case "${1:-}" in
+	"")
+		;;
+	--runner-wrapper-focus)
+		[[ "$#" -eq 1 ]] || {
+			echo "runner-wrapper focusは引数を受け付けません。" >&2
+			exit 125
+		}
+		run_wrapper_contract_focus
+		exit $?
+		;;
+	--spawn-window-focus)
+		[[ "$#" -eq 1 ]] || {
+			echo "spawn-window focusは引数を受け付けません。" >&2
+			exit 125
+		}
+		run_spawn_window_focus
+		run_spawn_identity_mismatch_focus
+		run_signal_phase_focus wait-term 143 wait TERM
+		run_signal_phase_focus wait-int 130 wait INT
+		run_signal_phase_focus wait-hup 129 wait HUP
+		run_signal_phase_focus clearing 143 clear TERM
+		run_signal_phase_focus exec-transition 143 transition TERM
+		run_signal_phase_focus identity-failure 125 mismatch TERM
+		exit $?
+		;;
+	*)
+		echo "export_launch_verify: unsupported selector or argument: $1" >&2
+		exit 125
+		;;
+esac
 
 BUILD_PARENT="$(cd "$(dirname "$BUILD_ROOT")" 2>/dev/null && pwd -P)" || fail "build parent does not exist: $(dirname "$BUILD_ROOT")"
 BUILD_BASENAME="$(basename "$BUILD_ROOT")"

@@ -23,6 +23,11 @@ from typing import Callable
 TIMEOUT_EXIT_CODE = 124
 PROCESS_GROUP_CLEANUP_EXIT_CODE = 125
 DEFAULT_TERM_GRACE_SECONDS = 1.0
+DEFAULT_SURVIVOR_EXIT_POLICY = "strict"
+PRESERVE_SURVIVOR_EXIT_POLICY = "preserve-original-on-verified-cleanup"
+SURVIVOR_EXIT_POLICIES = frozenset(
+    {DEFAULT_SURVIVOR_EXIT_POLICY, PRESERVE_SURVIVOR_EXIT_POLICY}
+)
 HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 OWNER_LEASE_PATH_ENV = "TSURI_TITLE_GUARD_OWNER_LEASE_PATH"
 OWNER_LEASE_ID_ENV = "TSURI_TITLE_GUARD_OWNER_LEASE_ID"
@@ -40,6 +45,13 @@ class ProcessIdentityReservationError(OwnerLeaseError):
     def __init__(self, message: str, last_identity: dict[str, str] | None) -> None:
         super().__init__(message)
         self.last_identity = last_identity
+
+
+def validate_survivor_exit_policy(raw_policy: str) -> str:
+    """Accept only an explicit, fail-closed survivor result policy."""
+    if raw_policy not in SURVIVOR_EXIT_POLICIES:
+        raise OwnerLeaseError(f"unknown survivor exit policy: {raw_policy!r}")
+    return raw_policy
 
 
 @dataclass(frozen=True)
@@ -2093,7 +2105,9 @@ def run_command(
     grace_seconds: float,
     log_path: Path,
     echo: bool,
+    survivor_exit_policy: str = DEFAULT_SURVIVOR_EXIT_POLICY,
 ) -> int:
+    survivor_exit_policy = validate_survivor_exit_policy(survivor_exit_policy)
     if not command:
         raise ValueError("command must not be empty")
 
@@ -2223,6 +2237,34 @@ def run_command(
         for signum in HANDLED_SIGNALS:
             signal.signal(signum, signal.SIG_IGN)
 
+    def all_owned_members_are_absent(leader_reaped: bool = False) -> bool:
+        """Require an exact final absence scan before declaring cleanup safe."""
+        try:
+            if saved_identity is not None:
+                if not _saved_members_are_retired(saved_members, saved_identity):
+                    return False
+                # The normal path scans the reserved PGID before reaping the
+                # direct leader.  Emergency recovery has already completed
+                # its authoritative pre-reap scan by the time this callback is
+                # reached; asking _saved_group_is_empty() after reap would
+                # mistake the intentionally absent leader for an unknown
+                # identity and reject a verified cleanup.
+                if not leader_reaped and not _saved_group_is_empty(
+                    int(saved_identity["pgid"]), saved_members, saved_identity
+                ):
+                    return False
+            if lease_configuration is not None and _lease_holders_except_runner(
+                lease_configuration, baseline_lease_holders
+            ):
+                return False
+            if secondary_configuration is not None and _secondary_holders_except_runner(
+                secondary_configuration
+            ):
+                return False
+        except (OwnerLeaseError, OSError, ValueError):
+            return False
+        return True
+
     def coordinated_cleanup() -> bool:
         """Run normal or reservation emergency cleanup exactly once."""
         nonlocal return_code
@@ -2294,6 +2336,10 @@ def run_command(
                         # generation or an unobservable final scan.
                         coordinator.sticky_failure = True
 
+            if cleanup_succeeded:
+                cleanup_succeeded = all_owned_members_are_absent(process_reaped)
+                if not cleanup_succeeded:
+                    coordinator.sticky_failure = True
             if cleanup_succeeded and not process_reaped:
                 coordinator.phase = "wait"
                 reap_process()
@@ -2413,10 +2459,23 @@ def run_command(
                             log_file,
                             f"cleaned surviving owned process after command exit {original_return_code}",
                         )
-                        # A detached holder after a successful direct command
-                        # is still a runner contract failure, even when it was
-                        # recovered successfully.
-                        return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
+                        if survivor_exit_policy == PRESERVE_SURVIVOR_EXIT_POLICY:
+                            # This opt-in is intentionally narrower than
+                            # "cleanup returned true": coordinated_cleanup
+                            # includes precise identity re-checks and this
+                            # final absence scan.  Unknown identity, failed
+                            # recovery, or residue therefore cannot preserve
+                            # the command's result.
+                            return_code = original_return_code
+                            _append_diagnostic(
+                                log_file,
+                                "verified survivor cleanup; preserving command exit "
+                                f"{original_return_code}",
+                            )
+                        else:
+                            # The default strict policy remains a contract
+                            # failure even when every survivor was recovered.
+                            return_code = PROCESS_GROUP_CLEANUP_EXIT_CODE
                     else:
                         _append_diagnostic(
                             log_file,
@@ -2600,6 +2659,14 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     run_parser.add_argument("--term-grace-seconds", default=str(DEFAULT_TERM_GRACE_SECONDS))
     run_parser.add_argument("--log", required=True, type=Path)
     run_parser.add_argument("--echo", action="store_true")
+    run_parser.add_argument(
+        "--survivor-exit-policy",
+        default=DEFAULT_SURVIVOR_EXIT_POLICY,
+        help=(
+            "survivor result policy: strict (default) or "
+            "preserve-original-on-verified-cleanup"
+        ),
+    )
     run_parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser.parse_args(argv)
 
@@ -2625,7 +2692,14 @@ def main(argv: list[str] | None = None) -> int:
         command = list(arguments.command)
         if command and command[0] == "--":
             command = command[1:]
-        return run_command(command, timeout_seconds, grace_seconds, arguments.log, arguments.echo)
+        return run_command(
+            command,
+            timeout_seconds,
+            grace_seconds,
+            arguments.log,
+            arguments.echo,
+            arguments.survivor_exit_policy,
+        )
     except OwnerLeaseError as error:
         print(f"export_command_runner: {error}", file=sys.stderr)
         return PROCESS_GROUP_CLEANUP_EXIT_CODE
