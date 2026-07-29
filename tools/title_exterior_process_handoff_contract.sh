@@ -1038,7 +1038,7 @@ for mutant_label, mutant_source in (
 
 phase_group_scan_success_source = scoped_live_source(
     "\nphase_group_scan_success_capability = phase_individual_signal_capable()",
-    '\nfor error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):',
+    "\n(\n    normal_killpg_expected_status,",
 )
 assert_phase_group_scan_success_expectation_scope(phase_group_scan_success_source)
 
@@ -1166,6 +1166,245 @@ for mutant_label, mutant_source in (
 ):
     assert_phase_group_scan_success_mutant_rejected(mutant_label, mutant_source)
 
+def assert_normal_killpg_lifecycle_expectation_helper_shape(source):
+    """Keep normal killpg lifecycle mapping exact, pure, and bool-only."""
+    tree = ast.parse(source, filename="normal-killpg-lifecycle-helper")
+    helpers = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "normal_killpg_lifecycle_expectations"
+    ]
+    assert len(helpers) == 1 and helpers[0] in tree.body
+    expected = ast.parse(
+        "def normal_killpg_lifecycle_expectations(individual_signal_capable):\n"
+        "    if type(individual_signal_capable) is not bool:\n"
+        "        raise AssertionError(\"normal killpg capability must be a bool\")\n"
+        "    return (124, 1, True, 1, 0) if individual_signal_capable else (125, 0, False, 2, 1)\n"
+    ).body[0]
+    assert ast.dump(helpers[0], include_attributes=False) == ast.dump(
+        expected, include_attributes=False
+    )
+    assert not [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+        and node.id == "normal_killpg_lifecycle_expectations"
+    ]
+
+def assert_normal_killpg_lifecycle_expectation_scope(source):
+    """Require one capability-frozen, top-level two-error-type lifecycle loop."""
+    tree = ast.parse(source, filename="normal-killpg-lifecycle-scope")
+    expected_names = (
+        "normal_killpg_expected_status",
+        "normal_killpg_expected_wait_count",
+        "normal_killpg_expected_result",
+        "normal_killpg_expected_invocation_count",
+        "normal_killpg_expected_emergency_invocations",
+    )
+    relevant_names = {"phase_group_scan_success_capability", *expected_names}
+    stores = [
+        node.id for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Store)
+        and node.id in relevant_names
+    ]
+    assert {name: stores.count(name) for name in relevant_names} == {
+        "phase_group_scan_success_capability": 1,
+        **{name: 1 for name in expected_names},
+    }
+
+    assignments = [
+        node for node in tree.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+    ]
+    capability = [
+        node for node in assignments
+        if isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "phase_group_scan_success_capability"
+    ]
+    assert len(capability) == 1
+    capability_value = capability[0].value
+    assert (
+        isinstance(capability_value, ast.Call)
+        and isinstance(capability_value.func, ast.Name)
+        and capability_value.func.id == "phase_individual_signal_capable"
+        and not capability_value.args
+        and not capability_value.keywords
+    )
+
+    mapping = [
+        node for node in assignments
+        if (
+            isinstance(node.targets[0], ast.Tuple)
+            and len(node.targets[0].elts) == 5
+            and all(isinstance(element, ast.Name) for element in node.targets[0].elts)
+            and [element.id for element in node.targets[0].elts] == list(expected_names)
+        )
+    ]
+    assert len(mapping) == 1
+    mapping_value = mapping[0].value
+    assert (
+        isinstance(mapping_value, ast.Call)
+        and isinstance(mapping_value.func, ast.Name)
+        and mapping_value.func.id == "normal_killpg_lifecycle_expectations"
+        and len(mapping_value.args) == 1
+        and isinstance(mapping_value.args[0], ast.Name)
+        and mapping_value.args[0].id == "phase_group_scan_success_capability"
+        and not mapping_value.keywords
+    )
+
+    expected_iter = ast.parse(
+        '((PermissionError, "permission"), (OSError, "oserror"))',
+        mode="eval",
+    ).body
+    loops = [
+        node for node in tree.body
+        if (
+            isinstance(node, ast.For)
+            and isinstance(node.target, ast.Tuple)
+            and len(node.target.elts) == 2
+            and all(isinstance(element, ast.Name) for element in node.target.elts)
+            and [element.id for element in node.target.elts
+                 if isinstance(element, ast.Name)] == ["error_type", "label"]
+            and ast.dump(node.iter, include_attributes=False)
+            == ast.dump(expected_iter, include_attributes=False)
+        )
+    ]
+    assert len(loops) == 1
+    lifecycle_loop = loops[0]
+    assert tree.body.index(capability[0]) < tree.body.index(mapping[0]) < tree.body.index(
+        lifecycle_loop
+    )
+
+    def direct_calls(name):
+        return [
+            node for node in ast.walk(lifecycle_loop)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+        ]
+
+    case_calls = direct_calls("phase_case_with_trace")
+    assert len(case_calls) == 1
+    case_call = case_calls[0]
+    assert execution_scope_call_names(lifecycle_loop).count("phase_case_with_trace") == 1
+    assert len(lifecycle_loop.body) == 2
+    case_assignment = lifecycle_loop.body[0]
+    assert (
+        isinstance(case_assignment, ast.Assign)
+        and len(case_assignment.targets) == 1
+        and isinstance(case_assignment.targets[0], ast.Tuple)
+        and len(case_assignment.targets[0].elts) == 2
+        and all(isinstance(element, ast.Name) for element in case_assignment.targets[0].elts)
+        and [element.id for element in case_assignment.targets[0].elts]
+        == ["phase_status", "phase_events"]
+        and case_assignment.value is case_call
+    )
+    expected_label = ast.parse('f"normal-killpg-{label}"', mode="eval").body
+    assert (
+        len(case_call.args) == 4
+        and ast.dump(case_call.args[0], include_attributes=False)
+        == ast.dump(expected_label, include_attributes=False)
+        and isinstance(case_call.args[1], ast.Name)
+        and case_call.args[1].id == "phase_direct_code"
+        and isinstance(case_call.args[2], ast.Name)
+        and case_call.args[2].id == "normal_killpg_expected_status"
+        and isinstance(case_call.args[3], ast.Name)
+        and case_call.args[3].id == "reserve_phase_identity"
+    )
+    keyword_values = {
+        keyword.arg: keyword.value for keyword in case_call.keywords
+        if keyword.arg is not None
+    }
+    assert len(case_call.keywords) == 6
+    assert set(keyword_values) == {
+        "killpg_error",
+        "expected_wait_count",
+        "expected_result",
+        "expected_empty_ledgers",
+        "expected_invocation_count",
+        "expected_emergency_invocations",
+    }
+    assert (
+        isinstance(keyword_values["killpg_error"], ast.Name)
+        and keyword_values["killpg_error"].id == "error_type"
+        and isinstance(keyword_values["expected_empty_ledgers"], ast.Constant)
+        and type(keyword_values["expected_empty_ledgers"].value) is bool
+        and keyword_values["expected_empty_ledgers"].value is False
+    )
+    for keyword_name, expected_name in {
+        "expected_wait_count": "normal_killpg_expected_wait_count",
+        "expected_result": "normal_killpg_expected_result",
+        "expected_invocation_count": "normal_killpg_expected_invocation_count",
+        "expected_emergency_invocations": "normal_killpg_expected_emergency_invocations",
+    }.items():
+        assert isinstance(keyword_values[keyword_name], ast.Name)
+        assert keyword_values[keyword_name].id == expected_name
+
+    group_calls = direct_calls("assert_phase_group_failure")
+    assert len(group_calls) == 1
+    group_call = group_calls[0]
+    assert execution_scope_call_names(lifecycle_loop).count("assert_phase_group_failure") == 1
+    expected_group_call = ast.parse(
+        "assert_phase_group_failure(\n"
+        "    phase_events,\n"
+        "    coordinators[-1],\n"
+        "    int(phase_saved_actor_entries()[\"direct-managed\"][\"pgid\"]),\n"
+        "    True,\n"
+        "    include_saved=True,\n"
+        ")"
+    ).body[0].value
+    assert (
+        isinstance(lifecycle_loop.body[1], ast.Expr)
+        and lifecycle_loop.body[1].value is group_call
+        and ast.dump(group_call, include_attributes=False)
+        == ast.dump(expected_group_call, include_attributes=False)
+        and
+        len(group_call.args) == 4
+        and isinstance(group_call.args[0], ast.Name)
+        and group_call.args[0].id == "phase_events"
+        and isinstance(group_call.args[3], ast.Constant)
+        and type(group_call.args[3].value) is bool
+        and group_call.args[3].value is True
+        and len(group_call.keywords) == 1
+        and group_call.keywords[0].arg == "include_saved"
+        and isinstance(group_call.keywords[0].value, ast.Constant)
+        and type(group_call.keywords[0].value.value) is bool
+        and group_call.keywords[0].value.value is True
+    )
+
+    def named_calls(name):
+        return [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+        ]
+
+    def named_loads(name):
+        return [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id == name
+        ]
+
+    assert named_calls("phase_individual_signal_capable") == [capability_value]
+    assert named_loads("phase_individual_signal_capable") == [capability_value.func]
+    assert named_calls("normal_killpg_lifecycle_expectations") == [mapping_value]
+    assert named_loads("normal_killpg_lifecycle_expectations") == [mapping_value.func]
+    capability_loads = named_loads("phase_group_scan_success_capability")
+    assert len(capability_loads) == 2 and capability_loads[-1] is mapping_value.args[0]
+    for expected_name in expected_names:
+        assert len(named_loads(expected_name)) == 1
+
+assert_normal_killpg_lifecycle_expectation_helper_shape(short_lived_outer_source)
+normal_killpg_lifecycle_source = scoped_live_source(
+    "\nphase_group_scan_success_capability = phase_individual_signal_capable()",
+    '\nphase_status, phase_events = phase_case_with_trace(\n    "normal-exec-transition-group-failure"',
+)
+assert_normal_killpg_lifecycle_expectation_scope(normal_killpg_lifecycle_source)
 # Mutation guards prove that the live-family policy cannot regress to a bare
 # event assertion, raw individual ledger expectation, or Linux-only helper.
 for negative_label, negative_source in (
@@ -5623,6 +5862,25 @@ def assert_phase_group_scan_success_expectation_fixture():
 
 assert_phase_group_scan_success_expectation_fixture()
 
+def normal_killpg_lifecycle_expectations(individual_signal_capable):
+    if type(individual_signal_capable) is not bool:
+        raise AssertionError("normal killpg capability must be a bool")
+    return (124, 1, True, 1, 0) if individual_signal_capable else (125, 0, False, 2, 1)
+
+def assert_normal_killpg_lifecycle_expectation_fixture():
+    """Exercise both normal killpg lifecycle outcomes without side effects."""
+    assert normal_killpg_lifecycle_expectations(True) == (124, 1, True, 1, 0)
+    assert normal_killpg_lifecycle_expectations(False) == (125, 0, False, 2, 1)
+    for invalid in (None, 0, 1, "linux", object()):
+        try:
+            normal_killpg_lifecycle_expectations(invalid)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("invalid normal killpg capability was accepted")
+
+assert_normal_killpg_lifecycle_expectation_fixture()
+
 def assert_phase_individual_signal_matrix(
     events,
     signum,
@@ -6141,14 +6399,25 @@ for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
         (saved_actor[1], str(actors["saved-only"]["process_generation"])),
     }, (phase_signum, phase_events)
 
+(
+    normal_killpg_expected_status,
+    normal_killpg_expected_wait_count,
+    normal_killpg_expected_result,
+    normal_killpg_expected_invocation_count,
+    normal_killpg_expected_emergency_invocations,
+) = normal_killpg_lifecycle_expectations(phase_group_scan_success_capability)
 for error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):
     phase_status, phase_events = phase_case_with_trace(
         f"normal-killpg-{label}",
         phase_direct_code,
-        124,
+        normal_killpg_expected_status,
         reserve_phase_identity,
         killpg_error=error_type,
+        expected_wait_count=normal_killpg_expected_wait_count,
+        expected_result=normal_killpg_expected_result,
         expected_empty_ledgers=False,
+        expected_invocation_count=normal_killpg_expected_invocation_count,
+        expected_emergency_invocations=normal_killpg_expected_emergency_invocations,
     )
     assert_phase_group_failure(
         phase_events,
