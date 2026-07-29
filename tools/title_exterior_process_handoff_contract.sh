@@ -1484,10 +1484,10 @@ def assert_exec_candidate_priority_fixture():
             "generation": f"linux:{pid}", "pgid": str(pgid),
         }
 
-    old_a = identity(701, "A-old")
+    old_a = identity(700, "A-old")
     b = identity(702, "B")
-    latest_a = identity(701, "A-new")
-    current_a = identity(701, "A-current")
+    latest_a = identity(700, "A-new")
+    current_a = identity(700, "A-current")
     calls = []
     coordinator = runner._CleanupCoordinator()
     original_boundary = runner._leader_boundary_is_reserved
@@ -1499,7 +1499,7 @@ def assert_exec_candidate_priority_fixture():
     try:
         runner._leader_boundary_is_reserved = lambda _identity: "live"
         runner._verified_group_members = lambda *_args: [current_a]
-        runner._process_identity = lambda pid: current_a if int(pid) == 701 else None
+        runner._process_identity = lambda pid: current_a if int(pid) == 700 else None
         def record_saved_signal(candidate, signum, ledger):
             if ledger is not None:
                 ledger.add((int(candidate["pid"]), candidate["generation"]))
@@ -1523,11 +1523,11 @@ def assert_exec_candidate_priority_fixture():
         else:
             raise AssertionError("group syscall failure did not remain an OwnerLeaseError")
         assert {(pid, command) for pid, _start, command, _signum in calls} == {
-            (701, "A-current"), (702, "B")
+            (700, "A-current"), (702, "B")
         }
         assert len(calls) == 2
         assert coordinator.term_group_ledger == {700}
-        assert coordinator.term_direct_ledger == {(701, "linux:701")}
+        assert coordinator.term_direct_ledger == {(700, "linux:700")}
         assert coordinator.term_process_ledger == {(702, "linux:702")}
         assert not coordinator.group_covered.get(runner.signal.SIGTERM, set())
         assert coordinator.group_unverified.get(runner.signal.SIGTERM) == {700}
@@ -1551,11 +1551,11 @@ def assert_exec_candidate_priority_fixture():
         else:
             raise AssertionError("saved-only fallback did not remain an OwnerLeaseError")
         assert {(pid, command) for pid, _start, command, _signum in calls} == {
-            (701, "A-new"), (702, "B")
+            (700, "A-new"), (702, "B")
         }
         assert len(calls) == 2
         assert coordinator_without_current.term_group_ledger == {700}
-        assert coordinator_without_current.term_direct_ledger == {(701, "linux:701")}
+        assert coordinator_without_current.term_direct_ledger == {(700, "linux:700")}
         assert coordinator_without_current.term_process_ledger == {(702, "linux:702")}
         assert not coordinator_without_current.group_covered.get(runner.signal.SIGTERM, set())
         assert coordinator_without_current.group_unverified.get(runner.signal.SIGTERM) == {700}
@@ -1578,19 +1578,19 @@ def assert_exec_candidate_priority_fixture():
         )
         assert success_calls == [(700, runner.signal.SIGTERM)]
         assert success_coordinator.group_covered[runner.signal.SIGTERM] == {
-            (701, "linux:701"), (702, "linux:702")
+            (700, "linux:700"), (702, "linux:702")
         }
         assert not success_coordinator.term_direct_ledger
         assert not success_coordinator.term_process_ledger
         assert not success_coordinator.group_unverified.get(runner.signal.SIGTERM, set())
 
         merge_members = []
-        observations = iter(([identity(701, "A")], [identity(701, "B")], [identity(701, "A")]))
+        observations = iter(([identity(700, "A")], [identity(700, "B")], [identity(700, "A")]))
         runner._process_group_members = lambda _group: next(observations)
         for _attempt in range(3):
             runner._merge_process_group_members(700, merge_members, old_a)
         assert len(merge_members) == 1
-        assert merge_members[0]["pid"] == 701
+        assert merge_members[0]["pid"] == 700
         assert merge_members[0]["command"] == "A"
     finally:
         runner._leader_boundary_is_reserved = original_boundary
