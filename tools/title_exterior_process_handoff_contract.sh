@@ -2271,6 +2271,7 @@ cleanup() {
                 [[ -z "$generation_new_state" || "$generation_new_state" == Z* ]] && break
                 sleep 0.01
             done
+            [[ -z "$generation_new_state" || "$generation_new_state" == Z* ]] || generation_cleanup_failed=1
         else
             generation_cleanup_failed=1
         fi
@@ -2592,7 +2593,11 @@ def cleanup_detached_holder():
         try:
             record = json.loads(detached_holder_record.read_text(encoding="utf-8"))
             pid = int(record["pid"])
-            identity = {"start": record["start"], "pgid": record["pgid"]}
+            identity = {
+                "start": record["start"],
+                "generation": record["generation"],
+                "pgid": record["pgid"],
+            }
         except (OSError, ValueError, KeyError, json.JSONDecodeError):
             return
     if pid is not None and identity is not None:
@@ -6442,7 +6447,7 @@ phase_status, phase_events = phase_case_with_trace(
 assert phase_exec_release.exists()
 assert coordinators[-1].failure
 assert not coordinators[-1].result
-assert coordinators[-1].last_cleanup_result is False
+assert coordinators[-1].last_cleanup_result is None
 assert_phase_group_failure(
     phase_events,
     coordinators[-1],
@@ -6753,16 +6758,73 @@ run_case(
 assert live_pid.exists()
 
 scan_pid = root / "scan.pid"
-scan_code = f"import pathlib, os, time; pathlib.Path({str(scan_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
-run_case(
-    "identity-scan-error",
-    scan_code,
-    125,
-    reserve_while_live,
-    scan_error=True,
-    expected_invocation_count=1,
-    expected_emergency_invocations=1,
+scan_term = root / "scan.term"
+scan_code = (
+    f"import pathlib, os, signal, time; "
+    f"pid=pathlib.Path({str(scan_pid)!r}); term=pathlib.Path({str(scan_term)!r}); "
+    "signal.signal(signal.SIGTERM, lambda *_: (term.write_text('term'), os._exit(0))); "
+    "pid.write_text(str(os.getpid())); time.sleep(30)"
 )
+identity_direct_record = None
+
+def remember_identity_direct(process_id, initial_identity):
+    global identity_direct_record
+    identity = initial_identity or runner._process_identity(process_id)
+    if identity is None or not identity.get("generation"):
+        raise AssertionError("identity fixture direct generation was unavailable")
+    identity_direct_record = {
+        "pid": int(process_id),
+        "generation": str(identity["generation"]),
+    }
+
+def reap_identity_direct():
+    global identity_direct_record
+    if identity_direct_record is None:
+        return True
+    saved = identity_direct_record
+    if not reap_direct_child_exact(saved["pid"], saved["generation"]):
+        return False
+    identity_direct_record = None
+    return True
+
+def reserve_identity_scan_error(process_id, initial_identity):
+    remember_identity_direct(process_id, initial_identity)
+    raise runner.ProcessIdentityReservationError("fixture scan-error child", None)
+
+def reserve_identity_detached_holder(process_id, initial_identity):
+    remember_identity_direct(process_id, initial_identity)
+    wait_for_zombie(process_id)
+    raise runner.ProcessIdentityReservationError("fixture detached child", None)
+
+atexit.register(reap_identity_direct)
+
+try:
+    run_case(
+        "identity-scan-error",
+        scan_code,
+        125,
+        reserve_identity_scan_error,
+        scan_error=True,
+        expected_wait_count=phase_group_scan_success_expected_wait_count,
+        expected_result=phase_group_scan_success_expected_result,
+        expected_invocation_count=1,
+        expected_emergency_invocations=1,
+    )
+    assert identity_direct_record is not None
+    scan_direct = dict(identity_direct_record)
+    assert int(scan_pid.read_text()) == scan_direct["pid"]
+    scan_state = runner._process_field(scan_direct["pid"], "stat")
+    scan_current = runner._process_identity(scan_direct["pid"])
+    if phase_group_scan_success_capability:
+        assert scan_term.read_text(encoding="utf-8") == "term"
+        assert not scan_state
+    else:
+        assert not scan_term.exists()
+        assert scan_current is not None
+        assert scan_current["generation"] == scan_direct["generation"]
+        assert scan_state and not scan_state.startswith("Z")
+finally:
+    assert reap_identity_direct()
 
 detached_pid = root / "detached.pid"
 detached_ready = root / "detached.ready"
@@ -6774,31 +6836,64 @@ detached_holder_code = (
     "ready.write_text(str(__import__('os').getpid())); time.sleep(30)"
 )
 detached_code = (
-    f"import importlib.util, json, os, pathlib, subprocess, sys, time; "
-    f"_generation_spec=importlib.util.spec_from_file_location('detached_generation_runner', {str(runner_path)!r}); "
-    "_generation_runner=importlib.util.module_from_spec(_generation_spec); sys.modules[_generation_spec.name]=_generation_runner; _generation_spec.loader.exec_module(_generation_runner); "
-    f"pid=pathlib.Path({str(detached_pid)!r}); "
-    f"record=pathlib.Path({str(detached_holder_record)!r}); "
-    f"child=subprocess.Popen([sys.executable, '-c', {detached_holder_code!r}, {str(detached_ready)!r}, {str(detached_term)!r}], pass_fds=(9,), start_new_session=True); "
-    "pid.write_text(str(child.pid)); "
-    "record.write_text(json.dumps({'pid': child.pid, 'start': subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(child.pid)], text=True).strip(), 'generation': _generation_runner._precise_generation_token(child.pid), 'pgid': os.getpgid(child.pid)}) + chr(10)); "
-    "time.sleep(0.1)"
+    f"import importlib.util, json, os, pathlib, subprocess, sys, time;\n"
+    f"_generation_spec=importlib.util.spec_from_file_location('detached_generation_runner', {str(runner_path)!r});\n"
+    "_generation_runner=importlib.util.module_from_spec(_generation_spec); sys.modules[_generation_spec.name]=_generation_runner; _generation_spec.loader.exec_module(_generation_runner);\n"
+    f"pid=pathlib.Path({str(detached_pid)!r});\n"
+    f"record=pathlib.Path({str(detached_holder_record)!r});\n"
+    "published=False\n"
+    "child=None\n"
+    "try:\n"
+    f"    child=subprocess.Popen([sys.executable, '-c', {detached_holder_code!r}, {str(detached_ready)!r}, {str(detached_term)!r}], pass_fds=(9,), start_new_session=True)\n"
+    "    pid.write_text(str(child.pid))\n"
+    "    record.write_text(json.dumps({'pid': child.pid, 'start': subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(child.pid)], text=True).strip(), 'generation': _generation_runner._precise_generation_token(child.pid), 'pgid': os.getpgid(child.pid)}) + chr(10))\n"
+    "    published=True\n"
+    "    time.sleep(0.1)\n"
+    "finally:\n"
+    "    if child is not None and not published:\n"
+    "        try:\n"
+    "            child.kill()\n"
+    "        except ProcessLookupError:\n"
+    "            pass\n"
+    "        child.wait()\n"
 )
-run_case(
-    "identity-detached-holder",
-    detached_code,
-    125,
-    reserve_after_exit,
-    expected_invocation_count=1,
-    expected_emergency_invocations=1,
-)
+try:
+    run_case(
+        "identity-detached-holder",
+        detached_code,
+        125,
+        reserve_identity_detached_holder,
+        expected_wait_count=phase_group_scan_success_expected_wait_count,
+        expected_result=phase_group_scan_success_expected_result,
+        expected_invocation_count=1,
+        expected_emergency_invocations=1,
+    )
+finally:
+    assert reap_identity_direct()
 detached_record = json.loads(detached_holder_record.read_text(encoding="utf-8"))
 detached_holder_pid = int(detached_record["pid"])
 detached_holder_identity = {
     "start": detached_record["start"],
+    "generation": detached_record["generation"],
     "pgid": detached_record["pgid"],
 }
-assert detached_pid.exists() and detached_term.exists()
+assert detached_pid.exists()
+assert int(detached_pid.read_text()) == detached_holder_pid
+detached_holder_state = runner._process_field(detached_holder_pid, "stat")
+detached_holder_current = runner._process_identity(detached_holder_pid)
+if phase_group_scan_success_capability:
+    assert detached_term.read_text(encoding="utf-8") == "term"
+    for _attempt in range(200):
+        detached_holder_state = runner._process_field(detached_holder_pid, "stat")
+        if not detached_holder_state:
+            break
+        time.sleep(0.01)
+    assert not detached_holder_state
+else:
+    assert not detached_term.exists()
+    assert detached_holder_current is not None and detached_holder_current["generation"] == detached_holder_identity["generation"]
+    assert detached_holder_state and not detached_holder_state.startswith("Z")
+assert retire_verified_pair(detached_holder_pid, detached_holder_identity)
 detached_pid_value = int(detached_pid.read_text())
 state = ""
 for _attempt in range(200):
@@ -7003,6 +7098,24 @@ fi
 echo "title_exterior_process_handoff_contract: nested handoff env isolated"
 
 if [[ "$lease_generation_focus" == "1" ]]; then
+generation_individual_signal_capable="$(python3 - "$ROOT/tools/export_command_runner.py" <<'PY'
+import importlib.util
+import sys
+
+runner_path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("generation_capability_runner", runner_path)
+if spec is None or spec.loader is None:
+    raise SystemExit(125)
+runner = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = runner
+spec.loader.exec_module(runner)
+print(int(
+    sys.platform.startswith("linux")
+    and hasattr(runner.os, "pidfd_open")
+    and hasattr(runner.signal, "pidfd_send_signal")
+))
+PY
+)"
 generation_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_generation.XXXXXX)"
 generation_baseline_script="$generation_root/baseline.py"
 generation_holder_script="$generation_root/holder.py"
@@ -7080,23 +7193,34 @@ if spec is None or spec.loader is None:
 runner = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = runner
 spec.loader.exec_module(runner)
-child = subprocess.Popen(
-    [sys.executable, str(holder), str(ready), str(new_term)],
-    close_fds=True,
-    pass_fds=(9,),
-    start_new_session=True,
-)
-pid = child.pid
-fields = {
-    "pid": pid,
-    "start": subprocess.check_output(["ps", "-o", "lstart=", "-p", str(pid)], text=True).strip(),
-    "generation": runner._precise_generation_token(pid),
-    "parent": subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], text=True).strip(),
-    "group": subprocess.check_output(["ps", "-o", "pgid=", "-p", str(pid)], text=True).strip(),
-    "command": subprocess.check_output(["ps", "-o", "command=", "-p", str(pid)], text=True).strip(),
-}
-pid_file.write_text(str(pid), encoding="utf-8")
-identity_file.write_text(json.dumps(fields, sort_keys=True) + "\n", encoding="utf-8")
+published = False
+child = None
+try:
+    child = subprocess.Popen(
+        [sys.executable, str(holder), str(ready), str(new_term)],
+        close_fds=True,
+        pass_fds=(9,),
+        start_new_session=True,
+    )
+    pid = child.pid
+    fields = {
+        "pid": pid,
+        "start": subprocess.check_output(["ps", "-o", "lstart=", "-p", str(pid)], text=True).strip(),
+        "generation": runner._precise_generation_token(pid),
+        "parent": subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], text=True).strip(),
+        "group": subprocess.check_output(["ps", "-o", "pgid=", "-p", str(pid)], text=True).strip(),
+        "command": subprocess.check_output(["ps", "-o", "command=", "-p", str(pid)], text=True).strip(),
+    }
+    pid_file.write_text(str(pid), encoding="utf-8")
+    identity_file.write_text(json.dumps(fields, sort_keys=True) + "\n", encoding="utf-8")
+    published = True
+finally:
+    if child is not None and not published:
+        try:
+            child.kill()
+        except ProcessLookupError:
+            pass
+        child.wait()
 for _attempt in range(200):
     if ready.exists():
         break
@@ -7146,13 +7270,27 @@ fields = json.load(open(sys.argv[1], encoding="utf-8"))
 print("\t".join(str(fields[key]) for key in ("pid", "generation", "parent", "group", "command")))
 PY
 )
+[[ "$(<"$generation_new_pid_file")" == "$generation_new_pid" ]]
 if [[ "$generation_status" != "125" ]]; then
     echo "lease generation expected survivor cleanup rc=125, got rc=$generation_status" >&2
     exit 125
 fi
-if [[ ! -s "$generation_new_term" ]]; then
-    echo "lease generation detached holder did not receive TERM" >&2
-    exit 125
+if [[ "$generation_individual_signal_capable" == "1" ]]; then
+    if [[ "$(<"$generation_new_term")" != "term" ]]; then
+        echo "lease generation detached holder did not receive exact TERM" >&2
+        exit 125
+    fi
+else
+    if [[ -e "$generation_new_term" ]]; then
+        echo "lease generation baseline-protected holder received TERM" >&2
+        exit 125
+    fi
+    generation_new_state="$(ps -o stat= -p "$generation_new_pid" 2>/dev/null | tr -d ' ' || true)"
+    generation_new_generation_now="$(precise_generation_for_pid "$generation_new_pid" 2>/dev/null || true)"
+    if [[ -z "$generation_new_state" || "$generation_new_state" == Z* || "$generation_new_generation_now" != "$generation_new_generation" ]]; then
+        echo "lease generation detached holder was not the same-generation live PID" >&2
+        exit 125
+    fi
 fi
 generation_current_start="$(precise_generation_for_pid "$generation_baseline_pid" 2>/dev/null || true)"
 generation_current_group="$(ps -o pgid= -p "$generation_baseline_pid" 2>/dev/null | tr -d ' ' || true)"
@@ -7161,14 +7299,16 @@ if ! kill -0 "$generation_baseline_pid" 2>/dev/null || [[ "$generation_current_s
     echo "lease generation baseline holder was not preserved without signal" >&2
     exit 125
 fi
+if [[ "$generation_individual_signal_capable" == "1" ]]; then
 for _generation_attempt in $(seq 1 200); do
     generation_new_state="$(ps -o stat= -p "$generation_new_pid" 2>/dev/null | tr -d ' ' || true)"
     [[ -z "$generation_new_state" ]] && break
     sleep 0.01
 done
 if [[ -n "$generation_new_state" ]]; then
-    echo "lease generation detached holder remained: $generation_new_state" >&2
+    echo "lease generation detached holder did not disappear: $generation_new_state" >&2
     exit 125
+fi
 fi
 echo "title_exterior_process_handoff_contract: lease generation baseline preserved, new holder cleaned root=$generation_root"
 fi
