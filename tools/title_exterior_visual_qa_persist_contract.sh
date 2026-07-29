@@ -169,6 +169,7 @@ run_process_contract_focus() {
         if [[ "$case_status" == "0" ]] && rg -q 'runner identity mismatch refused TERM/KILL pass' <<<"$case_output"; then
           :
         else
+          [[ -z "$case_output" ]] || printf '%s\n' "$case_output" >&2
           case_status=125
         fi
         ;;
