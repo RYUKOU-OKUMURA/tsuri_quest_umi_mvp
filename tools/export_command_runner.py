@@ -495,10 +495,32 @@ def _precise_generation_snapshot(process_id: int) -> str | None:
     """Read a generation or distinguish an absent/churned PID from failure."""
     try:
         return _precise_generation_token(process_id)
-    except OwnerLeaseError:
-        if _candidate_churn(process_id):
+    except OwnerLeaseError as generation_error:
+        # A failed precise read is not itself evidence that a PID retired.
+        # In particular, Darwin's proc_pidinfo can reject an unreaped zombie
+        # while kill(pid, 0) still succeeds.  Only a current zombie state or
+        # a second check that proves the PID is absent may cross this boundary.
+        try:
+            state = _process_field(process_id, "stat")
+        except OwnerLeaseError:
+            raise generation_error
+        if state.startswith("Z"):
             return None
-        raise
+        if state:
+            raise generation_error
+        try:
+            os.kill(process_id, 0)
+        except ProcessLookupError:
+            return None
+        except PermissionError as error:
+            raise OwnerLeaseError(
+                "process retirement could not be verified after generation failure"
+            ) from error
+        except OSError as error:
+            raise OwnerLeaseError(
+                "process retirement inspection failed after generation failure"
+            ) from error
+        raise generation_error
 
 
 def _process_identity(process_id: int) -> dict[str, str] | None:
