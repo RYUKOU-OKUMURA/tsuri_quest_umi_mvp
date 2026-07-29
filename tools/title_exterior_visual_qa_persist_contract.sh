@@ -5,6 +5,51 @@ set -euo pipefail
 # deterministic same-state helper. It must never resurrect title_visual_qa's
 # retired live-after cp path, even when the old environment flag is present.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+run_cross_interface_static_check() {
+  local persist="$ROOT/tools/title_exterior_visual_qa_persist.sh"
+  local runner="$ROOT/tools/export_command_runner.py"
+  local self_test="$ROOT/tools/export_command_runner_self_test.py"
+  local late="$ROOT/tools/title_exterior_persist_late_descendant_contract.sh"
+  local selector retired_interface
+  local retired_runner_lease='--runner-lease-index0-'negative
+  local retired_outer_identity='--outer-runner-identity-'focus
+  local retired_detached='--production-detached-'focus
+  local retired_mode='TSURI_PERSIST_CONTRACT_MODE=runner_identity_'contract
+  local retired_diagnostic='persist cleanup refused TERM for an unverifiable '"outer runner"
+  for retired_interface in \
+    "$retired_runner_lease" "$retired_outer_identity" "$retired_detached" \
+    "$retired_mode" "$retired_diagnostic"; do
+    if rg -q --fixed-strings -- "$retired_interface" "$persist" "$late" "$self_test" "$0"; then
+      return 125
+    fi
+  done
+  for selector in \
+    --pending-before-generation-fixture \
+    --retired-candidate-static-fixture \
+    --managed-completion-static-fixtures \
+    --consumer-cleanup-authority-static-fixtures; do
+    rg -q --fixed-strings -- "$selector" "$persist" || return 125
+  done
+  rg -q --fixed-strings 'if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "runner_identity_negative" ]]; then' "$persist" || return 125
+  rg -q --fixed-strings 'runner identity mismatch refused TERM/KILL pass' "$persist" || return 125
+  rg -q --fixed-strings 'persist signal refused TERM for an unverified outer runner identity' "$persist" || return 125
+  rg -q --fixed-strings 'core_keys = ("pid", "pgid", "ppid", "start", "generation", "command")' "$persist" || return 125
+  rg -q --fixed-strings 'lease_keys = ("lease", "lease_id")' "$persist" || return 125
+  for producer_key in pid pgid ppid start generation command; do
+    rg -q --fixed-strings "\"$producer_key\":" "$runner" || return 125
+  done
+  rg -q --fixed-strings 'payload["lease"]' "$runner" || return 125
+  rg -q --fixed-strings 'payload["lease_id"]' "$runner" || return 125
+  rg -q --fixed-strings 'title_exterior_process_handoff_contract.sh"; then' "$0" || return 125
+  rg -q --fixed-strings -- '--process-contract-focus' "$self_test" || return 125
+  echo "title_exterior_visual_qa_persist_contract: cross-interface static pass"
+}
+
+if [[ "${1:-}" == "--cross-interface-static-focus" && "$#" -eq 1 ]]; then
+  run_cross_interface_static_check
+  exit $?
+fi
 runner_identity_focus=0
 if [[ "${1:-}" == "--runner-identity-focus" && "$#" -eq 1 ]]; then
   runner_identity_focus=1
@@ -24,7 +69,6 @@ import sys
 
 destination = sys.argv[1]
 patterns = (
-    "tsuri_title_persist_runner_lease_index0.*",
     "tsuri_title_lease_duplicate_signal.*",
     "tsuri_title_lease_unsaved_reservation.*",
     "tsuri_title_lease_post_spawn_error.*",
@@ -35,7 +79,6 @@ patterns = (
     "tsuri_handoff_external.*",
     "tsuri_title_process_handoff_existing_symlink.*",
     "tsuri_title_process_handoff_transition.*",
-    "tsuri_title_persist_outer_runner_identity_focus.*",
 )
 records = []
 for name in sorted(os.listdir("/private/tmp")):
@@ -68,14 +111,20 @@ PY
 }
 
 run_process_contract_focus() {
-  local before after case_status overall_status=0 label
+  local before after case_status overall_status=0 label case_output
+  run_cross_interface_static_check
   before="$(mktemp "${TMPDIR:-/tmp}/tsuri_process_contract_before.XXXXXX")"
   after="$(mktemp "${TMPDIR:-/tmp}/tsuri_process_contract_after.XXXXXX")"
   process_contract_snapshot "$before"
-  for label in runner-lease-index0 duplicate-signal unsaved-reservation post-spawn-inspection process-handoff outer-runner-identity; do
+  for label in consumer-cleanup-authority duplicate-signal unsaved-reservation post-spawn-inspection process-handoff runner-identity-negative; do
     case "$label" in
-      runner-lease-index0)
-        if bash "$ROOT/tools/title_exterior_visual_qa_persist.sh" --runner-lease-index0-negative; then case_status=0; else case_status=$?; fi
+      consumer-cleanup-authority)
+        if case_output="$(bash "$ROOT/tools/title_exterior_visual_qa_persist.sh" --consumer-cleanup-authority-static-fixtures 2>&1)"; then case_status=0; else case_status=$?; fi
+        if [[ "$case_status" == "0" ]] && rg -q '^title_exterior_visual_qa_persist: consumer cleanup authority static fixtures pass$' <<<"$case_output"; then
+          :
+        else
+          case_status=125
+        fi
         ;;
       duplicate-signal)
         if bash "$ROOT/tools/title_exterior_lease_negative_contract.sh" --duplicate-signal-focus; then case_status=0; else case_status=$?; fi
@@ -89,16 +138,12 @@ run_process_contract_focus() {
       process-handoff)
         if bash "$ROOT/tools/title_exterior_process_handoff_contract.sh"; then case_status=0; else case_status=$?; fi
         ;;
-      outer-runner-identity)
-        if TSURI_TITLE_EXTERIOR_FOCUS_TARGET=zombie bash "$ROOT/tools/title_exterior_visual_qa_persist.sh" --outer-runner-identity-focus; then
-          case_status=125
-          echo "title_exterior_visual_qa_persist_contract: outer-runner-identity expected rc=143, got rc=0" >&2
+      runner-identity-negative)
+        if case_output="$(TSURI_PERSIST_CONTRACT_MODE=runner_identity_negative bash "$ROOT/tools/title_exterior_visual_qa_persist.sh" 2>&1)"; then case_status=0; else case_status=$?; fi
+        if [[ "$case_status" == "0" ]] && rg -q 'runner identity mismatch refused TERM/KILL pass' <<<"$case_output"; then
+          :
         else
-          case_status=$?
-          if [[ "$case_status" == "143" ]]; then
-            echo "title_exterior_visual_qa_persist_contract: outer-runner-identity expected rc=143"
-            case_status=0
-          fi
+          case_status=125
         fi
         ;;
     esac
@@ -689,12 +734,11 @@ if rg -n 'mktemp .*XXXXXX\.log' "$ROOT/tools/title_exterior_visual_qa_persist.sh
 fi
 
 set +e
-TSURI_PERSIST_CONTRACT_MODE=runner_identity_contract \
+TSURI_PERSIST_CONTRACT_MODE=runner_identity_negative \
   "$fixture_tools/title_exterior_visual_qa_persist.sh" >"$fixture_root/runner_identity_negative.log" 2>&1
-runner_identity_contract_status=$?
+runner_identity_negative_status=$?
 set -e
-[[ "$runner_identity_contract_status" == "0" ]] || { echo "runner identity transition contract expected rc0, got $runner_identity_contract_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
-rg -q 'runner command transition accepted; TERM/KILL deferred until identity restore' "$fixture_root/runner_identity_negative.log"
+[[ "$runner_identity_negative_status" == "0" ]] || { echo "runner identity negative contract expected rc0, got $runner_identity_negative_status" >&2; cat "$fixture_root/runner_identity_negative.log" >&2; exit 1; }
 rg -q 'runner identity mismatch refused TERM/KILL pass' "$fixture_root/runner_identity_negative.log"
 if [[ "$runner_identity_focus" == "1" ]]; then
   echo "title_exterior_visual_qa_persist_contract: runner-identity-focus pass rc=0 process/root=0"

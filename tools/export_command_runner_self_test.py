@@ -18,6 +18,7 @@ RUNNER = Path(__file__).with_name("export_command_runner.py").resolve()
 NEGATIVE_LOG_CONTRACT = Path(__file__).with_name("export_negative_log_contract.py").resolve()
 EXPORT_SCRIPT = Path(__file__).with_name("export_launch_verify.sh").resolve()
 PERSIST_CONTRACT_SCRIPT = Path(__file__).with_name("title_exterior_visual_qa_persist_contract.sh").resolve()
+PERSIST_SCRIPT = Path(__file__).with_name("title_exterior_visual_qa_persist.sh").resolve()
 
 
 # 負fixtureのERRORは個別ログで検証し、正式exportの集約stdoutへreplayしない。
@@ -471,10 +472,12 @@ process_contract = subprocess.run(
 )
 assert process_contract.returncode == 0, process_contract
 assert b"process-contract-focus pass prefix-residue=0" in process_contract.stdout, process_contract.stdout
+assert b"process focus consumer-cleanup-authority rc=0" in process_contract.stdout, process_contract.stdout
+assert b"process focus runner-identity-negative rc=0" in process_contract.stdout, process_contract.stdout
 assert b"title_exterior_process_handoff_contract: nested handoff env isolated" in process_contract.stdout, process_contract.stdout
 assert b"title_exterior_process_handoff_contract: shebang transition verified" in process_contract.stdout, process_contract.stdout
+assert b"persist signal refused TERM for an unverified outer runner identity" in PERSIST_SCRIPT.read_bytes()
 expected_process_contract_diagnostics = (
-    b"persist cleanup refused TERM for an unverifiable outer runner",
     b"export_command_runner: handoff record already exists:",
     b"export_command_runner: handoff record parent contains a symlink:",
     b"export_command_runner: handoff record path is not a local regular-file target:",
