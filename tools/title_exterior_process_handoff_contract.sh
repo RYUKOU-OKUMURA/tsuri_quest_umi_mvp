@@ -2046,6 +2046,8 @@ def assert_sticky_main_orchestration_fixture():
     original_emergency = runner._emergency_cleanup_reserved_child
     original_retired = runner._saved_members_are_retired
     original_owner_configuration = runner._owner_lease_configuration
+    original_verified_group_members = runner._verified_group_members
+    original_secondary_holders = runner._secondary_holders_except_runner
     class MockProcess:
         pid = 1811
         args = ["mock-managed-child"]
@@ -2070,6 +2072,16 @@ def assert_sticky_main_orchestration_fixture():
         return dict(identity) if int(pid) == process.pid else None
     def mock_timeout(*_args, **_kwargs):
         raise subprocess.TimeoutExpired(["mock-managed-child"], 2)
+    group_scan_calls = []
+    def mock_verified_group_members(process_group_id, saved_members, saved_identity):
+        group_scan_calls.append(
+            (
+                int(process_group_id),
+                [dict(member) for member in saved_members],
+                dict(saved_identity),
+            )
+        )
+        return []
     try:
         runner.subprocess.Popen = mock_popen
         runner._process_identity = mock_identity
@@ -2079,6 +2091,11 @@ def assert_sticky_main_orchestration_fixture():
         runner._emergency_cleanup_reserved_child = lambda *_args, **_kwargs: True
         runner._saved_members_are_retired = lambda *_args, **_kwargs: True
         runner._owner_lease_configuration = lambda: None
+        runner._verified_group_members = mock_verified_group_members
+        # The log-FD scan is outside this fixture's ownership concern.  Keep
+        # the full Popen replacement pure on Darwin, where that scan uses
+        # subprocess.run/lsof, without changing production behavior.
+        runner._secondary_holders_except_runner = lambda *_args, **_kwargs: []
         status = runner.main([
             "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
             "--log", str(orchestration_log), "--", sys.executable, "-c", "pass",
@@ -2093,6 +2110,16 @@ def assert_sticky_main_orchestration_fixture():
         assert "cleanup coordinator failed" in log_text
         assert "timeout after" not in log_text
         assert "cleaned surviving owned process" not in log_text
+        assert len(group_scan_calls) == 1
+        scanned_pgid, scanned_members, scanned_identity = group_scan_calls[0]
+        assert scanned_pgid == process.pid == 1811
+        assert scanned_identity["pid"] == identity["pid"]
+        assert scanned_identity["generation"] == identity["generation"]
+        assert scanned_identity["pgid"] == identity["pgid"]
+        assert len(scanned_members) == 1
+        assert scanned_members[0]["pid"] == identity["pid"]
+        assert scanned_members[0]["generation"] == identity["generation"]
+        assert scanned_members[0]["pgid"] == identity["pgid"]
     finally:
         runner.subprocess.Popen = original_popen
         runner._process_identity = original_identity
@@ -2102,6 +2129,8 @@ def assert_sticky_main_orchestration_fixture():
         runner._emergency_cleanup_reserved_child = original_emergency
         runner._saved_members_are_retired = original_retired
         runner._owner_lease_configuration = original_owner_configuration
+        runner._verified_group_members = original_verified_group_members
+        runner._secondary_holders_except_runner = original_secondary_holders
 
 assert_sticky_main_orchestration_fixture()
 
