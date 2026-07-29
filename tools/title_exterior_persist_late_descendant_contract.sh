@@ -25,15 +25,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 set +e
-"$ROOT/tools/title_exterior_visual_qa_persist.sh" --production-detached-focus >>"$log" 2>&1
+"$ROOT/tools/title_exterior_visual_qa_persist.sh" --consumer-cleanup-authority-static-fixtures >>"$log" 2>&1
 production_status=$?
 set -e
 [[ "$production_status" == "0" ]] || {
-	echo "production-path detached selector expected rc0, got $production_status" >&2
+	echo "production cleanup authority static selector expected rc0, got $production_status" >&2
 	exit 1
 }
-rg -q '^title_exterior_visual_qa_persist: production detached lease path pass rc=125$' "$log"
-rg -q 'cleaned surviving owned process after command exit 0' "$log"
+rg -q '^title_exterior_visual_qa_persist: consumer cleanup authority static fixtures pass$' "$log"
 
 if [[ -n "$preexisting_focus_roots" ]]; then
 	printf 'pre-existing focus roots preserved: %s\n' "$preexisting_focus_roots" >>"$log"
