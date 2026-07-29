@@ -10,7 +10,20 @@ run_cross_interface_static_check() {
   local persist="$ROOT/tools/title_exterior_visual_qa_persist.sh"
   local runner="$ROOT/tools/export_command_runner.py"
   local self_test="$ROOT/tools/export_command_runner_self_test.py"
-  local selector
+  local late="$ROOT/tools/title_exterior_persist_late_descendant_contract.sh"
+  local selector retired_interface
+  local retired_runner_lease='--runner-lease-index0-'negative
+  local retired_outer_identity='--outer-runner-identity-'focus
+  local retired_detached='--production-detached-'focus
+  local retired_mode='TSURI_PERSIST_CONTRACT_MODE=runner_identity_'contract
+  local retired_diagnostic='persist cleanup refused TERM for an unverifiable '"outer runner"
+  for retired_interface in \
+    "$retired_runner_lease" "$retired_outer_identity" "$retired_detached" \
+    "$retired_mode" "$retired_diagnostic"; do
+    if rg -q --fixed-strings -- "$retired_interface" "$persist" "$late" "$self_test" "$0"; then
+      return 125
+    fi
+  done
   for selector in \
     --pending-before-generation-fixture \
     --retired-candidate-static-fixture \
@@ -24,7 +37,7 @@ run_cross_interface_static_check() {
   rg -q --fixed-strings 'core_keys = ("pid", "pgid", "ppid", "start", "generation", "command")' "$persist" || return 125
   rg -q --fixed-strings 'lease_keys = ("lease", "lease_id")' "$persist" || return 125
   for producer_key in pid pgid ppid start generation command; do
-    rg -q --fixed-strings '"'"$producer_key"'"' "$runner" || return 125
+    rg -q --fixed-strings "\"$producer_key\":" "$runner" || return 125
   done
   rg -q --fixed-strings 'payload["lease"]' "$runner" || return 125
   rg -q --fixed-strings 'payload["lease_id"]' "$runner" || return 125
