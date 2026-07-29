@@ -3938,18 +3938,22 @@ def run_case(label, code, expected_status, reserve, scan_error=False, transient_
         assert not case_coordinator.kill_process_ledger, label
     return status
 
-def phase_case_run(*args, **kwargs):
+def phase_case_run(*args, before_cleanup=None, **kwargs):
     """Give every phase case an explicit, idempotent teardown boundary."""
     try:
         return run_case(*args, **kwargs)
     finally:
-        if sys.platform == "darwin":
-            # Darwin has no safe individual PID handle in this contract.  The
-            # fixture therefore asks its actors to retire cooperatively before
-            # the registry's exact owner cleanup runs; production never uses
-            # this gate as an authority.
-            phase_cooperative_exit.write_text("exit\n", encoding="utf-8")
-        cleanup_phase_registry()
+        try:
+            if before_cleanup is not None:
+                before_cleanup()
+        finally:
+            if sys.platform == "darwin":
+                # Darwin has no safe individual PID handle in this contract.  The
+                # fixture therefore asks its actors to retire cooperatively before
+                # the registry's exact owner cleanup runs; production never uses
+                # this gate as an authority.
+                phase_cooperative_exit.write_text("exit\n", encoding="utf-8")
+            cleanup_phase_registry()
 PY
     cat >>"$short_lived_identity_fixture" <<'PY'
 immediate_exit_0_code="import sys; sys.exit(0)"
@@ -5668,6 +5672,7 @@ def phase_case_with_trace(label, code, expected_status, reserve, killpg_error=No
                           expected_invocation_count=1,
                           expected_emergency_invocations=0,
                           release_after_group_observation=False):
+    original_target_checker = phase_trace_target_checker
     events, original_kill, original_killpg = install_phase_signal_trace(killpg_error)
     original_getpgid = runner.os.getpgid
     if getpgid_error is not None:
@@ -5676,6 +5681,13 @@ def phase_case_with_trace(label, code, expected_status, reserve, killpg_error=No
                 raise getpgid_error("fixture getpgid failure")
             return original_getpgid(process_id)
         runner.os.getpgid = failing_getpgid
+    def restore_trace():
+        global phase_trace_target_checker
+        runner.os.getpgid = original_getpgid
+        runner.os.kill = original_kill
+        runner.os.killpg = original_killpg
+        phase_trace_target_checker = original_target_checker
+        restore_phase_signal_trace()
     try:
         status = phase_case_run(
             label,
@@ -5692,12 +5704,10 @@ def phase_case_with_trace(label, code, expected_status, reserve, killpg_error=No
             expected_invocation_count=expected_invocation_count,
             expected_emergency_invocations=expected_emergency_invocations,
             release_after_group_observation=release_after_group_observation,
+            before_cleanup=restore_trace,
         )
     finally:
-        runner.os.getpgid = original_getpgid
-        runner.os.kill = original_kill
-        runner.os.killpg = original_killpg
-        restore_phase_signal_trace()
+        restore_trace()
     return status, events
 
 def run_live_pid_reuse_focus():
@@ -6478,6 +6488,7 @@ for error_type, label in ((PermissionError, "permission"), (OSError, "oserror"))
         False,
     )
 
+failure_original_target_checker = phase_trace_target_checker
 failure_events, failure_original_kill, failure_original_killpg = install_phase_signal_trace()
 original_owned_pgid_scan = runner._owned_pgid_has_live_members
 def persistent_final_scan_failure(_group):
@@ -6505,17 +6516,18 @@ try:
         sys.executable, "-c", phase_direct_code, phase_generation,
     ])
 finally:
-    try:
-        cleanup_phase_registry()
-    except Exception as error:
-        failure_cleanup_error = error
     runner._reserve_process_identity = original_reserve
     runner._process_group_members = original_group_members
     runner._owned_pgid_has_live_members = original_owned_pgid_scan
     runner.subprocess.Popen = previous_popen
     runner.os.kill = failure_original_kill
     runner.os.killpg = failure_original_killpg
+    phase_trace_target_checker = failure_original_target_checker
     restore_phase_signal_trace()
+    try:
+        cleanup_phase_registry()
+    except Exception as error:
+        failure_cleanup_error = error
 failure_coordinator = coordinators[-1]
 assert failure_cleanup_error is None, failure_cleanup_error
 failure_saved_actors = persistent_authoritative_snapshot
@@ -6598,7 +6610,7 @@ for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
 
 def run_phase_registration_guard_case():
     """Exercise an assertion after readiness with explicit registry teardown."""
-    global phase_generation, phase_ready_complete, phase_ready_log_path, phase_spawn_intent, phase_authoritative_tuples
+    global phase_generation, phase_ready_complete, phase_ready_log_path, phase_spawn_intent, phase_authoritative_tuples, phase_trace_target_checker
     phase_generation = f"phase-registration-guard-{secrets.token_hex(8)}"
     phase_spawn_intent = {"generation": phase_generation, "roles": phase_spawn_roles}
     phase_authoritative_tuples = {}
@@ -6612,6 +6624,7 @@ def run_phase_registration_guard_case():
     previous_reserve = runner._reserve_process_identity
     previous_popen = runner.subprocess.Popen
     previous_group_members = runner._process_group_members
+    previous_target_checker = phase_trace_target_checker
     events, original_kill, original_killpg = install_phase_signal_trace()
     cleanup_error = None
 
@@ -6632,16 +6645,17 @@ def run_phase_registration_guard_case():
             "-c", phase_direct_code, phase_generation,
         ])
     finally:
-        try:
-            cleanup_phase_registry()
-        except Exception as error:
-            cleanup_error = error
         runner._reserve_process_identity = previous_reserve
         runner.subprocess.Popen = previous_popen
         runner._process_group_members = previous_group_members
         runner.os.kill = original_kill
         runner.os.killpg = original_killpg
+        phase_trace_target_checker = previous_target_checker
         restore_phase_signal_trace()
+        try:
+            cleanup_phase_registry()
+        except Exception as error:
+            cleanup_error = error
     assert cleanup_error is None, cleanup_error
     assert guard_status == 125
     assert coordinators[-1].invocation_count == 1
