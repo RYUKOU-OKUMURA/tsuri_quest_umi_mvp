@@ -684,6 +684,488 @@ for family_label, family_source, required_routes in live_family_specs:
     assert family_source is not None
     assert_live_scope_contract(family_label, family_source, required_routes)
 
+def assert_phase_group_scan_success_expectation_helper_shape(source):
+    """Keep the capability-to-expectation mapping a single pure top-level helper."""
+    tree = ast.parse(source, filename="phase-group-scan-success-helper")
+    helper_defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "phase_group_scan_success_expectations"
+    ]
+    assert len(helper_defs) == 1
+    helper = helper_defs[0]
+    assert isinstance(helper, ast.FunctionDef)
+    assert helper in tree.body
+    assert helper.decorator_list == []
+    assert helper.type_comment is None
+    assert helper.returns is None
+    assert helper.args.posonlyargs == []
+    assert [argument.arg for argument in helper.args.args] == [
+        "individual_signal_capable"
+    ]
+    assert all(
+        argument.annotation is None and argument.type_comment is None
+        for argument in helper.args.args
+    )
+    assert helper.args.defaults == []
+    assert helper.args.vararg is None
+    assert not helper.args.kwonlyargs
+    assert helper.args.kw_defaults == []
+    assert helper.args.kwarg is None
+    assert len(helper.body) == 2
+    type_guard, mapping_return = helper.body
+    assert isinstance(type_guard, ast.If)
+    assert type_guard.orelse == []
+    assert len(type_guard.body) == 1
+    assert isinstance(type_guard.body[0], ast.Raise)
+    guard_raise = type_guard.body[0]
+    assert guard_raise.cause is None
+    assert (
+        isinstance(type_guard.test, ast.Compare)
+        and len(type_guard.test.ops) == 1
+        and isinstance(type_guard.test.ops[0], ast.IsNot)
+        and isinstance(type_guard.test.left, ast.Call)
+        and isinstance(type_guard.test.left.func, ast.Name)
+        and type_guard.test.left.func.id == "type"
+        and len(type_guard.test.left.args) == 1
+        and isinstance(type_guard.test.left.args[0], ast.Name)
+        and type_guard.test.left.args[0].id == "individual_signal_capable"
+        and not type_guard.test.left.keywords
+        and len(type_guard.test.comparators) == 1
+        and isinstance(type_guard.test.comparators[0], ast.Name)
+        and type_guard.test.comparators[0].id == "bool"
+    )
+    assert (
+        isinstance(guard_raise.exc, ast.Call)
+        and isinstance(guard_raise.exc.func, ast.Name)
+        and guard_raise.exc.func.id == "AssertionError"
+        and len(guard_raise.exc.args) == 1
+        and isinstance(guard_raise.exc.args[0], ast.Constant)
+        and type(guard_raise.exc.args[0].value) is str
+        and not guard_raise.exc.keywords
+    )
+    assert isinstance(mapping_return, ast.Return)
+    stores = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Store)
+        and node.id == "phase_group_scan_success_expectations"
+    ]
+    assert not stores
+    returns = [
+        node
+        for node in ast.walk(helper)
+        if isinstance(node, ast.Return)
+    ]
+    assert returns == [mapping_return]
+    returned = mapping_return.value
+    assert isinstance(returned, ast.IfExp)
+    assert (
+        isinstance(returned.test, ast.Name)
+        and returned.test.id == "individual_signal_capable"
+        and isinstance(returned.body, ast.Tuple)
+        and len(returned.body.elts) == 2
+        and all(isinstance(element, ast.Constant) for element in returned.body.elts)
+        and type(returned.body.elts[0].value) is int
+        and type(returned.body.elts[1].value) is bool
+        and [element.value for element in returned.body.elts]
+        == [1, True]
+        and isinstance(returned.orelse, ast.Tuple)
+        and len(returned.orelse.elts) == 2
+        and all(isinstance(element, ast.Constant) for element in returned.orelse.elts)
+        and type(returned.orelse.elts[0].value) is int
+        and type(returned.orelse.elts[1].value) is bool
+        and [element.value for element in returned.orelse.elts]
+        == [0, False]
+    )
+
+def assert_phase_group_scan_success_expectation_scope(source):
+    """Require one executable, capability-frozen success-case route."""
+    tree = ast.parse(source, filename="phase-group-scan-success-scope")
+    relevant_names = {
+        "phase_group_scan_success_capability",
+        "phase_group_scan_success_expected_wait_count",
+        "phase_group_scan_success_expected_result",
+        "phase_group_scan_success_expectations",
+    }
+    stores = [
+        node.id
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Store)
+            and node.id in relevant_names
+        )
+    ]
+    assert {name: stores.count(name) for name in relevant_names} == {
+        "phase_group_scan_success_capability": 1,
+        "phase_group_scan_success_expected_wait_count": 1,
+        "phase_group_scan_success_expected_result": 1,
+        "phase_group_scan_success_expectations": 0,
+    }
+
+    capability_assignments = [
+        node
+        for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "phase_group_scan_success_capability"
+        )
+    ]
+    assert len(capability_assignments) == 1
+    capability_assignment = capability_assignments[0]
+    capability_value = capability_assignment.value
+    assert (
+        isinstance(capability_value, ast.Call)
+        and isinstance(capability_value.func, ast.Name)
+        and capability_value.func.id == "phase_individual_signal_capable"
+        and not capability_value.args
+        and not capability_value.keywords
+    )
+
+    expectation_assignments = [
+        node
+        for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Tuple)
+            and len(node.targets[0].elts) == 2
+            and all(isinstance(element, ast.Name) for element in node.targets[0].elts)
+            and [
+                element.id
+                for element in node.targets[0].elts
+            ]
+            == [
+                "phase_group_scan_success_expected_wait_count",
+                "phase_group_scan_success_expected_result",
+            ]
+        )
+    ]
+    assert len(expectation_assignments) == 1
+    expectation_assignment = expectation_assignments[0]
+    expectation_value = expectation_assignment.value
+    assert (
+        isinstance(expectation_value, ast.Call)
+        and isinstance(expectation_value.func, ast.Name)
+        and expectation_value.func.id == "phase_group_scan_success_expectations"
+        and len(expectation_value.args) == 1
+        and isinstance(expectation_value.args[0], ast.Name)
+        and expectation_value.args[0].id == "phase_group_scan_success_capability"
+        and not expectation_value.keywords
+    )
+
+    success_assignments = [
+        node
+        for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Tuple)
+            and len(node.targets[0].elts) == 2
+            and all(isinstance(element, ast.Name) for element in node.targets[0].elts)
+            and [
+                element.id
+                for element in node.targets[0].elts
+            ]
+            == ["phase_status", "phase_events"]
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "phase_case_with_trace"
+            and node.value.args
+            and isinstance(node.value.args[0], ast.Constant)
+            and node.value.args[0].value == "phase-group-scan-success"
+        )
+    ]
+    assert len(success_assignments) == 1
+    success_call = success_assignments[0].value
+    assert (
+        tree.body.index(capability_assignment)
+        < tree.body.index(expectation_assignment)
+        < tree.body.index(success_assignments[0])
+    )
+    success_calls = [
+        node
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "phase_case_with_trace"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "phase-group-scan-success"
+        )
+    ]
+    assert success_calls == [success_call]
+    keyword_values = {
+        keyword.arg: keyword.value
+        for keyword in success_call.keywords
+        if keyword.arg is not None
+    }
+    assert {
+        "expected_wait_count",
+        "expected_result",
+    }.issubset(keyword_values)
+    assert (
+        isinstance(keyword_values["expected_wait_count"], ast.Name)
+        and keyword_values["expected_wait_count"].id
+        == "phase_group_scan_success_expected_wait_count"
+    )
+    assert (
+        isinstance(keyword_values["expected_result"], ast.Name)
+        and keyword_values["expected_result"].id
+        == "phase_group_scan_success_expected_result"
+    )
+
+    capability_calls = [
+        node
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "phase_individual_signal_capable"
+        )
+    ]
+    assert capability_calls == [capability_value]
+    capability_function_loads = [
+        node
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id == "phase_individual_signal_capable"
+        )
+    ]
+    assert capability_function_loads == [capability_value.func]
+    expectation_calls = [
+        node
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "phase_group_scan_success_expectations"
+        )
+    ]
+    assert expectation_calls == [expectation_value]
+    expectation_function_loads = [
+        node
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id == "phase_group_scan_success_expectations"
+        )
+    ]
+    assert expectation_function_loads == [expectation_value.func]
+    capability_loads = [
+        node
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id == "phase_group_scan_success_capability"
+        )
+    ]
+    assert capability_loads == [expectation_value.args[0]]
+    for name, expected in (
+        (
+            "phase_group_scan_success_expected_wait_count",
+            keyword_values["expected_wait_count"],
+        ),
+        (
+            "phase_group_scan_success_expected_result",
+            keyword_values["expected_result"],
+        ),
+    ):
+        loads = [
+            node
+            for node in ast.walk(tree)
+            if (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and node.id == name
+            )
+        ]
+        assert loads == [expected]
+
+assert_phase_group_scan_success_expectation_helper_shape(short_lived_outer_source)
+for mutant_label, mutant_source in (
+    (
+        "helper-type-swapped",
+        short_lived_outer_source.replace(
+            "return (1, True) if individual_signal_capable else (0, False)",
+            "return (True, 1) if individual_signal_capable else (False, 0)",
+            1,
+        ),
+    ),
+    (
+        "helper-side-effect",
+        short_lived_outer_source.replace(
+            "def phase_group_scan_success_expectations(individual_signal_capable):\n",
+            "def phase_group_scan_success_expectations(individual_signal_capable):\n"
+            "    mutate_global_state()\n",
+            1,
+        ),
+    ),
+    (
+        "helper-decorator",
+        short_lived_outer_source.replace(
+            "def phase_group_scan_success_expectations(individual_signal_capable):\n",
+            "@side_effecting_decorator\n"
+            "def phase_group_scan_success_expectations(individual_signal_capable):\n",
+            1,
+        ),
+    ),
+    (
+        "helper-varargs",
+        short_lived_outer_source.replace(
+            "def phase_group_scan_success_expectations(individual_signal_capable):\n",
+            "def phase_group_scan_success_expectations(*args, **kwargs):\n",
+            1,
+        ),
+    ),
+):
+    try:
+        assert_phase_group_scan_success_expectation_helper_shape(mutant_source)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(f"group-scan helper AST guard accepted {mutant_label}")
+
+phase_group_scan_success_source = scoped_live_source(
+    "\nphase_group_scan_success_capability = phase_individual_signal_capable()",
+    '\nfor error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):',
+)
+assert_phase_group_scan_success_expectation_scope(phase_group_scan_success_source)
+
+def assert_phase_group_scan_success_mutant_rejected(label, source):
+    try:
+        assert_phase_group_scan_success_expectation_scope(source)
+    except AssertionError:
+        return
+    raise AssertionError(f"group-scan success AST guard accepted {label}")
+
+success_call_marker = (
+    'phase_status, phase_events = phase_case_with_trace(\n'
+    '    "phase-group-scan-success"'
+)
+success_call_start = phase_group_scan_success_source.index(success_call_marker)
+success_call_end = phase_group_scan_success_source.index(
+    "\nfor phase_signum", success_call_start
+)
+success_call_source = phase_group_scan_success_source[
+    success_call_start:success_call_end
+]
+success_call_indented = "\n".join(
+    "    " + line for line in success_call_source.splitlines()
+)
+expectation_assignment_marker = (
+    "(\n"
+    "    phase_group_scan_success_expected_wait_count,\n"
+    "    phase_group_scan_success_expected_result,\n"
+    ") = phase_group_scan_success_expectations(phase_group_scan_success_capability)\n"
+)
+assert expectation_assignment_marker in phase_group_scan_success_source
+success_before_mapping_source = phase_group_scan_success_source.replace(
+    expectation_assignment_marker,
+    "",
+    1,
+).replace(
+    "\nfor phase_signum",
+    "\n" + expectation_assignment_marker + "for phase_signum",
+    1,
+)
+for mutant_label, mutant_source in (
+    (
+        "constant-expectation-reassignment",
+        phase_group_scan_success_source.replace(
+            success_call_marker,
+            "phase_group_scan_success_expected_wait_count = 1\n"
+            "phase_group_scan_success_expected_result = True\n"
+            + success_call_marker,
+            1,
+        ),
+    ),
+    (
+        "success-before-mapping",
+        success_before_mapping_source,
+    ),
+    (
+        "capability-alias",
+        phase_group_scan_success_source.replace(
+            "phase_group_scan_success_expectations(phase_group_scan_success_capability)",
+            "phase_group_scan_success_expectations("
+            "phase_group_scan_success_capability_alias)",
+            1,
+        ).replace(
+            "phase_group_scan_success_capability = phase_individual_signal_capable()\n",
+            "phase_group_scan_success_capability = phase_individual_signal_capable()\n"
+            "phase_group_scan_success_capability_alias = "
+            "phase_group_scan_success_capability\n",
+            1,
+        ),
+    ),
+    (
+        "helper-lambda-rebinding",
+        phase_group_scan_success_source.replace(
+            "(\n    phase_group_scan_success_expected_wait_count,",
+            "phase_group_scan_success_expectations = lambda _capability: (1, True)\n"
+            "(\n    phase_group_scan_success_expected_wait_count,",
+            1,
+        ),
+    ),
+    (
+        "capability-reprobe",
+        phase_group_scan_success_source.replace(
+            success_call_marker,
+            "phase_group_scan_success_capability = phase_individual_signal_capable()\n"
+            + success_call_marker,
+            1,
+        ),
+    ),
+    (
+        "capability-function-alias-call",
+        phase_group_scan_success_source.replace(
+            "phase_group_scan_success_capability = phase_individual_signal_capable()\n",
+            "probe = phase_individual_signal_capable\n"
+            "_unused_probe_result = probe()\n"
+            "phase_group_scan_success_capability = "
+            "phase_individual_signal_capable()\n",
+            1,
+        ),
+    ),
+    (
+        "expectation-function-alias-call",
+        phase_group_scan_success_source.replace(
+            "phase_group_scan_success_capability = phase_individual_signal_capable()\n",
+            "helper_alias = phase_group_scan_success_expectations\n"
+            "_unused_mapping = helper_alias(False)\n"
+            "phase_group_scan_success_capability = "
+            "phase_individual_signal_capable()\n",
+            1,
+        ),
+    ),
+    (
+        "dead-success-call",
+        phase_group_scan_success_source[:success_call_start]
+        + "if False:\n"
+        + success_call_indented
+        + phase_group_scan_success_source[success_call_end:],
+    ),
+    (
+        "nested-success-call",
+        phase_group_scan_success_source[:success_call_start]
+        + "def nested_success_case():\n"
+        + success_call_indented
+        + phase_group_scan_success_source[success_call_end:],
+    ),
+):
+    assert_phase_group_scan_success_mutant_rejected(mutant_label, mutant_source)
+
 # Mutation guards prove that the live-family policy cannot regress to a bare
 # event assertion, raw individual ledger expectation, or Linux-only helper.
 for negative_label, negative_source in (
@@ -5122,6 +5604,25 @@ def phase_individual_signal_capable():
         and hasattr(runner.signal, "pidfd_send_signal")
     )
 
+def phase_group_scan_success_expectations(individual_signal_capable):
+    if type(individual_signal_capable) is not bool:
+        raise AssertionError("phase group-scan capability must be a bool")
+    return (1, True) if individual_signal_capable else (0, False)
+
+def assert_phase_group_scan_success_expectation_fixture():
+    """Exercise both platform outcomes without process, signal, or file access."""
+    assert phase_group_scan_success_expectations(True) == (1, True)
+    assert phase_group_scan_success_expectations(False) == (0, False)
+    for invalid in (None, 0, 1, "linux", object()):
+        try:
+            phase_group_scan_success_expectations(invalid)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("invalid group-scan capability was accepted")
+
+assert_phase_group_scan_success_expectation_fixture()
+
 def assert_phase_individual_signal_matrix(
     events,
     signum,
@@ -5584,6 +6085,11 @@ assert_phase_individual_signal_matrix_fixture()
 
 run_live_pgid_escape_focus()
 
+phase_group_scan_success_capability = phase_individual_signal_capable()
+(
+    phase_group_scan_success_expected_wait_count,
+    phase_group_scan_success_expected_result,
+) = phase_group_scan_success_expectations(phase_group_scan_success_capability)
 phase_status, phase_events = phase_case_with_trace(
     "phase-group-scan-failure",
     phase_direct_code,
@@ -5605,6 +6111,8 @@ assert_phase_group_failure(
 
 phase_status, phase_events = phase_case_with_trace(
     "phase-group-scan-success", phase_direct_code, 125, reserve_phase_when_ready,
+    expected_wait_count=phase_group_scan_success_expected_wait_count,
+    expected_result=phase_group_scan_success_expected_result,
     expected_empty_ledgers=False,
     expected_emergency_invocations=1,
 )
