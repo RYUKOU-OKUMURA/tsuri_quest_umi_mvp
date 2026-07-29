@@ -1532,8 +1532,11 @@ def run_case(name, reserve_failure):
     wait_child_gone(pid_path)
     return result
 
-def fail_owner(_pid, initial_identity):
-    assert initial_identity is not None, "owner fixture did not capture initial identity"
+owner_reservation_reached = {"value": False}
+
+def fail_owner(pid, initial_identity):
+    stable = original_reserve(pid, initial_identity)
+    owner_reservation_reached["value"] = True
     pid_path = Path(os.environ["UNSAVED_RESERVATION_CHILD_PID"])
     for _ in range(100):
         if pid_path.exists():
@@ -1550,6 +1553,7 @@ def fail_interrupt(_pid, _initial):
     raise module.CommandInterrupted(signal.SIGTERM)
 
 assert run_case("owner", fail_owner) == 125
+assert owner_reservation_reached["value"], "owner reservation failure injection was not reached"
 assert run_case("pending", fail_interrupt) == 128 + signal.SIGTERM
 module._reserve_process_identity = original_reserve
 print("title_exterior_lease_negative_contract: unsaved reservation/pending emergency reap pass rc125/143")
