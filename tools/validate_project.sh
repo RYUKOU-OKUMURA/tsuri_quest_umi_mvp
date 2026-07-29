@@ -16,6 +16,16 @@ fi
 GODOT_HOME="${TSURI_GODOT_HOME:-${TMPDIR:-/tmp}/tsuri-godot-home}"
 mkdir -p "$GODOT_HOME"
 
+env TSURI_ATOMIC_MUTEX_CONTRACT_MODE=same_state_public_name_guard_static bash "$ROOT/tools/title_exterior_atomic_mutex_contract.sh"
+for selector in \
+  --pending-before-generation-fixture \
+  --retired-candidate-static-fixture \
+  --managed-completion-static-fixtures \
+  --consumer-cleanup-authority-static-fixtures
+do
+  bash "$ROOT/tools/title_exterior_visual_qa_persist.sh" "$selector"
+done
+
 python3 "$ROOT/tools/audit_showcase_asset_refs.py"
 python3 "$ROOT/tools/audit_fish_asset_duplicates.py"
 python3 "$ROOT/tools/audit_fish_sheet_contract.py"
