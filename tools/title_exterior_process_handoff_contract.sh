@@ -74,6 +74,7 @@ import ast
 from pathlib import Path
 import re
 import sys
+import symtable
 
 runner_source = Path(sys.argv[1]).read_text(encoding="utf-8")
 contract_source = Path(sys.argv[2]).read_text(encoding="utf-8")
@@ -348,6 +349,152 @@ except AssertionError:
     pass
 else:
     raise AssertionError("PGID AST guard accepted a nested dead helper call")
+
+short_lived_fixture_marker = 'cat >"$short_lived_identity_fixture" <<\'PY\'\n'
+short_lived_fixture_start = contract_source.index(short_lived_fixture_marker) + len(
+    short_lived_fixture_marker
+)
+short_lived_fixture_first_end = contract_source.index(
+    '\nPY\n    cat >>"$short_lived_identity_fixture" <<\'PY\'\n',
+    short_lived_fixture_start,
+)
+short_lived_fixture_second_start = short_lived_fixture_first_end + len(
+    '\nPY\n    cat >>"$short_lived_identity_fixture" <<\'PY\'\n'
+)
+short_lived_fixture_second_end = contract_source.index(
+    '\nPY\n    if python3 "$short_lived_identity_fixture"',
+    short_lived_fixture_second_start,
+)
+short_lived_outer_source = (
+    contract_source[short_lived_fixture_start:short_lived_fixture_first_end]
+    + "\n"
+    + contract_source[short_lived_fixture_second_start:short_lived_fixture_second_end]
+)
+
+def outer_scope_by_name(scope, name):
+    if scope.get_name() == name:
+        return scope
+    for child in scope.get_children():
+        found = outer_scope_by_name(child, name)
+        if found is not None:
+            return found
+    return None
+
+def assert_outer_identity_writer_shape(source):
+    tree = ast.parse(source, filename="short-lived-outer-fixture")
+    callback_nodes = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "release_after_observed_group"
+    ]
+    assert len(callback_nodes) == 1
+    callback = callback_nodes[0]
+    writer_calls = [
+        statement.value
+        for statement in callback.body
+        if isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Call)
+        and isinstance(statement.value.func, ast.Name)
+        and statement.value.func.id == "phase_write_identity_record"
+    ]
+    assert len(writer_calls) == 1
+    writer_call = writer_calls[0]
+    writer_name = writer_call.func.id
+    assert writer_name == "phase_write_identity_record"
+    assert (
+        len(writer_call.args) == 2
+        and all(isinstance(argument, ast.Name) for argument in writer_call.args)
+        and [argument.id for argument in writer_call.args]
+        == ["phase_escape_initial_record", "observed_record"]
+        and not writer_call.keywords
+    )
+    assert not [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and node.id == "write_identity"
+        and isinstance(node.ctx, ast.Load)
+    ]
+    module_writer_defs = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == writer_name
+    ]
+    assert len(module_writer_defs) == 1
+    assert module_writer_defs[0].lineno < writer_call.lineno
+
+    compile(source, "short-lived-outer-fixture", "exec")
+    module_scope = symtable.symtable(source, "short-lived-outer-fixture", "exec")
+    writer_symbol = module_scope.lookup(writer_name)
+    assert writer_symbol.is_local() and writer_symbol.is_namespace()
+    callback_scope = outer_scope_by_name(module_scope, "release_after_observed_group")
+    assert callback_scope is not None
+    callback_writer_symbol = callback_scope.lookup(writer_name)
+    assert callback_writer_symbol.is_global() and callback_writer_symbol.is_referenced()
+    try:
+        old_writer_symbol = callback_scope.lookup("write_identity")
+    except KeyError:
+        pass
+    else:
+        assert not old_writer_symbol.is_referenced()
+
+assert_outer_identity_writer_shape(short_lived_outer_source)
+
+negative_outer_dead_writer_source = (
+    "def phase_write_identity_record(path, payload):\n"
+    "    pass\n"
+    "def release_after_observed_group(process_group_id, saved_members, saved_identity):\n"
+    "    return None\n"
+    "def dead_definition():\n"
+    "    phase_write_identity_record('dead', {})\n"
+)
+try:
+    assert_outer_identity_writer_shape(negative_outer_dead_writer_source)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("outer writer AST guard accepted a callback-external dead definition")
+
+negative_outer_nested_dead_writer_source = (
+    "def phase_write_identity_record(path, payload):\n"
+    "    pass\n"
+    "def release_after_observed_group(process_group_id, saved_members, saved_identity):\n"
+    "    def nested_dead_definition():\n"
+    "        phase_write_identity_record('dead', {})\n"
+    "    return None\n"
+)
+try:
+    assert_outer_identity_writer_shape(negative_outer_nested_dead_writer_source)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("outer writer AST guard accepted a callback-nested dead definition")
+
+negative_outer_unreachable_writer_source = (
+    "def phase_write_identity_record(path, payload):\n"
+    "    pass\n"
+    "def release_after_observed_group(process_group_id, saved_members, saved_identity):\n"
+    "    if False:\n"
+    "        phase_write_identity_record('unreachable', {})\n"
+)
+try:
+    assert_outer_identity_writer_shape(negative_outer_unreachable_writer_source)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("outer writer AST guard accepted an unreachable writer call")
+
+negative_outer_unbound_writer_source = (
+    "def release_after_observed_group(process_group_id, saved_members, saved_identity):\n"
+    "    write_identity('identity', {})\n"
+)
+try:
+    assert_outer_identity_writer_shape(negative_outer_unbound_writer_source)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("outer writer symtable guard accepted an unbound global")
 
 assert_phase_runtime_source_shape(phase_runtime_source)
 _, phase_runtime_assignments = phase_assignment_nodes(phase_runtime_source)
@@ -719,6 +866,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import secrets
 
@@ -931,6 +1079,145 @@ def phase_open_root_dir():
     except Exception:
         os.close(descriptor)
         raise
+
+def phase_write_identity_record(path, payload):
+    """Publish one identity record without replacing anything in the root."""
+    path = Path(path)
+    if path.parent != root or path.name in ("", ".", ".."):
+        raise RuntimeError("identity record parent is not the exact private root")
+    if not isinstance(payload, dict):
+        raise ValueError("identity record payload must be a mapping")
+    try:
+        encoded = (
+            json.dumps(payload, sort_keys=True, allow_nan=False) + "\n"
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError("identity record payload is not strict JSON") from exc
+    if len(encoded) > 8192:
+        raise ValueError("identity record exceeds bounded size")
+
+    root_fd = None
+    descriptor = -1
+    temporary_name = None
+    temporary_created = False
+    try:
+        root_fd = phase_open_root_dir()
+        root_before = os.fstat(root_fd)
+        root_before_signature = (
+            root_before.st_dev,
+            root_before.st_ino,
+            root_before.st_uid,
+            root_before.st_mode & 0o777,
+        )
+        temporary_name = (
+            f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        )
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        descriptor = os.open(temporary_name, flags, 0o600, dir_fd=root_fd)
+        temporary_created = True
+        os.fchmod(descriptor, 0o600)
+        written = 0
+        while written < len(encoded):
+            count = os.write(descriptor, encoded[written:])
+            if count <= 0:
+                raise OSError("identity record write made no progress")
+            written += count
+        os.fsync(descriptor)
+        temporary_stat = os.stat(
+            temporary_name, dir_fd=root_fd, follow_symlinks=False
+        )
+        if (
+            not stat.S_ISREG(temporary_stat.st_mode)
+            or temporary_stat.st_uid != os.getuid()
+            or (temporary_stat.st_mode & 0o777) != 0o600
+            or temporary_stat.st_nlink != 1
+            or temporary_stat.st_size != len(encoded)
+        ):
+            raise RuntimeError("temporary identity record is unsafe")
+        try:
+            os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(path)
+
+        root_path_stat = os.lstat(root)
+        root_fd_stat = os.fstat(root_fd)
+        root_path_signature = (
+            root_path_stat.st_dev,
+            root_path_stat.st_ino,
+            root_path_stat.st_uid,
+            root_path_stat.st_mode & 0o777,
+        )
+        root_fd_signature = (
+            root_fd_stat.st_dev,
+            root_fd_stat.st_ino,
+            root_fd_stat.st_uid,
+            root_fd_stat.st_mode & 0o777,
+        )
+        if (
+            not stat.S_ISDIR(root_path_stat.st_mode)
+            or root_path_signature != phase_root_anchor
+            or root_fd_signature != phase_root_anchor
+            or root_before_signature != phase_root_anchor
+        ):
+            raise OSError("phase root directory identity changed")
+
+        os.close(descriptor)
+        descriptor = -1
+        # link() publishes without replacing a pre-existing final path.
+        os.link(
+            temporary_name,
+            path.name,
+            src_dir_fd=root_fd,
+            dst_dir_fd=root_fd,
+            follow_symlinks=False,
+        )
+        os.unlink(temporary_name, dir_fd=root_fd)
+        os.fsync(root_fd)
+        final_stat = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(final_stat.st_mode)
+            or final_stat.st_uid != os.getuid()
+            or (final_stat.st_mode & 0o777) != 0o600
+            or final_stat.st_nlink != 1
+            or final_stat.st_size != len(encoded)
+        ):
+            raise RuntimeError("published identity record is unsafe")
+        root_after = os.fstat(root_fd)
+        root_after_path = os.lstat(root)
+        root_after_signature = (
+            root_after.st_dev,
+            root_after.st_ino,
+            root_after.st_uid,
+            root_after.st_mode & 0o777,
+        )
+        root_after_path_signature = (
+            root_after_path.st_dev,
+            root_after_path.st_ino,
+            root_after_path.st_uid,
+            root_after_path.st_mode & 0o777,
+        )
+        if (
+            root_after_signature != phase_root_anchor
+            or root_after_path_signature != phase_root_anchor
+        ):
+            raise OSError("phase root directory identity changed during publish")
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if temporary_created and temporary_name is not None and root_fd is not None:
+            try:
+                os.unlink(temporary_name, dir_fd=root_fd)
+            except FileNotFoundError:
+                pass
+        if root_fd is not None:
+            os.close(root_fd)
 
 def phase_update_record(entry):
     current = runner._process_identity(entry["pid"])
@@ -1217,6 +1504,150 @@ def phase_normalize_positive_pid(value):
     except ValueError:
         return None
     return normalized if 0 < normalized <= PHASE_PID_MAX else None
+
+def assert_phase_identity_writer_file_only():
+    """Exercise the outer writer with files only; no process or signal calls."""
+    pure_root = Path(
+        tempfile.mkdtemp(prefix="tsuri_title_identity_file.", dir="/private/tmp")
+    )
+    os.chmod(pure_root, 0o700)
+    renamed_root = None
+    allowed_names = {
+        "roundtrip.identity.json",
+        "symlink-final.identity.json",
+        ".temp-probe.identity.json.fixed.tmp",
+    }
+    original_root = globals()["root"]
+    original_anchor = globals()["phase_root_anchor"]
+
+    def private_root_anchor(path):
+        value = os.lstat(path)
+        return (
+            value.st_dev,
+            value.st_ino,
+            value.st_uid,
+            value.st_mode & 0o777,
+        )
+
+    def safe_remove_private_root(path):
+        if path is None:
+            return
+        try:
+            root_stat = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if (
+            path.parent != Path("/private/tmp")
+            or not path.name.startswith("tsuri_title_identity_file.")
+            or not stat.S_ISDIR(root_stat.st_mode)
+            or root_stat.st_uid != os.getuid()
+            or (root_stat.st_mode & 0o777) != 0o700
+        ):
+            raise AssertionError("pure identity root cleanup target is unsafe")
+        for child in path.iterdir():
+            if child.name not in allowed_names:
+                raise AssertionError(f"unexpected pure identity sentinel: {child}")
+            child_stat = os.lstat(child)
+            if child_stat.st_uid != os.getuid() or not (
+                stat.S_ISREG(child_stat.st_mode) or stat.S_ISLNK(child_stat.st_mode)
+            ):
+                raise AssertionError(f"unsafe pure identity sentinel: {child}")
+            os.unlink(child)
+        os.rmdir(path)
+
+    try:
+        pure_anchor = private_root_anchor(pure_root)
+        globals()["root"] = pure_root
+        globals()["phase_root_anchor"] = pure_anchor
+        payload = {
+            "pid": 101,
+            "start": "pure-start",
+            "ppid": 1,
+            "pgid": 101,
+            "sid": 101,
+            "state": "S",
+            "command": "sha256:" + "a" * 64,
+            "process_generation": "pure-generation:101",
+            "role": "saved-only",
+            "generation": "pure-generation",
+        }
+        roundtrip_path = pure_root / "roundtrip.identity.json"
+        phase_write_identity_record(roundtrip_path, payload)
+        assert phase_read_identity_record(roundtrip_path, "saved-only") == payload
+        before = roundtrip_path.read_bytes()
+        try:
+            phase_write_identity_record(roundtrip_path, payload)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("identity writer replaced an existing final")
+        assert roundtrip_path.read_bytes() == before
+
+        outside_path = pure_root.parent / "tsuri_title_identity_file.outside.json"
+        try:
+            phase_write_identity_record(outside_path, payload)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("identity writer accepted an external parent")
+
+        symlink_final = pure_root / "symlink-final.identity.json"
+        os.symlink("missing-target", symlink_final)
+        try:
+            phase_write_identity_record(symlink_final, payload)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("identity writer followed or replaced a symlink final")
+        assert stat.S_ISLNK(os.lstat(symlink_final).st_mode)
+
+        huge_path = pure_root / "huge.identity.json"
+        huge_payload = {**payload, "start": "x" * 9000}
+        try:
+            phase_write_identity_record(huge_path, huge_payload)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("identity writer accepted an oversized payload")
+        assert not huge_path.exists()
+
+        probe_path = pure_root / "temp-probe.identity.json"
+        invalid_temp = pure_root / (
+            f".{probe_path.name}.{os.getpid()}.fixed.tmp"
+        )
+        allowed_names.add(invalid_temp.name)
+        os.symlink("missing-target", invalid_temp)
+        original_token_hex = secrets.token_hex
+        secrets.token_hex = lambda _size: "fixed"
+        try:
+            phase_write_identity_record(probe_path, payload)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("identity writer accepted a pre-existing temp")
+        finally:
+            secrets.token_hex = original_token_hex
+        assert stat.S_ISLNK(os.lstat(invalid_temp).st_mode)
+
+        renamed_root = pure_root.with_name(pure_root.name + ".renamed")
+        os.rename(pure_root, renamed_root)
+        pure_root.mkdir(mode=0o700)
+        os.chmod(pure_root, 0o700)
+        replacement_path = pure_root / "root-replaced.identity.json"
+        try:
+            phase_write_identity_record(replacement_path, payload)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("identity writer accepted a replaced root")
+        assert not replacement_path.exists()
+    finally:
+        globals()["root"] = original_root
+        globals()["phase_root_anchor"] = original_anchor
+        safe_remove_private_root(pure_root)
+        safe_remove_private_root(renamed_root)
+
+assert_phase_identity_writer_file_only()
 
 def phase_pgid_matches(actual, expected):
     normalized_actual = phase_normalize_positive_pid(actual)
@@ -1820,10 +2251,9 @@ def run_case(label, code, expected_status, reserve, scan_error=False, transient_
                 "role": "saved-only",
                 "generation": phase_generation,
             }
-            write_identity(
+            phase_write_identity_record(
                 phase_escape_initial_record,
                 observed_record,
-                root,
             )
             phase_escape_release.write_text("release\n", encoding="utf-8")
             deadline = time.monotonic() + 2.0
