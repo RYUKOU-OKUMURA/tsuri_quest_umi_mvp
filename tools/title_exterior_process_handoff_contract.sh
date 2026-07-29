@@ -85,6 +85,25 @@ for match in re.finditer(r"module_" + r"from_spec", contract_source):
     exec_position = suffix.find("exec_module")
     assert exec_position >= 0 and "sys.modules" in suffix[:exec_position], match.start()
 
+phase_generation_start = contract_source.index("\nphase_generation_tools = (")
+phase_identity_start = contract_source.index("\nphase_identity_tools =", phase_generation_start)
+phase_runtime_end = contract_source.index("\nphase_exec_release =", phase_generation_start)
+phase_generation_source = contract_source[phase_generation_start:phase_identity_start]
+phase_runtime_source = contract_source[phase_generation_start:phase_runtime_end]
+assert 'f"import sys\\n"' in phase_generation_source
+assert phase_generation_source.index('f"import sys\\n"') < phase_generation_source.index(
+    'f"import importlib.util\\n"'
+)
+assert phase_generation_source.index("sys.modules[_generation_spec.name]") < phase_generation_source.index(
+    "_generation_spec.loader.exec_module(_generation_runner)"
+)
+assert phase_runtime_source.count("phase_generation_tools") == 3
+assert phase_runtime_source.count("phase_identity_tools") == 3
+assert "phase_identity_tools = phase_generation_tools + r'''" in phase_runtime_source
+assert 'phase_holder_code = (\n    f"{phase_identity_tools}\\n"' in phase_runtime_source
+assert 'phase_saved_child_escape_code = (\n    f"{phase_generation_tools}\\n"' in phase_runtime_source
+assert 'phase_direct_code = (\n    f"{phase_identity_tools}\\n"' in phase_runtime_source
+
 tree = ast.parse(runner_source)
 functions = {
     node.name: ast.get_source_segment(runner_source, node)
@@ -2137,6 +2156,7 @@ assert_sticky_main_orchestration_fixture()
 live_pid = root / "live.pid"
 live_code = f"import pathlib, os, time; pathlib.Path({str(live_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
 phase_generation_tools = (
+    f"import sys\n"
     f"import importlib.util\n"
     f"_generation_spec=importlib.util.spec_from_file_location('phase_runner_generation', {str(runner_path)!r})\n"
     "_generation_runner=importlib.util.module_from_spec(_generation_spec)\n"
