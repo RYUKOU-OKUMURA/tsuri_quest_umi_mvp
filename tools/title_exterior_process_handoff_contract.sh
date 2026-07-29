@@ -321,6 +321,41 @@ trace_source = contract_source[trace_start:trace_end]
 for marker in ("pidfd-open", "pidfd-generation", "pidfd"):
     assert marker in trace_source
 assert "return traced_kill" not in trace_source
+trace_tree = ast.parse(trace_source, filename="phase-signal-trace-source")
+install_node = next(
+    node
+    for node in trace_tree.body
+    if isinstance(node, ast.FunctionDef) and node.name == "install_phase_signal_trace"
+)
+traced_kill_node = next(
+    node
+    for node in ast.walk(install_node)
+    if isinstance(node, ast.FunctionDef) and node.name == "traced_kill"
+)
+assert traced_kill_node.body and isinstance(traced_kill_node.body[0], ast.If)
+probe_guard = traced_kill_node.body[0]
+assert (
+    isinstance(probe_guard.test, ast.Compare)
+    and isinstance(probe_guard.test.left, ast.Name)
+    and probe_guard.test.left.id == "signum"
+    and len(probe_guard.test.ops) == 1
+    and isinstance(probe_guard.test.ops[0], ast.Eq)
+    and len(probe_guard.test.comparators) == 1
+    and isinstance(probe_guard.test.comparators[0], ast.Constant)
+    and probe_guard.test.comparators[0].value == 0
+)
+assert not probe_guard.orelse
+assert len(probe_guard.body) == 1 and isinstance(probe_guard.body[0], ast.Return)
+probe_return = probe_guard.body[0].value
+assert (
+    isinstance(probe_return, ast.Call)
+    and isinstance(probe_return.func, ast.Name)
+    and probe_return.func.id == "original_kill"
+    and len(probe_return.args) == 2
+    and not probe_return.keywords
+    and all(isinstance(argument, ast.Name) for argument in probe_return.args)
+    and [argument.id for argument in probe_return.args] == ["pid", "signum"]
+)
 handoff_generation_regex = r"(?:linux:[0-9]+|darwin:[0-9]+:[0-9]+)"
 assert f'fullmatch(r"{handoff_generation_regex}", record["generation"])' in contract_source
 generation_pattern = re.compile(handoff_generation_regex)
@@ -2899,6 +2934,10 @@ def install_phase_signal_trace(killpg_error=None):
     def target_pids():
         return set(target_entries())
     def traced_kill(pid, signum):
+        # kill(pid, 0) is an identity/liveness probe, not signal delivery.
+        # It must bypass this tracer so _process_identity() cannot re-enter it.
+        if signum == 0:
+            return original_kill(pid, signum)
         actor = target_entries().get(pid)
         if actor is not None:
             role, _expected_start = actor
@@ -2995,6 +3034,248 @@ def install_phase_signal_trace(killpg_error=None):
         )
     return events, original_kill, original_killpg
 
+def assert_phase_signal_trace_probe_fixture():
+    """Exercise raw-PID tracing with hermetic Darwin/Linux facades only."""
+    phase_global_names = (
+        "phase_generation",
+        "phase_authoritative_tuples",
+        "phase_trace_target_checker",
+        "phase_trace_pidfd_restore",
+        "phase_cleanup_registry",
+        "phase_actor_roles",
+        "phase_saved_record",
+    )
+    phase_function_names = ("phase_saved_actor_entries", "phase_read_identity_record")
+    runner_attribute_names = (
+        "_process_identity",
+        "_saved_generation_matches",
+        "_pidfd_generation_matches",
+    )
+    runner_os_attribute_names = ("kill", "killpg", "close", "pidfd_open")
+    runner_signal_attribute_names = ("pidfd_send_signal",)
+
+    def attribute_snapshot(owner, names):
+        return {
+            name: (hasattr(owner, name), getattr(owner, name, None))
+            for name in names
+        }
+
+    def assert_attribute_snapshot(owner, snapshot):
+        for name, (present, value) in snapshot.items():
+            assert hasattr(owner, name) == present, name
+            if present:
+                assert getattr(owner, name) is value, name
+
+    def restore_attributes(owner, snapshot):
+        for name, (present, value) in snapshot.items():
+            if present:
+                setattr(owner, name, value)
+            elif hasattr(owner, name):
+                delattr(owner, name)
+
+    def state_snapshot():
+        return {
+            "runner_os": runner.os,
+            "runner_signal": runner.signal,
+            "runner_os_attributes": attribute_snapshot(runner.os, runner_os_attribute_names),
+            "runner_signal_attributes": attribute_snapshot(runner.signal, runner_signal_attribute_names),
+            "runner_attributes": attribute_snapshot(runner, runner_attribute_names),
+            "phase_values": {name: globals()[name] for name in phase_global_names},
+            "phase_functions": {name: globals()[name] for name in phase_function_names},
+            "platform": sys.platform,
+        }
+
+    def restore_state(snapshot):
+        runner.os = snapshot["runner_os"]
+        runner.signal = snapshot["runner_signal"]
+        restore_attributes(runner.os, snapshot["runner_os_attributes"])
+        restore_attributes(runner.signal, snapshot["runner_signal_attributes"])
+        restore_attributes(runner, snapshot["runner_attributes"])
+        for name, value in snapshot["phase_values"].items():
+            globals()[name] = value
+        for name, value in snapshot["phase_functions"].items():
+            globals()[name] = value
+        sys.platform = snapshot["platform"]
+
+    def assert_state_snapshot(snapshot):
+        assert runner.os is snapshot["runner_os"]
+        assert runner.signal is snapshot["runner_signal"]
+        assert_attribute_snapshot(runner.os, snapshot["runner_os_attributes"])
+        assert_attribute_snapshot(runner.signal, snapshot["runner_signal_attributes"])
+        assert_attribute_snapshot(runner, snapshot["runner_attributes"])
+        for name, value in snapshot["phase_values"].items():
+            assert globals()[name] is value, name
+        for name, value in snapshot["phase_functions"].items():
+            assert globals()[name] is value, name
+        assert sys.platform == snapshot["platform"]
+
+    class TraceFacade:
+        def __init__(self, attributes, fail_on=None):
+            object.__setattr__(self, "_fail_on", None)
+            for name, value in attributes.items():
+                object.__setattr__(self, name, value)
+            object.__setattr__(self, "_fail_on", fail_on)
+
+        def __setattr__(self, name, value):
+            if name == self._fail_on:
+                raise RuntimeError(f"fixture facade rejected {name}")
+            object.__setattr__(self, name, value)
+
+    def run_mode(label, pidfd_supported, force_failure):
+        snapshot = state_snapshot()
+        target_pid = 7001
+        non_target_pid = 7999
+        term_signum = 15
+        kill_signum = 9
+        kill_calls = []
+        lookup_calls = []
+        record_calls = []
+        lookup_forbidden = [True]
+        target_identity = {"start": "mock-target-start", "generation": "linux:7001"}
+        fake_actors = {
+            role: {
+                "pid": str(pid),
+                "start": f"mock-{role}-start",
+            }
+            for role, pid in zip(phase_actor_roles, (target_pid, 7002, 7003))
+        }
+
+        def mock_original_kill(pid, signum):
+            kill_calls.append(("kill", pid, signum))
+
+        def mock_original_killpg(pgid, signum):
+            kill_calls.append(("killpg", pgid, signum))
+
+        def mock_original_close(fd):
+            kill_calls.append(("close", fd))
+
+        def mock_original_pidfd_open(pid, flags):
+            kill_calls.append(("pidfd-open", pid, flags))
+            return 9001
+
+        def mock_original_pidfd_send_signal(fd, signum):
+            kill_calls.append(("pidfd-send", fd, signum))
+
+        def fake_saved_actor_entries():
+            lookup_calls.append("actors")
+            if lookup_forbidden[0]:
+                raise AssertionError("actor lookup reached during probe")
+            return {role: dict(actor) for role, actor in fake_actors.items()}
+
+        def fake_read_identity_record(_path, _role):
+            record_calls.append("identity-record")
+            return None
+
+        def identity_probe(pid):
+            if pid != target_pid:
+                return None
+            # Model the production identity probe's internal kill(pid, 0).
+            runner.os.kill(pid, 0)
+            return dict(target_identity)
+
+        def fake_saved_generation_matches(_pid, _expected):
+            return True
+
+        def fake_pidfd_generation_matches(_pid, _expected):
+            return True
+
+        preexisting_checker = lambda: {"preexisting-checker"}
+        preexisting_restore = (
+            mock_original_pidfd_open,
+            mock_original_pidfd_send_signal,
+            mock_original_close,
+            fake_saved_generation_matches,
+            fake_pidfd_generation_matches,
+            identity_probe,
+        )
+        phase_generation = f"signal-trace-pure-{label}"
+        phase_authoritative_tuples = {"sentinel": label}
+        phase_trace_target_checker = preexisting_checker
+        phase_trace_pidfd_restore = preexisting_restore
+        phase_cleanup_registry = [label]
+        globals()["phase_generation"] = phase_generation
+        globals()["phase_authoritative_tuples"] = phase_authoritative_tuples
+        globals()["phase_trace_target_checker"] = phase_trace_target_checker
+        globals()["phase_trace_pidfd_restore"] = phase_trace_pidfd_restore
+        globals()["phase_cleanup_registry"] = phase_cleanup_registry
+        globals()["phase_saved_actor_entries"] = fake_saved_actor_entries
+        globals()["phase_read_identity_record"] = fake_read_identity_record
+        runner._process_identity = identity_probe
+        runner._saved_generation_matches = fake_saved_generation_matches
+        if pidfd_supported:
+            runner._pidfd_generation_matches = fake_pidfd_generation_matches
+        os_attributes = {
+            "kill": mock_original_kill,
+            "killpg": mock_original_killpg,
+            "close": mock_original_close,
+        }
+        signal_attributes = {}
+        if pidfd_supported:
+            os_attributes["pidfd_open"] = mock_original_pidfd_open
+            signal_attributes["pidfd_send_signal"] = mock_original_pidfd_send_signal
+        fail_on = None
+        if force_failure:
+            fail_on = "close" if pidfd_supported else "killpg"
+        runner.os = TraceFacade(os_attributes, fail_on=fail_on)
+        runner.signal = TraceFacade(signal_attributes)
+        sys.platform = "linux" if pidfd_supported else "darwin"
+        trace_installed = False
+        install_error = None
+        try:
+            try:
+                events, _original_kill, _original_killpg = install_phase_signal_trace()
+                trace_installed = True
+            except RuntimeError as error:
+                install_error = error
+                if not force_failure:
+                    raise
+            if force_failure:
+                assert install_error is not None
+                assert not trace_installed
+            else:
+                assert install_error is None
+                probe_pid = object()
+                runner.os.kill(probe_pid, 0)
+                assert lookup_calls == []
+                assert record_calls == []
+                assert events == []
+                assert kill_calls == [("kill", probe_pid, 0)]
+
+                lookup_forbidden[0] = False
+                kill_calls.clear()
+                runner.os.kill(target_pid, term_signum)
+                assert events == [
+                    (
+                        "pid",
+                        "direct-managed",
+                        target_pid,
+                        target_identity["start"],
+                        term_signum,
+                        target_identity["generation"],
+                    )
+                ]
+                assert kill_calls.count(("kill", target_pid, 0)) == 1
+                assert kill_calls.count(("kill", target_pid, term_signum)) == 1
+
+                events.clear()
+                kill_calls.clear()
+                runner.os.kill(non_target_pid, term_signum)
+                assert events == []
+                assert kill_calls == [("kill", non_target_pid, term_signum)]
+        finally:
+            if trace_installed and pidfd_supported:
+                restore_phase_signal_trace()
+            restore_state(snapshot)
+        assert_state_snapshot(snapshot)
+
+    for label, pidfd_supported, force_failure in (
+        ("darwin-success", False, False),
+        ("linux-success", True, False),
+        ("darwin-install-failure", False, True),
+        ("linux-install-failure", True, True),
+    ):
+        run_mode(label, pidfd_supported, force_failure)
+
 def restore_phase_signal_trace():
     global phase_trace_pidfd_restore
     if phase_trace_pidfd_restore is None:
@@ -3015,6 +3296,8 @@ def restore_phase_signal_trace():
         runner._pidfd_generation_matches = original_pidfd_generation_matches
     runner._process_identity = original_identity
     phase_trace_pidfd_restore = None
+
+assert_phase_signal_trace_probe_fixture()
 
 def phase_case_with_trace(label, code, expected_status, reserve, killpg_error=None,
                           scan_error=False, transient_term_scan=False,
