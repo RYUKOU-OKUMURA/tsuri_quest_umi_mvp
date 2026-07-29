@@ -1714,18 +1714,58 @@ holder = module.OwnerLeaseHolder(pid=424242, start="old-start")
 configuration = ("/private/tmp/lease", "1:2")
 original_platform = module.sys.platform
 original_current = module._lease_holder_is_current
+original_open = module._open_individual_pidfd
+original_close = module.os.close
 original_kill = module.os.kill
+had_pidfd_send_signal = hasattr(module.signal, "pidfd_send_signal")
+original_pidfd_send_signal = getattr(module.signal, "pidfd_send_signal", None)
+signal_attempts = []
+close_attempts = []
+stale_identity_checks = []
+
+def forbidden_signal(*args, **kwargs):
+    signal_attempts.append((args, kwargs))
+    raise AssertionError("Darwin no-stable-handle fixture attempted a signal")
+
+def stale_identity(config, candidate, baseline_exclusions=frozenset()):
+    stale_identity_checks.append((config, candidate))
+    return False
+
 try:
     module.sys.platform = "darwin"
-    module._lease_holder_is_current = lambda config, candidate: False
-    module.os.kill = lambda *args: (_ for _ in ()).throw(AssertionError("stale holder was signaled"))
-    assert module._signal_one_lease_holder(configuration, holder, module.signal.SIGKILL) is False
+    module.os.kill = forbidden_signal
+    module.signal.pidfd_send_signal = forbidden_signal
+    try:
+        module._signal_one_lease_holder(configuration, holder, module.signal.SIGKILL)
+    except module.OwnerLeaseError as error:
+        assert str(error) == "Darwin owned lease holder individual signal has no stable kernel handle", error
+    else:
+        raise AssertionError("Darwin individual signal without a stable kernel handle was accepted")
+    assert signal_attempts == [], signal_attempts
+
+    # Preserve stale identity mismatch coverage with a fake pidfd only: no
+    # real process is opened, signaled, or closed by this fixture.
+    module.sys.platform = "linux"
+    module._open_individual_pidfd = lambda process_id, label: 4242
+    module._lease_holder_is_current = stale_identity
+    module.os.close = lambda pidfd: close_attempts.append(pidfd)
+    result = module._signal_one_lease_holder(configuration, holder, module.signal.SIGKILL)
+    assert result is False, result
+    assert stale_identity_checks == [(configuration, holder)], stale_identity_checks
+    assert close_attempts == [4242], close_attempts
+    assert signal_attempts == [], signal_attempts
 finally:
     module.sys.platform = original_platform
     module._lease_holder_is_current = original_current
+    module._open_individual_pidfd = original_open
+    module.os.close = original_close
     module.os.kill = original_kill
+    if had_pidfd_send_signal:
+        module.signal.pidfd_send_signal = original_pidfd_send_signal
+    else:
+        delattr(module.signal, "pidfd_send_signal")
 
-print("title_exterior_lease_negative_contract: stale holder start mismatch refused signal")
+print("title_exterior_lease_negative_contract: Darwin no-stable-handle refusal and stale identity mismatch no-signal pass")
 PY
 
 run_process_handoff_static_focus
