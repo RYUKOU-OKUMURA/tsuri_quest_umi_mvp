@@ -1,6 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+persist_contract_mode_is_allowed() {
+	case "${1:-}" in
+		""|runner_identity_negative|identity_mismatch_cleanup)
+			return 0
+			;;
+		*)
+			return 125
+			;;
+	esac
+}
+
+persist_contract_mode="${TSURI_PERSIST_CONTRACT_MODE:-}"
+if ! persist_contract_mode_is_allowed "$persist_contract_mode"; then
+	echo "title_exterior_visual_qa_persist.sh: unsupported TSURI_PERSIST_CONTRACT_MODE; refusing before persist side effects" >&2
+	exit 125
+fi
+
+if [[ "${1:-}" == "--persist-contract-mode-static-fixtures" && "$#" -eq 1 ]]; then
+	# Pure selector fixtures: no process, signal, lock, HOME, or filesystem
+	# operation. Keep the production allowlist fixed at its exact accepted states.
+	persist_contract_mode_is_allowed "" || exit 1
+	persist_contract_mode_is_allowed runner_identity_negative || exit 1
+	persist_contract_mode_is_allowed identity_mismatch_cleanup || exit 1
+	for rejected_persist_contract_mode in \
+		unknown \
+		runner_identity_contract \
+		runner_identity_negativ \
+		' runner_identity_negative' \
+		runner_identity; do
+		if persist_contract_mode_is_allowed "$rejected_persist_contract_mode"; then
+			echo "persist contract mode fixture accepted rejected value: $rejected_persist_contract_mode" >&2
+			exit 1
+		fi
+	done
+	echo "title_exterior_visual_qa_persist: persist contract mode static fixtures pass"
+	exit 0
+fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 source "$ROOT/tools/title_exterior_evidence_lock.sh"
 boot_home=""
@@ -3039,7 +3077,7 @@ restore_persist_evidence() {
   for target in "${persist_tracked_paths[@]}"; do
     target_base="${target##*/}"
 		barrier_gate=""
-		if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "restore_barrier" && "$target" == "${persist_tracked_paths[0]}" ]]; then
+		if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-}" == "restore_barrier" && "$target" == "${persist_tracked_paths[0]}" ]]; then
 			create_restore_barrier_marker || return 1
 			barrier_gate="${TSURI_PERSIST_CONTRACT_RESTORE_GATE:-}"
 		fi
@@ -3069,7 +3107,7 @@ restore_persist_evidence() {
 			if [[ "$target" == "${persist_tracked_paths[0]}" && -n "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER:-}" ]]; then
 				title_exterior_cleanup_barrier_marker_authority || true
 		fi
-		if [[ "$target" == "${persist_tracked_paths[0]}" && "${TSURI_PERSIST_CONTRACT_MODE:-}" == "restore_barrier" ]]; then
+		if [[ "$target" == "${persist_tracked_paths[0]}" && "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-}" == "restore_barrier" ]]; then
 				cleanup_restore_barrier_marker || true
 				title_exterior_cleanup_barrier_marker_authority || true
 			fi
@@ -3078,7 +3116,7 @@ restore_persist_evidence() {
 	if [[ "$target" == "${persist_tracked_paths[0]}" && -n "${TSURI_TITLE_EXTERIOR_PERSIST_RESTORE_AFTER_CHECK_MARKER:-}" ]]; then
 		title_exterior_cleanup_barrier_marker_authority || return 125
 	fi
-	if [[ "$target" == "${persist_tracked_paths[0]}" && "${TSURI_PERSIST_CONTRACT_MODE:-}" == "restore_barrier" ]]; then
+	if [[ "$target" == "${persist_tracked_paths[0]}" && "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-}" == "restore_barrier" ]]; then
 		cleanup_restore_barrier_marker || return 1
 		title_exterior_cleanup_barrier_marker_authority || return 125
 	fi
