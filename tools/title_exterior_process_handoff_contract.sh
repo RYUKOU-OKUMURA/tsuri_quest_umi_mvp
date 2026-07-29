@@ -73,8 +73,10 @@ assert_static_process_contract() {
 import ast
 from pathlib import Path
 import re
+import subprocess
 import sys
 import symtable
+from types import SimpleNamespace
 
 runner_source = Path(sys.argv[1]).read_text(encoding="utf-8")
 contract_source = Path(sys.argv[2]).read_text(encoding="utf-8")
@@ -910,6 +912,491 @@ validate_phase_snippet_registry(
     phase_runtime_values["phase_dynamic_import_snippet_names"],
     PHASE_RUNTIME_SNIPPET_NAMES,
 )
+
+def assert_identity_sampling_helper_shape(source):
+    """Require bounded, consecutive identity sampling in the generated fixture."""
+    tree = ast.parse(source, filename="phase-identity-tools")
+    helper_nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "identity_for_pid"
+    ]
+    assert len(helper_nodes) == 1
+    helper = helper_nodes[0]
+    assert [argument.arg for argument in helper.args.args] == ["pid", "role", "generation"]
+    assert [argument.arg for argument in helper.args.kwonlyargs] == [
+        "clock", "sleeper", "sample_provider"
+    ]
+
+    deadline_constants = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "IDENTITY_SAMPLE_DEADLINE_SECONDS"
+    ]
+    assert len(deadline_constants) == 1
+    deadline_value = deadline_constants[0].value
+    assert isinstance(deadline_value, ast.Constant) and deadline_value.value == 0.5
+
+    interval_constants = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "IDENTITY_SAMPLE_INTERVAL_SECONDS"
+    ]
+    assert len(interval_constants) == 1
+    interval_value = interval_constants[0].value
+    assert isinstance(interval_value, ast.Constant) and interval_value.value == 0.01
+
+    def call_is(node, name, arguments=None):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+            and not node.keywords
+        ):
+            return False
+        if arguments is None:
+            return True
+        return len(node.args) == len(arguments) and all(
+            isinstance(argument, ast.Name) and argument.id == expected
+            for argument, expected in zip(node.args, arguments)
+        )
+
+    deadline_assignments = [
+        node
+        for node in ast.walk(helper)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "deadline"
+    ]
+    assert len(deadline_assignments) == 1
+    deadline_expression = deadline_assignments[0].value
+    assert (
+        isinstance(deadline_expression, ast.BinOp)
+        and isinstance(deadline_expression.op, ast.Add)
+        and isinstance(deadline_expression.left, ast.Call)
+        and isinstance(deadline_expression.left.func, ast.Name)
+        and deadline_expression.left.func.id == "clock"
+        and not deadline_expression.left.args
+        and isinstance(deadline_expression.right, ast.Name)
+        and deadline_expression.right.id == "IDENTITY_SAMPLE_DEADLINE_SECONDS"
+    )
+
+    while_nodes = [node for node in ast.walk(helper) if isinstance(node, ast.While)]
+    assert len(while_nodes) == 1
+    retry_loop = while_nodes[0]
+    assert (
+        isinstance(retry_loop.test, ast.Compare)
+        and len(retry_loop.test.ops) == 1
+        and isinstance(retry_loop.test.ops[0], ast.Lt)
+        and call_is(retry_loop.test.left, "clock", [])
+        and len(retry_loop.test.comparators) == 1
+        and isinstance(retry_loop.test.comparators[0], ast.Name)
+        and retry_loop.test.comparators[0].id == "deadline"
+    )
+    assert not [
+        node
+        for node in ast.walk(helper)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "range"
+        and any(
+            isinstance(argument, ast.Constant) and argument.value == 2
+            for argument in node.args
+        )
+    ]
+
+    sample_calls = [
+        node
+        for node in ast.walk(helper)
+        if call_is(node, "sample_provider", ["pid"])
+    ]
+    assert len(sample_calls) == 1
+    match_calls = [
+        node
+        for node in ast.walk(helper)
+        if call_is(
+            node,
+            "identity_samples_match",
+            ["previous", "current"],
+        )
+    ]
+    assert len(match_calls) == 1
+    match_ifs = [
+        node
+        for node in ast.walk(helper)
+        if isinstance(node, ast.If)
+        and any(candidate is match_calls[0] for candidate in ast.walk(node.test))
+    ]
+    assert len(match_ifs) == 1
+    assert any(isinstance(node, ast.Return) for node in ast.walk(match_ifs[0]))
+
+    try_nodes = [node for node in ast.walk(helper) if isinstance(node, ast.Try)]
+    assert len(try_nodes) == 1
+    sample_try = try_nodes[0]
+    assert len(sample_try.handlers) == 1
+    transient_handler = sample_try.handlers[0]
+    assert transient_handler.type is not None
+    assert (
+        isinstance(transient_handler.type, ast.Tuple)
+        and {
+            element.id
+            for element in transient_handler.type.elts
+            if isinstance(element, ast.Name)
+        }
+        == {"OSError", "RuntimeError", "ValueError"}
+        and any(
+            isinstance(element, ast.Attribute)
+            and isinstance(element.value, ast.Name)
+            and element.value.id == "subprocess"
+            and element.attr == "CalledProcessError"
+            for element in transient_handler.type.elts
+        )
+    )
+    assert any(
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "previous"
+        and isinstance(node.value, ast.Constant)
+        and node.value.value is None
+        for node in ast.walk(transient_handler)
+    )
+
+    assert any(
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "previous"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "current"
+        for statement in sample_try.orelse
+        for node in ast.walk(statement)
+    )
+    assert any(
+        isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.GtE)
+        and call_is(node.test.left, "clock", [])
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Name)
+        and node.test.comparators[0].id == "deadline"
+        and any(
+            isinstance(child, ast.Assign)
+            and len(child.targets) == 1
+            and isinstance(child.targets[0], ast.Name)
+            and child.targets[0].id == "previous"
+            and isinstance(child.value, ast.Constant)
+            and child.value.value is None
+            for child in node.body
+        )
+        and any(isinstance(child, ast.Break) for child in node.body)
+        for node in ast.walk(sample_try)
+    )
+    assert any(
+        isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.LtE)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "remaining"
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == 0
+        and len(node.body) == 1
+        and isinstance(node.body[0], ast.Break)
+        for node in ast.walk(helper)
+    )
+    assert any(
+        call_is(node, "sleeper")
+        for node in ast.walk(helper)
+    )
+    assert "clock = time.monotonic if clock is None else clock" in source
+    assert "sleeper = time.sleep if sleeper is None else sleeper" in source
+
+def assert_saved_identity_sampling_route(source):
+    """Keep the saved-only record on the bounded helper, at a reachable callsite."""
+    tree = ast.parse(source, filename="phase-direct-code")
+    assignments = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "saved_identity"
+    ]
+    assert len(assignments) == 1
+    value = assignments[0].value
+    assert (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "identity_for_pid"
+        and not value.keywords
+        and len(value.args) == 3
+        and isinstance(value.args[0], ast.Attribute)
+        and isinstance(value.args[0].value, ast.Name)
+        and value.args[0].value.id == "saved_child"
+        and value.args[0].attr == "pid"
+        and isinstance(value.args[1], ast.Constant)
+        and value.args[1].value == "saved-only"
+        and isinstance(value.args[2], ast.Name)
+        and value.args[2].id == "generation"
+    )
+    assert not [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_identity_sample"
+    ]
+
+identity_tools_source = phase_runtime_values["phase_identity_tools"]
+assert_identity_sampling_helper_shape(identity_tools_source)
+assert_saved_identity_sampling_route(phase_runtime_values["phase_direct_code"])
+
+negative_identity_sources = (
+    identity_tools_source.replace(
+        "while clock() < deadline:", "for _attempt in range(2):", 1
+    ),
+    identity_tools_source.replace(
+        "identity_samples_match(previous, current)", "True", 1
+    ),
+    identity_tools_source.replace(
+        "deadline = clock() + IDENTITY_SAMPLE_DEADLINE_SECONDS",
+        "while True:\n        pass",
+        1,
+    ),
+)
+for negative_identity_source in negative_identity_sources:
+    try:
+        assert_identity_sampling_helper_shape(negative_identity_source)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("identity sampling AST guard accepted an unsafe retry mutant")
+
+negative_saved_route = phase_runtime_values["phase_direct_code"].replace(
+    "saved_identity=identity_for_pid(saved_child.pid, 'saved-only', generation)",
+    "saved_identity=_identity_sample(saved_child.pid)",
+    1,
+)
+try:
+    assert_saved_identity_sampling_route(negative_saved_route)
+except AssertionError:
+    pass
+else:
+    raise AssertionError("saved identity AST guard accepted raw one-shot sampling")
+
+def execute_identity_sampling_fixture():
+    """Exercise the actual generated helper without process, signal, or file state."""
+    generation_tree = ast.parse(
+        phase_runtime_values["phase_generation_tools"],
+        filename="phase-generation-tools",
+    )
+    identity_tree = ast.parse(identity_tools_source, filename="phase-identity-tools")
+    generation_names = {
+        "IDENTITY_STABLE_FIELDS",
+        "command_fingerprint_is_valid",
+        "identity_samples_match",
+    }
+    identity_names = {
+        "IDENTITY_SAMPLE_DEADLINE_SECONDS",
+        "IDENTITY_SAMPLE_INTERVAL_SECONDS",
+        "identity_for_pid",
+    }
+    selected_nodes = [
+        node
+        for node in (*generation_tree.body, *identity_tree.body)
+        if (
+            isinstance(node, (ast.Assign, ast.FunctionDef))
+            and (
+                any(
+                    isinstance(target, ast.Name) and target.id in generation_names | identity_names
+                    for target in getattr(node, "targets", [])
+                )
+                or isinstance(node, ast.FunctionDef) and node.name in generation_names | identity_names
+            )
+        )
+    ]
+    namespace = {
+        "subprocess": subprocess,
+        "time": SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _delay: None),
+    }
+    exec(
+        compile(
+            ast.fix_missing_locations(ast.Module(body=selected_nodes, type_ignores=[])),
+            "identity-sampling-pure-fixture",
+            "exec",
+        ),
+        namespace,
+    )
+    identity_for_pid = namespace["identity_for_pid"]
+    fingerprint_a = "sha256:" + "a" * 64
+    fingerprint_b = "sha256:" + "b" * 64
+    base = {
+        "pid": 11,
+        "start": "start-a",
+        "ppid": 12,
+        "pgid": 13,
+        "sid": 14,
+        "command": fingerprint_a,
+        "process_generation": "darwin:1:11",
+        "state": "S",
+    }
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 0.0
+            self.sleeps = []
+
+        def __call__(self):
+            return self.now
+
+        def sleep(self, delay):
+            self.sleeps.append(delay)
+            self.now += delay
+
+    class SampleProvider:
+        def __init__(self, values, fallback=None, cycle=False):
+            self.values = list(values)
+            self.fallback = fallback
+            self.cycle = cycle
+            self.calls = 0
+
+        def __call__(self, _pid):
+            index = self.calls
+            self.calls += 1
+            if self.cycle:
+                value = self.values[index % len(self.values)]
+            elif index < len(self.values):
+                value = self.values[index]
+            else:
+                value = self.fallback
+            if isinstance(value, BaseException):
+                raise value
+            return dict(value)
+
+    def reject(values, fallback=None, cycle=False):
+        clock = FakeClock()
+        provider = SampleProvider(values, fallback=fallback, cycle=cycle)
+        try:
+            identity_for_pid(
+                11,
+                "saved-only",
+                "generation",
+                clock=clock,
+                sleeper=clock.sleep,
+                sample_provider=provider,
+            )
+        except RuntimeError:
+            return provider, clock
+        raise AssertionError("identity sampling fixture unexpectedly accepted a sequence")
+
+    clock = FakeClock()
+    accepted = identity_for_pid(
+        11,
+        "saved-only",
+        "generation",
+        clock=clock,
+        sleeper=clock.sleep,
+        sample_provider=SampleProvider(
+            [{**base, "command": fingerprint_a}, {**base, "command": fingerprint_b}, {**base, "command": fingerprint_b}]
+        ),
+    )
+    assert accepted["command"] == fingerprint_b
+    assert accepted["role"] == "saved-only"
+    assert accepted["generation"] == "generation"
+
+    state_clock = FakeClock()
+    state_accepted = identity_for_pid(
+        11,
+        "saved-only",
+        "generation",
+        clock=state_clock,
+        sleeper=state_clock.sleep,
+        sample_provider=SampleProvider([{**base, "state": "S"}, {**base, "state": "Ss"}]),
+    )
+    assert state_accepted["state"] == "Ss"
+
+    reject([base, {**base, "command": fingerprint_b}], fallback=RuntimeError("end"))
+    reject([base, {**base, "command": fingerprint_b}], cycle=True)
+
+    for field, value in {
+        "pid": 99,
+        "command": fingerprint_b,
+        "ppid": 99,
+        "pgid": 99,
+        "sid": 99,
+        "start": "start-b",
+        "process_generation": "darwin:1:99",
+    }.items():
+        reject([base, {**base, field: value}], fallback=RuntimeError("end"))
+
+    for invalid_state in ("Z", "", 1):
+        reject([base, {**base, "state": invalid_state}], fallback=RuntimeError("end"))
+
+    for transient in (
+        OSError("transient"),
+        RuntimeError("transient"),
+        ValueError("transient"),
+        subprocess.CalledProcessError(1, ["ps"]),
+    ):
+        clock = FakeClock()
+        provider = SampleProvider([base, transient, base, base])
+        accepted = identity_for_pid(
+            11,
+            "saved-only",
+            "generation",
+            clock=clock,
+            sleeper=clock.sleep,
+            sample_provider=provider,
+        )
+        assert accepted["pid"] == 11
+        assert provider.calls == 4
+
+    class BoundaryClock:
+        def __init__(self):
+            self.now = 0.0
+
+        def __call__(self):
+            return self.now
+
+        def sleep(self, _delay):
+            raise AssertionError("deadline-boundary fixture slept at the deadline")
+
+    boundary_clock = BoundaryClock()
+    class SlowBoundaryProvider:
+        calls = 0
+
+        def __call__(self, _pid):
+            self.calls += 1
+            boundary_clock.now = 0.5
+            return dict(base)
+
+    boundary_provider = SlowBoundaryProvider()
+    try:
+        identity_for_pid(
+            11,
+            "saved-only",
+            "generation",
+            clock=boundary_clock,
+            sleeper=boundary_clock.sleep,
+            sample_provider=boundary_provider,
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("deadline boundary accepted a sample at the deadline")
+    assert boundary_provider.calls == 1
+
+execute_identity_sampling_fixture()
 
 negative_runtime_source = phase_runtime_source + (
     "\nphase_individual_copy = (\n"
@@ -3621,19 +4108,37 @@ def _identity_sample(pid):
         or not sample["start"]
         or not sample["command"]
         or not sample["state"]
+        or not isinstance(sample["state"], str)
         or sample["state"].startswith("Z")
     ):
         raise RuntimeError("process identity sample was incomplete or non-live")
     return sample
 
-def identity_for_pid(pid, role, generation):
+IDENTITY_SAMPLE_DEADLINE_SECONDS = 0.5
+IDENTITY_SAMPLE_INTERVAL_SECONDS = 0.01
+
+def identity_for_pid(pid, role, generation, *, clock=None, sleeper=None, sample_provider=None):
+    clock = time.monotonic if clock is None else clock
+    sleeper = time.sleep if sleeper is None else sleeper
+    sample_provider = _identity_sample if sample_provider is None else sample_provider
+    deadline = clock() + IDENTITY_SAMPLE_DEADLINE_SECONDS
     previous = None
-    for _attempt in range(2):
-        current = _identity_sample(pid)
-        if previous is not None and identity_samples_match(previous, current):
-            return {**current, "role": role, "generation": generation}
-        previous = current
-        time.sleep(0.01)
+    while clock() < deadline:
+        try:
+            current = sample_provider(pid)
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+            previous = None
+        else:
+            if clock() >= deadline:
+                previous = None
+                break
+            if previous is not None and identity_samples_match(previous, current):
+                return {**current, "role": role, "generation": generation}
+            previous = current
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleeper(min(IDENTITY_SAMPLE_INTERVAL_SECONDS, remaining))
     raise RuntimeError("process identity did not stabilize")
 
 def _record_signature(value):
