@@ -11,7 +11,7 @@ run_cross_interface_static_check() {
   local runner="$ROOT/tools/export_command_runner.py"
   local self_test="$ROOT/tools/export_command_runner_self_test.py"
   local late="$ROOT/tools/title_exterior_persist_late_descendant_contract.sh"
-  local selector retired_interface
+  local selector retired_interface mode_gate_line evidence_source_line
   local retired_runner_lease='--runner-lease-index0-'negative
   local retired_outer_identity='--outer-runner-identity-'focus
   local retired_detached='--production-detached-'focus
@@ -25,6 +25,7 @@ run_cross_interface_static_check() {
     fi
   done
   for selector in \
+    --persist-contract-mode-static-fixtures \
     --pending-before-generation-fixture \
     --retired-candidate-static-fixture \
     --managed-completion-static-fixtures \
@@ -32,6 +33,14 @@ run_cross_interface_static_check() {
     rg -q --fixed-strings -- "$selector" "$persist" || return 125
   done
   rg -q --fixed-strings 'if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "runner_identity_negative" ]]; then' "$persist" || return 125
+  rg -q --fixed-strings 'if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == "identity_mismatch_cleanup" ]]; then' "$persist" || return 125
+  rg -q --fixed-strings 'persist_contract_mode_is_allowed()' "$persist" || return 125
+  rg -q --fixed-strings 'unsupported TSURI_PERSIST_CONTRACT_MODE; refusing before persist side effects' "$persist" || return 125
+  rg -q --fixed-strings 'TSURI_PERSIST_CONTRACT_FIXTURE_MODE' "$persist" || return 125
+  mode_gate_line="$(rg -n '^persist_contract_mode_is_allowed\(\) \{' "$persist" | head -1 | cut -d: -f1)"
+  evidence_source_line="$(rg -n --fixed-strings 'source "$ROOT/tools/title_exterior_evidence_lock.sh"' "$persist" | head -1 | cut -d: -f1)"
+  [[ "$mode_gate_line" =~ ^[0-9]+$ && "$evidence_source_line" =~ ^[0-9]+$ && "$mode_gate_line" -lt "$evidence_source_line" ]] || return 125
+  "$persist" --persist-contract-mode-static-fixtures >/dev/null || return 125
   rg -q --fixed-strings 'runner identity mismatch refused TERM/KILL pass' "$persist" || return 125
   rg -q --fixed-strings 'persist signal refused TERM for an unverified outer runner identity' "$persist" || return 125
   rg -q --fixed-strings 'core_keys = ("pid", "pgid", "ppid", "start", "generation", "command")' "$persist" || return 125
@@ -798,20 +807,20 @@ for state in normal empty occupied 3slot difficulty overwrite storage_blocked in
     "$TSURI_PERSIST_CONTRACT_EVIDENCE/2026-07-27_u04_after_${state}.png"
 done
 printf 'manifest-deterministic\n' >"$TSURI_PERSIST_CONTRACT_EVIDENCE/2026-07-27_u04_same_state_capture_manifest.txt"
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_io_failure ]]; then
+if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-success}" == restore_io_failure ]]; then
   printf 'restore-io-target-mutated\n' >"$TSURI_PERSIST_CONTRACT_EVIDENCE/2026-07-27_u04_product_icon_shrink.png"
   echo 'intentional restore I/O failure after target mutation' >&2
   exit 41
 fi
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_barrier ]]; then
+if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-success}" == restore_barrier ]]; then
   printf 'restore-barrier-same-state-failure\n' >&2
   exit 41
 fi
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == restore_after_check ]]; then
+if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-success}" == restore_after_check ]]; then
   printf 'restore-after-check-same-state-failure\n' >&2
   exit 41
 fi
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == nested_hang ]]; then
+if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-success}" == nested_hang ]]; then
   python3 "$TSURI_PERSIST_CONTRACT_RUNNER" run \
     --timeout-seconds 30 --term-grace-seconds 1 --log "$TSURI_PERSIST_CONTRACT_INNER_LOG" -- \
     env TSURI_PERSIST_CONTRACT_LEAF_PID_FILE="$TSURI_PERSIST_CONTRACT_LEAF_PID_FILE" \
@@ -823,12 +832,12 @@ if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == nested_hang ]]; then
   printf 'delayed-nested-publish\n' >"$TSURI_PERSIST_CONTRACT_DELAYED_MARKER"
   while true; do sleep 1; done
 fi
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == hang ]]; then
+if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-success}" == hang ]]; then
   /bin/sh -c 'trap "" TERM INT; while true; do sleep 1; done' &
   printf '%s\n' "$!" >"$TSURI_PERSIST_CONTRACT_CHILD_PID"
   while true; do sleep 1; done
 fi
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-success}" == fail ]]; then
+if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-success}" == fail ]]; then
   echo 'intentional same-state failure' >&2
   exit 41
 fi
@@ -847,12 +856,12 @@ chmod +x "$fixture_tools/term_ignoring_leaf.sh"
 cat >"$fixture_tools/title_exterior_boot_capture.sh" <<'FAKE_BOOT_CAPTURE'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == boot_fail ]]; then
+if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-}" == boot_fail ]]; then
   printf 'partial-boot\n' >"$TSURI_BOOT_CAPTURE_OUTPUT"
   echo 'intentional boot failure' >&2
   exit 42
 fi
-if [[ "${TSURI_PERSIST_CONTRACT_MODE:-}" == product_fail ]]; then
+if [[ "${TSURI_PERSIST_CONTRACT_FIXTURE_MODE:-}" == product_fail ]]; then
   printf 'boot-capture-product-fail\n' >"$TSURI_BOOT_CAPTURE_OUTPUT"
 else
   printf 'boot-capture\n' >"$TSURI_BOOT_CAPTURE_OUTPUT"
@@ -866,7 +875,7 @@ import os
 import sys
 
 evidence = Path(os.environ["TSURI_PERSIST_CONTRACT_EVIDENCE"])
-mode = os.environ.get("TSURI_PERSIST_CONTRACT_MODE", "")
+mode = os.environ.get("TSURI_PERSIST_CONTRACT_FIXTURE_MODE", "")
 product = evidence / "2026-07-27_u04_product_icon_shrink.png"
 if mode == "product_fail":
     boot = evidence / "2026-07-27_u04_boot_splash_runtime.png"
@@ -901,7 +910,7 @@ if [[ "${TSURI_PERSIST_CONTRACT_META_ONLY:-0}" == "1" ]]; then
   track_owned_pid_file "$meta_leaf_pid_file"
   track_owned_pid_file "$meta_wrapper_pid_file"
   set +e
-  TSURI_PERSIST_CONTRACT_MODE=nested_hang \
+  TSURI_PERSIST_CONTRACT_FIXTURE_MODE=nested_hang \
   TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
   TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/meta_same_state.marker" \
   TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/meta_live_after.marker" \
@@ -961,7 +970,7 @@ success_marker="$fixture_root/same_state_success.marker"
 live_marker="$fixture_root/live_after.marker"
 product_marker="$fixture_root/product.marker"
 processor_marker="$fixture_root/processor.marker"
-TSURI_PERSIST_CONTRACT_MODE=success \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=success \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$success_marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$live_marker" \
@@ -998,7 +1007,7 @@ fi
 restore_failure_backup_parent="$fixture_root/restore_failure_backups"
 mkdir -p "$restore_failure_backup_parent"
 set +e
-TSURI_PERSIST_CONTRACT_MODE=fail \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=fail \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/restore_failure_same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/restore_failure_live_after.marker" \
@@ -1048,7 +1057,7 @@ restore_io_reference="$fixture_root/restore_io_product_reference.png"
 mkdir -p "$restore_io_backup_parent"
 cp "$fixture_evidence/2026-07-27_u04_product_icon_shrink.png" "$restore_io_reference"
 set +e
-TSURI_PERSIST_CONTRACT_MODE=restore_io_failure \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=restore_io_failure \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/restore_io_same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/restore_io_live_after.marker" \
@@ -1108,7 +1117,7 @@ mkdir -p "$outer_conflict_backup_parent" "$outer_conflict_baseline"
 for target in "${tracked_paths[@]}"; do cp "$target" "$outer_conflict_baseline/${target##*/}"; done
 : >"$outer_conflict_gate"
 set +e
-TSURI_PERSIST_CONTRACT_MODE=restore_after_check \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=restore_after_check \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/outer_conflict_same_state.marker" \
 TSURI_PERSIST_CONTRACT_ROOT="$fixture_root" \
@@ -1432,7 +1441,7 @@ real_worktree=""
 failure_marker="$fixture_root/same_state_failure.marker"
 failure_live_marker="$fixture_root/failure_live_after.marker"
 set +e
-TSURI_PERSIST_CONTRACT_MODE=fail \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=fail \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$failure_marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$failure_live_marker" \
@@ -1460,7 +1469,7 @@ track_owned_pid_file "$child_pid_file"
 persist_pid=""
 hang_log="$fixture_root/hang.log"
 set +e
-TSURI_PERSIST_CONTRACT_MODE=hang \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=hang \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/hang_same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/hang_live_after.marker" \
@@ -1504,7 +1513,7 @@ cmp -s "$hashes_before" "$hashes_after"
 }
 
 set +e
-TSURI_PERSIST_CONTRACT_MODE=boot_fail \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=boot_fail \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/boot_failure_same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/boot_failure_live_after.marker" \
@@ -1524,7 +1533,7 @@ cmp -s "$hashes_before" "$hashes_after"
 product_failure_marker="$fixture_root/product_failure.marker"
 product_failure_boot_seen="$fixture_root/product_failure_boot_seen.txt"
 set +e
-TSURI_PERSIST_CONTRACT_MODE=product_fail \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=product_fail \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/product_failure_same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/product_failure_live_after.marker" \
@@ -1557,7 +1566,7 @@ for nested_iteration in 1 2 3; do
   nested_transaction_parent="$nested_root/transactions"
   mkdir -p "$nested_log_dir" "$nested_transaction_parent"
   set +e
-  TSURI_PERSIST_CONTRACT_MODE=nested_hang \
+  TSURI_PERSIST_CONTRACT_FIXTURE_MODE=nested_hang \
   TSURI_PERSIST_CONTRACT_EVIDENCE="$fixture_evidence" \
   TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$fixture_root/nested_${nested_iteration}.same_state.marker" \
   TSURI_PERSIST_CONTRACT_LIVE_MARKER="$fixture_root/nested_${nested_iteration}.live_after.marker" \
@@ -1650,7 +1659,7 @@ env \
   -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD \
   -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID \
   -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN \
-TSURI_PERSIST_CONTRACT_MODE=success \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=success \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$parallel_root_a/docs/qa/evidence/title" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$parallel_root_a/same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$parallel_root_a/live.marker" \
@@ -1670,7 +1679,7 @@ env \
   -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_HELD \
   -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_PID \
   -u TSURI_TITLE_EXTERIOR_EVIDENCE_LOCK_OWNER_TOKEN \
-TSURI_PERSIST_CONTRACT_MODE=success \
+TSURI_PERSIST_CONTRACT_FIXTURE_MODE=success \
 TSURI_PERSIST_CONTRACT_EVIDENCE="$parallel_root_b/docs/qa/evidence/title" \
 TSURI_PERSIST_CONTRACT_SAME_STATE_MARKER="$parallel_root_b/same_state.marker" \
 TSURI_PERSIST_CONTRACT_LIVE_MARKER="$parallel_root_b/live.marker" \
