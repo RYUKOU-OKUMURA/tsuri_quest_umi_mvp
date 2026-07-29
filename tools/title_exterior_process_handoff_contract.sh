@@ -304,7 +304,7 @@ assert_phase_pgid_if_call(
     ('saved["pgid"]', 'identity["pgid"]'),
 )
 live_pgid_source = contract_function_source(
-    "run_live_pgid_escape_focus", "assert_pidfd_signal_trace"
+    "run_live_pgid_escape_focus", "phase_individual_signal_capable"
 )
 assert_phase_pgid_assert_call(
     live_pgid_source,
@@ -370,6 +370,384 @@ short_lived_outer_source = (
     + "\n"
     + contract_source[short_lived_fixture_second_start:short_lived_fixture_second_end]
 )
+
+short_lived_tree = ast.parse(short_lived_outer_source, filename="short-lived-fixture")
+short_lived_function_nodes = [
+    node for node in ast.walk(short_lived_tree) if isinstance(node, ast.FunctionDef)
+]
+required_short_lived_function_names = (
+    "phase_individual_signal_capable",
+    "assert_phase_individual_signal_matrix",
+    "assert_phase_individual_signal_outcome",
+    "assert_phase_actor_signals",
+    "assert_phase_group_failure",
+    "assert_phase_individual_signal_matrix_fixture",
+    "run_live_pgid_escape_focus",
+    "run_phase_registration_guard_case",
+)
+short_lived_function_index = {}
+for required_name in required_short_lived_function_names:
+    matches = [
+        node for node in short_lived_function_nodes if node.name == required_name
+    ]
+    assert len(matches) == 1, (required_name, len(matches))
+    short_lived_function_index[required_name] = matches[0]
+
+# The pure matrix must stay independent from live process/signal/file state.
+pure_matrix_forbidden_names = {
+    "os", "pathlib", "runner", "signal", "subprocess", "sys", "time",
+    "open", "kill", "killpg", "pidfd_open", "pidfd_send_signal",
+}
+for pure_name in (
+    "assert_phase_individual_signal_matrix",
+    "assert_phase_individual_signal_matrix_fixture",
+):
+    pure_node = short_lived_function_index[pure_name]
+    assert not {
+        node.id
+        for node in ast.walk(pure_node)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }.intersection(pure_matrix_forbidden_names), pure_name
+
+def called_names(function_node):
+    return {
+        node.func.id
+        for node in ast.walk(function_node)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+    }
+
+def execution_scope_call_names(scope_node):
+    """Collect executable calls with conservative statement-flow analysis."""
+    names = []
+
+    def is_static_false(test_node):
+        return (
+            isinstance(test_node, ast.Constant)
+            and test_node.value in (False, 0, None, "")
+        )
+
+    def is_static_true(test_node):
+        return isinstance(test_node, ast.Constant) and test_node.value is True
+
+    def visit_expression(node):
+        if node is None:
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            return
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            names.append(node.func.id)
+        for child in ast.iter_child_nodes(node):
+            visit_expression(child)
+
+    def visit_block(statements):
+        falls_through = True
+        for statement in statements:
+            if not falls_through:
+                break
+            falls_through = visit_statement(statement)
+        return falls_through
+
+    def visit_statement(statement):
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            # Nested definitions, including their defaults/decorators, are
+            # not evidence that the enclosing live scope routes through a
+            # helper.
+            return True
+        if isinstance(statement, (ast.Return, ast.Raise)):
+            if isinstance(statement, ast.Return) and statement.value is not None:
+                visit_expression(statement.value)
+            if isinstance(statement, ast.Raise):
+                visit_expression(statement.exc)
+                visit_expression(statement.cause)
+            return False
+        if isinstance(statement, (ast.Break, ast.Continue)):
+            return False
+        if isinstance(statement, ast.Try):
+            body_falls_through = visit_block(statement.body)
+            handler_falls_through = []
+            for handler in statement.handlers:
+                visit_expression(handler.type)
+                handler_falls_through.append(visit_block(handler.body))
+            if statement.orelse:
+                normal_falls_through = body_falls_through and visit_block(statement.orelse)
+            else:
+                normal_falls_through = body_falls_through
+            try_falls_through = normal_falls_through or any(handler_falls_through)
+            if statement.finalbody:
+                finally_falls_through = visit_block(statement.finalbody)
+                return try_falls_through and finally_falls_through
+            return try_falls_through
+        if isinstance(statement, ast.If):
+            visit_expression(statement.test)
+            if is_static_false(statement.test):
+                return visit_block(statement.orelse)
+            if is_static_true(statement.test):
+                return visit_block(statement.body)
+            body_falls_through = visit_block(statement.body)
+            else_falls_through = visit_block(statement.orelse) if statement.orelse else True
+            return body_falls_through or else_falls_through
+        if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+            if isinstance(statement, (ast.For, ast.AsyncFor)):
+                visit_expression(statement.iter)
+            else:
+                visit_expression(statement.test)
+            if not (isinstance(statement, ast.While) and is_static_false(statement.test)):
+                visit_block(statement.body)
+            visit_block(statement.orelse)
+            # A loop may execute zero times; code after the loop is therefore
+            # conservatively considered reachable.
+            return True
+        visit_expression(statement)
+        return True
+
+    if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        visit_block(scope_node.body)
+    elif isinstance(scope_node, ast.Module):
+        visit_block(scope_node.body)
+    else:
+        visit_expression(scope_node)
+    return names
+
+platform_helper_source = ast.get_source_segment(
+    short_lived_outer_source,
+    short_lived_function_index["assert_phase_individual_signal_outcome"],
+)
+assert platform_helper_source is not None
+platform_helper_tree = ast.parse(platform_helper_source, filename="platform-helper-source")
+platform_helper_root = platform_helper_tree.body[0]
+platform_helper_required_calls = {
+    "phase_individual_signal_capable",
+    "assert_phase_individual_signal_matrix",
+    "assert_phase_actor_signals",
+}
+platform_helper_calls = set(execution_scope_call_names(platform_helper_root))
+assert platform_helper_required_calls.issubset(platform_helper_calls)
+
+def assert_platform_helper_scope_contract(source):
+    tree = ast.parse(source, filename="platform-helper-negative")
+    assert len(tree.body) == 1 and isinstance(tree.body[0], ast.FunctionDef)
+    calls = set(execution_scope_call_names(tree.body[0]))
+    assert platform_helper_required_calls.issubset(calls), calls
+
+for negative_label, negative_source in (
+    (
+        "platform-capability-dead",
+        "def outcome():\n    if False:\n        phase_individual_signal_capable()\n    assert_phase_individual_signal_matrix()\n    assert_phase_actor_signals()\n",
+    ),
+    (
+        "platform-matrix-nested",
+        "def outcome():\n    phase_individual_signal_capable()\n    def nested():\n        assert_phase_individual_signal_matrix()\n    assert_phase_actor_signals()\n",
+    ),
+    (
+        "platform-all-nonexec",
+        "def outcome():\n    if False:\n        phase_individual_signal_capable()\n    def nested():\n        assert_phase_individual_signal_matrix()\n        assert_phase_actor_signals()\n",
+    ),
+):
+    try:
+        assert_platform_helper_scope_contract(negative_source)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(f"platform helper AST guard accepted {negative_label}")
+
+# Raw actor assertions are permitted only inside the capability-aware helper.
+# Every live phase callsite must route through that helper (or the group helper
+# that invokes it), so Darwin cannot silently regain nonempty PID ledgers.
+assert "assert_phase_actor_signals" not in execution_scope_call_names(
+    short_lived_function_index["run_live_pgid_escape_focus"]
+)
+assert "assert_phase_individual_signal_outcome" in execution_scope_call_names(
+    short_lived_function_index["run_live_pgid_escape_focus"]
+)
+assert "assert_phase_individual_signal_outcome" in execution_scope_call_names(
+    short_lived_function_index["assert_phase_group_failure"]
+)
+live_phase_start = contract_source.index(
+    "\nphase_status, phase_events = phase_case_with_trace(",
+    short_lived_fixture_start,
+)
+live_phase_end = contract_source.index("\noriginal_popen = runner.subprocess.Popen", live_phase_start)
+live_phase_source = contract_source[live_phase_start:live_phase_end]
+assert "assert_phase_actor_signals(" not in live_phase_source
+assert "assert_phase_individual_signal_outcome(" in live_phase_source
+assert "actual_holder_events" not in live_phase_source
+
+def assert_live_scope_contract(label, scope_source, required_routes):
+    scope_tree = ast.parse(scope_source, filename=f"live-phase:{label}")
+    scope_root = scope_tree
+    if len(scope_tree.body) == 1 and isinstance(scope_tree.body[0], ast.FunctionDef):
+        scope_root = scope_tree.body[0]
+    scope_calls = execution_scope_call_names(scope_root)
+    assert set(required_routes).intersection(scope_calls), (label, scope_calls)
+    for node in ast.walk(scope_tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            assert node.func.id != "assert_phase_actor_signals", (label, node.lineno)
+    for node in ast.walk(scope_tree):
+        if not isinstance(node, ast.Assert):
+            continue
+        assert not (
+            isinstance(node.test, ast.Name) and node.test.id == "events"
+        ), (label, "raw assert events")
+        segment = ast.get_source_segment(scope_source, node) or ""
+        assert not any(
+            ledger_name in segment
+            for ledger_name in (
+                "term_direct_ledger",
+                "kill_direct_ledger",
+                "term_process_ledger",
+                "kill_process_ledger",
+                "phase_direct_ledger(",
+                "phase_process_ledger(",
+            )
+        ), (label, "raw individual ledger assertion")
+
+def scoped_live_source(start_marker, end_marker, occurrence=0):
+    start = short_lived_fixture_start - 1
+    for _index in range(occurrence + 1):
+        start = contract_source.index(start_marker, start + 1)
+    end = contract_source.index(end_marker, start)
+    return contract_source[start:end]
+
+live_family_specs = (
+    (
+        "live-pgid-escape",
+        ast.get_source_segment(
+            short_lived_outer_source,
+            short_lived_function_index["run_live_pgid_escape_focus"],
+        ),
+        ("assert_phase_individual_signal_outcome", "assert_phase_group_failure"),
+    ),
+    (
+        "phase-group-scan-failure",
+        scoped_live_source(
+            'phase_status, phase_events = phase_case_with_trace(\n    "phase-group-scan-failure"',
+            '\nphase_status, phase_events = phase_case_with_trace(\n    "phase-group-scan-success"',
+        ),
+        ("assert_phase_group_failure",),
+    ),
+    (
+        "phase-group-scan-success",
+        scoped_live_source(
+            'phase_status, phase_events = phase_case_with_trace(\n    "phase-group-scan-success"',
+            '\nfor error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):',
+        ),
+        ("assert_phase_individual_signal_outcome",),
+    ),
+    (
+        "normal-killpg-permission-oserror",
+        scoped_live_source(
+            'for error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):',
+            '\nphase_status, phase_events = phase_case_with_trace(\n    "normal-exec-transition-group-failure"',
+        ),
+        ("assert_phase_group_failure",),
+    ),
+    (
+        "normal-exec-transition-group-failure",
+        scoped_live_source(
+            'phase_status, phase_events = phase_case_with_trace(\n    "normal-exec-transition-group-failure"',
+            '\nfor error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):',
+        ),
+        ("assert_phase_group_failure",),
+    ),
+    (
+        "emergency-getpgid-permission-oserror",
+        scoped_live_source(
+            'for error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):',
+            '\nfailure_events, failure_original_kill, failure_original_killpg = install_phase_signal_trace()',
+            occurrence=1,
+        ),
+        ("assert_phase_group_failure",),
+    ),
+    (
+        "persistent-final-scan-failure",
+        scoped_live_source(
+            'failure_events, failure_original_kill, failure_original_killpg = install_phase_signal_trace()',
+            '\ndef run_phase_registration_guard_case():',
+        ),
+        ("assert_phase_individual_signal_outcome",),
+    ),
+    (
+        "registration-guard",
+        ast.get_source_segment(
+            short_lived_outer_source,
+            short_lived_function_index["run_phase_registration_guard_case"],
+        ),
+        ("assert_phase_individual_signal_outcome",),
+    ),
+)
+for family_label, family_source, required_routes in live_family_specs:
+    assert family_source is not None
+    assert_live_scope_contract(family_label, family_source, required_routes)
+
+# Mutation guards prove that the live-family policy cannot regress to a bare
+# event assertion, raw individual ledger expectation, or Linux-only helper.
+for negative_label, negative_source in (
+    ("bare-events", "assert events\n"),
+    ("raw-ledger", "assert coordinator.term_process_ledger == set()\n"),
+    ("raw-actor-signals", "assert_phase_actor_signals(events, 15, roles)\n"),
+):
+    try:
+        assert_live_scope_contract(
+            negative_label,
+            negative_source + "assert_phase_individual_signal_outcome([], 15, c, roles)\n",
+            ("assert_phase_individual_signal_outcome",),
+        )
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(f"live AST guard accepted {negative_label} regression")
+
+for negative_label, negative_source in (
+    (
+        "dead-if-route",
+        "if False:\n    assert_phase_individual_signal_outcome([], 15, c, roles)\n",
+    ),
+    (
+        "nested-def-route",
+        "def outer_scope():\n    def dead_nested():\n        assert_phase_individual_signal_outcome([], 15, c, roles)\n    return None\n",
+    ),
+    (
+        "return-route",
+        "def outer_scope():\n    return\n    assert_phase_individual_signal_outcome([], 15, c, roles)\n",
+    ),
+    (
+        "raise-route",
+        "def outer_scope():\n    raise RuntimeError()\n    assert_phase_individual_signal_outcome([], 15, c, roles)\n",
+    ),
+    (
+        "try-finally-route",
+        "def outer_scope():\n    try:\n        return\n    finally:\n        cleanup()\n    assert_phase_individual_signal_outcome([], 15, c, roles)\n",
+    ),
+    (
+        "decorator-route",
+        "@assert_phase_individual_signal_outcome([], 15, c, roles)\ndef outer_scope():\n    pass\n",
+    ),
+    (
+        "default-route",
+        "def outer_scope(value=assert_phase_individual_signal_outcome([], 15, c, roles)):\n    pass\n",
+    ),
+    (
+        "break-route",
+        "def outer_scope():\n    while True:\n        break\n        assert_phase_individual_signal_outcome([], 15, c, roles)\n",
+    ),
+    (
+        "continue-route",
+        "def outer_scope():\n    while True:\n        continue\n        assert_phase_individual_signal_outcome([], 15, c, roles)\n",
+    ),
+):
+    try:
+        assert_live_scope_contract(
+            negative_label,
+            negative_source,
+            ("assert_phase_individual_signal_outcome",),
+        )
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(f"live AST guard accepted {negative_label} route")
 
 def outer_scope_by_name(scope, name):
     if scope.get_name() == name:
@@ -602,6 +980,16 @@ trace_source = contract_source[trace_start:trace_end]
 for marker in ("pidfd-open", "pidfd-generation", "pidfd"):
     assert marker in trace_source
 assert "return traced_kill" not in trace_source
+assert "generation_fds = set()" in trace_source
+generation_supplement_position = trace_source.index(
+    "if int(fd) not in generation_fds:"
+)
+generation_send_position = trace_source.index('events.append(("pidfd",')
+assert generation_supplement_position < generation_send_position
+assert trace_source.count("generation_fds.add") >= 3
+assert "generation_fds.discard" in trace_source
+assert "if int(fd) not in sent_fds:" in trace_source
+assert "events[:] = [" in trace_source
 trace_tree = ast.parse(trace_source, filename="phase-signal-trace-source")
 install_node = next(
     node
@@ -3614,6 +4002,7 @@ def install_phase_signal_trace(killpg_error=None):
     pid_by_fd = {}
     fd_by_pid = {}
     sent_fds = set()
+    generation_fds = set()
     if (
         sys.platform.startswith("linux")
         and hasattr(runner.os, "pidfd_open")
@@ -3634,10 +4023,11 @@ def install_phase_signal_trace(killpg_error=None):
         def traced_saved_generation_matches(pid, expected):
             result = original_saved_generation_matches(pid, expected)
             fd = fd_by_pid.get(int(pid))
-            if fd is not None and fd not in sent_fds:
+            if fd is not None and fd not in sent_fds and fd not in generation_fds:
                 current = original_identity(int(pid))
                 actual_generation = "" if current is None else str(current.get("generation", ""))
                 events.append(("pidfd-generation", pidfd_role(pid), int(pid), fd, actual_generation))
+                generation_fds.add(int(fd))
             return result
 
         def traced_pidfd_generation_matches(pid, expected):
@@ -3645,10 +4035,11 @@ def install_phase_signal_trace(killpg_error=None):
                 raise runner.OwnerLeaseError("pidfd generation helper was unavailable")
             result = original_pidfd_generation_matches(pid, expected)
             fd = fd_by_pid.get(int(pid))
-            if fd is not None and fd not in sent_fds:
+            if fd is not None and fd not in sent_fds and fd not in generation_fds:
                 current = original_identity(int(pid))
                 actual_generation = "" if current is None else str(current.get("generation", ""))
                 events.append(("pidfd-generation", pidfd_role(pid), int(pid), fd, actual_generation))
+                generation_fds.add(int(fd))
             return result
 
         def traced_pidfd_send(fd, signum):
@@ -3656,6 +4047,9 @@ def install_phase_signal_trace(killpg_error=None):
             current = original_identity(pid)
             actual_start = "" if current is None else str(current.get("start", ""))
             actual_generation = "" if current is None else str(current.get("generation", ""))
+            if int(fd) not in generation_fds:
+                events.append(("pidfd-generation", pidfd_role(pid), pid, int(fd), actual_generation))
+                generation_fds.add(int(fd))
             events.append(("pidfd", pidfd_role(pid), pid, actual_start, signum, actual_generation, int(fd)))
             sent_fds.add(int(fd))
             # Keep pidfd delivery as its own trace event.  It must not be
@@ -3663,9 +4057,20 @@ def install_phase_signal_trace(killpg_error=None):
             return original_kill(pid, signum)
         def traced_close(fd):
             if int(fd) in pid_by_fd:
+                if int(fd) not in sent_fds:
+                    events[:] = [
+                        event
+                        for event in events
+                        if not (
+                            event[0] in ("pidfd-open", "pidfd-generation")
+                            and int(event[3]) == int(fd)
+                        )
+                    ]
                 pid = pid_by_fd.pop(int(fd), None)
                 if pid is not None and fd_by_pid.get(pid) == int(fd):
                     fd_by_pid.pop(pid, None)
+                sent_fds.discard(int(fd))
+                generation_fds.discard(int(fd))
                 return None
             return original_close(fd)
         runner.os.pidfd_open = traced_pidfd_open
@@ -3911,6 +4316,79 @@ def assert_phase_signal_trace_probe_fixture():
                 runner.os.kill(non_target_pid, term_signum)
                 assert events == []
                 assert kill_calls == [("kill", non_target_pid, term_signum)]
+
+                if pidfd_supported:
+                    def assert_abandoned_pidfd_is_clean(include_generation):
+                        events.clear()
+                        kill_calls.clear()
+                        abandoned_fd = runner.os.pidfd_open(target_pid, 0)
+                        if include_generation:
+                            assert runner._pidfd_generation_matches(
+                                target_pid, target_identity["generation"]
+                            )
+                        runner.os.close(abandoned_fd)
+                        assert events == []
+                        assert kill_calls == (
+                            [("kill", target_pid, 0)] if include_generation else []
+                        )
+
+                    # An emergency ledger duplicate can open a pidfd and
+                    # inspect it, then return without sending.  Neither
+                    # incomplete chain may survive in the final trace.
+                    assert_abandoned_pidfd_is_clean(False)
+                    assert_abandoned_pidfd_is_clean(True)
+
+                    # Emergency direct cleanup has no generation helper
+                    # callback for the tracer to observe.  The test-only
+                    # sender hook must insert exactly one check immediately
+                    # before the send, using the same observed generation.
+                    events.clear()
+                    kill_calls.clear()
+                    direct_fd = runner.os.pidfd_open(target_pid, 0)
+                    runner.signal.pidfd_send_signal(direct_fd, term_signum)
+                    assert events == [
+                        ("pidfd-open", "direct-managed", target_pid, direct_fd),
+                        (
+                            "pidfd-generation",
+                            "direct-managed",
+                            target_pid,
+                            direct_fd,
+                            target_identity["generation"],
+                        ),
+                        (
+                            "pidfd",
+                            "direct-managed",
+                            target_pid,
+                            target_identity["start"],
+                            term_signum,
+                            target_identity["generation"],
+                            direct_fd,
+                        ),
+                    ]
+                    assert events.count(events[1]) == 1
+                    runner.os.close(direct_fd)
+
+                    # A pre-existing saved/lease generation check must not
+                    # receive a second synthetic check from the sender hook.
+                    events.clear()
+                    kill_calls.clear()
+                    direct_fd = runner.os.pidfd_open(target_pid, 0)
+                    assert runner._pidfd_generation_matches(
+                        target_pid, target_identity["generation"]
+                    )
+                    runner.signal.pidfd_send_signal(direct_fd, term_signum)
+                    assert [
+                        event for event in events if event[0] == "pidfd-generation"
+                    ] == [
+                        (
+                            "pidfd-generation",
+                            "direct-managed",
+                            target_pid,
+                            direct_fd,
+                            target_identity["generation"],
+                        )
+                    ]
+                    runner.os.close(direct_fd)
         finally:
             if trace_installed and pidfd_supported:
                 restore_phase_signal_trace()
@@ -4044,11 +4522,7 @@ def run_live_pid_reuse_focus():
 
 def run_live_pgid_escape_focus():
     """A saved in-group actor releases itself to a new session before fallback."""
-    individual_signal_supported = (
-        sys.platform.startswith("linux")
-        and hasattr(runner.os, "pidfd_open")
-        and hasattr(runner.signal, "pidfd_send_signal")
-    )
+    individual_signal_supported = phase_individual_signal_capable()
     if not individual_signal_supported:
         # Darwin has no stable per-PID kernel handle in this contract.  The
         # production path must fail closed (no unsafe individual signal); the
@@ -4069,12 +4543,16 @@ def run_live_pgid_escape_focus():
         )
         assert status == 125
         assert phase_cooperative_exit.exists()
-        assert not [event for event in events if event[0] in ("pid", "pidfd")]
         assert coordinators[-1].failure and not coordinators[-1].result
-        assert not coordinators[-1].term_direct_ledger
-        assert not coordinators[-1].kill_direct_ledger
-        assert not coordinators[-1].term_process_ledger
-        assert not coordinators[-1].kill_process_ledger
+        for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+            assert_phase_individual_signal_outcome(
+                events,
+                phase_signum,
+                coordinators[-1],
+                phase_actor_roles + ("saved-only",),
+                direct_roles=("direct-managed",),
+                process_roles=("lease-only", "stdio-only", "saved-only"),
+            )
         phase_cooperative_exit.unlink()
         return
     status, events = phase_case_with_trace(
@@ -4113,7 +4591,14 @@ def run_live_pgid_escape_focus():
     assert phase_escape_release.exists()
     assert phase_release_observed
     for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
-        assert_phase_actor_signals(events, phase_signum, phase_actor_roles + ("saved-only",))
+        assert_phase_individual_signal_outcome(
+            events,
+            phase_signum,
+            coordinators[-1],
+            phase_actor_roles + ("saved-only",),
+            direct_roles=("direct-managed",),
+            process_roles=("lease-only", "stdio-only", "saved-only"),
+        )
     assert_phase_group_failure(
         events,
         coordinators[-1],
@@ -4124,65 +4609,207 @@ def run_live_pgid_escape_focus():
 
 run_live_pid_reuse_focus()
 
-def assert_pidfd_signal_trace(events, signum, roles):
-    """Require open -> generation check -> same-fd send for each pidfd signal."""
-    for event_index, event in enumerate(events):
-        if event[0] != "pidfd" or event[4] != signum or event[1] not in roles:
-            continue
-        role, pid, actual_generation, fd = (
-            event[1], int(event[2]), str(event[5]), int(event[6])
-        )
-        opens = [
-            candidate for candidate in events[:event_index]
-            if candidate[0] == "pidfd-open"
-            and candidate[1] == role
-            and int(candidate[2]) == pid
-            and int(candidate[3]) == fd
-        ]
-        checks = [
-            candidate for candidate in events[:event_index]
-            if candidate[0] == "pidfd-generation"
-            and candidate[1] == role
-            and int(candidate[2]) == pid
-            and int(candidate[3]) == fd
-            and str(candidate[4]) == actual_generation
-        ]
-        assert opens and checks, (event, events)
-        assert not any(
-            candidate[0] == "pid"
-            and int(candidate[2]) == pid
-            and candidate[4] == signum
-            for candidate in events
-        ), (event, events)
+def phase_individual_signal_capable():
+    """Return the exact production capability for individual live signals."""
+    return bool(
+        sys.platform.startswith("linux")
+        and hasattr(runner.os, "pidfd_open")
+        and hasattr(runner.signal, "pidfd_send_signal")
+    )
 
-def assert_phase_actor_signals(events, signum, roles=None):
-    roles = tuple(roles or phase_actor_roles)
-    actors = phase_signal_actor_entries()
-    expected = {
-        (role, int(actor["pid"]), str(actor["start"]))
-        for role, actor in actors.items()
-        if role in roles
+def assert_phase_individual_signal_matrix(
+    events,
+    signum,
+    actors,
+    direct_ledger,
+    process_ledger,
+    expected_roles,
+    expected_direct_roles,
+    expected_process_roles,
+    pidfd_capable,
+    trace_signums=None,
+):
+    """Pure platform matrix for the complete individual-signal trace."""
+    expected_roles = tuple(expected_roles)
+    expected_direct_roles = tuple(expected_direct_roles)
+    expected_process_roles = tuple(expected_process_roles)
+    if trace_signums is None:
+        trace_signums = (signum,)
+    trace_signums = tuple(trace_signums)
+    assert signum in trace_signums
+    assert not set(expected_direct_roles).intersection(expected_process_roles)
+    assert set(expected_direct_roles).union(expected_process_roles) == set(expected_roles)
+    expected_events = {
+        (role, int(actors[role]["pid"]), str(actors[role]["start"]))
+        for role in expected_roles
     }
     expected_generations = {
-        (role, int(actor["pid"]), str(actor["process_generation"]))
-        for role, actor in actors.items()
-        if role in roles
+        (role, int(actors[role]["pid"]), str(actors[role]["process_generation"]))
+        for role in expected_roles
     }
-    actual_events = [
-        event for event in events
-        if event[0] in ("pid", "pidfd") and event[4] == signum and event[1] in roles
+    individual_event_kinds = {"pid", "pidfd", "pidfd-open", "pidfd-generation"}
+    trace_events = []
+    for event_index, event in enumerate(events):
+        assert isinstance(event, (tuple, list)) and event, event
+        kind = event[0]
+        if kind == "pid":
+            assert len(event) == 6, event
+            # Raw PID delivery is never an acceptable individual capability,
+            # even if it belongs to another signal phase.
+            raise AssertionError(("raw-pid-individual-signal", event))
+        if kind == "pidfd-open":
+            assert len(event) == 4, event
+            trace_events.append((event_index, event))
+        elif kind == "pidfd-generation":
+            assert len(event) == 5, event
+            trace_events.append((event_index, event))
+        elif kind == "pidfd":
+            assert len(event) == 7, event
+            assert event[4] in trace_signums, (event, trace_signums)
+            trace_events.append((event_index, event))
+        elif kind in individual_event_kinds:
+            raise AssertionError(("malformed-individual-event", event))
+
+    actual_direct_ledger = set(direct_ledger)
+    actual_process_ledger = set(process_ledger)
+    expected_direct_ledger = {
+        (int(actors[role]["pid"]), str(actors[role]["process_generation"]))
+        for role in expected_direct_roles
+    }
+    expected_process_ledger = {
+        (int(actors[role]["pid"]), str(actors[role]["process_generation"]))
+        for role in expected_process_roles
+    }
+    if not pidfd_capable:
+        assert not [event for event in events if event[0] in individual_event_kinds], events
+        assert actual_direct_ledger == set(), actual_direct_ledger
+        assert actual_process_ledger == set(), actual_process_ledger
+        return
+
+    trace_sends = [
+        (event_index, event)
+        for event_index, event in trace_events
+        if event[0] == "pidfd"
     ]
-    actual = {(event[1], event[2], event[3]) for event in actual_events}
-    actual_generations = {
-        (event[1], event[2], event[5])
-        for event in actual_events
-        if len(event) >= 6
-    }
-    assert len(actual_events) == len(expected), (signum, events)
-    assert actual == expected, (signum, events)
-    assert actual_generations == expected_generations, (signum, events)
-    assert all(actual_events.count(event) == 1 for event in actual_events), (signum, events)
-    assert_pidfd_signal_trace(events, signum, roles)
+    assert trace_sends, (signum, events)
+    assert len({int(event[6]) for _index, event in trace_sends}) == len(trace_sends), events
+    assert all(event[1] in expected_roles for _index, event in trace_sends), events
+    for trace_signum in trace_signums:
+        signum_events = [
+            event
+            for _event_index, event in trace_sends
+            if event[4] == trace_signum
+        ]
+        actual = {
+            (event[1], int(event[2]), str(event[3])) for event in signum_events
+        }
+        actual_generations = {
+            (event[1], int(event[2]), str(event[5])) for event in signum_events
+        }
+        assert len(signum_events) == len(expected_events), (trace_signum, events)
+        assert actual == expected_events, (trace_signum, events)
+        assert actual_generations == expected_generations, (trace_signum, events)
+        assert all(signum_events.count(event) == 1 for event in signum_events), (
+            trace_signum,
+            events,
+        )
+
+    sends_by_fd = {}
+    opens_by_fd = {}
+    checks_by_fd = {}
+    for event_index, event in trace_events:
+        if event[0] == "pidfd-open":
+            fd = int(event[3])
+            assert event[1] in expected_roles, ("unknown-open-role", event)
+            opens_by_fd.setdefault(fd, []).append((event_index, event))
+        elif event[0] == "pidfd-generation":
+            fd = int(event[3])
+            assert event[1] in expected_roles, ("unknown-generation-role", event)
+            checks_by_fd.setdefault(fd, []).append((event_index, event))
+        else:
+            fd = int(event[6])
+            assert event[1] in expected_roles, ("unknown-send-role", event)
+            sends_by_fd.setdefault(fd, []).append((event_index, event))
+    assert all(len(items) == 1 for items in sends_by_fd.values()), ("duplicate-send", events)
+    assert set(opens_by_fd) == set(sends_by_fd), ("orphan-open", events)
+    assert set(checks_by_fd) == set(sends_by_fd), ("orphan-generation", events)
+    for fd, sends in sends_by_fd.items():
+        assert len(opens_by_fd.get(fd, ())) == 1, ("duplicate-open", fd, events)
+        assert len(checks_by_fd.get(fd, ())) == 1, ("duplicate-generation", fd, events)
+        send_index, send = sends[0]
+        open_index, opened = opens_by_fd[fd][0]
+        check_index, checked = checks_by_fd[fd][0]
+        assert opened[1] == send[1] and int(opened[2]) == int(send[2]), (fd, events)
+        assert checked[1] == send[1] and int(checked[2]) == int(send[2]), (fd, events)
+        assert str(checked[4]) == str(send[5]), (fd, events)
+        assert open_index < check_index < send_index, (fd, events)
+    assert actual_direct_ledger == expected_direct_ledger, (
+        signum, actual_direct_ledger, expected_direct_ledger
+    )
+    assert actual_process_ledger == expected_process_ledger, (
+        signum, actual_process_ledger, expected_process_ledger
+    )
+
+def assert_phase_actor_signals(
+    events,
+    signum,
+    roles,
+    coordinator,
+    direct_roles,
+    process_roles,
+):
+    """Linux-only strict implementation behind the platform helper."""
+    assert phase_individual_signal_capable()
+    roles = tuple(roles or phase_actor_roles)
+    actors = phase_signal_actor_entries()
+    assert_phase_individual_signal_matrix(
+        events,
+        signum,
+        actors,
+        coordinator.phase_direct_ledger(signum),
+        coordinator.phase_process_ledger(signum),
+        roles,
+        direct_roles,
+        process_roles,
+        True,
+        trace_signums=(runner.signal.SIGTERM, runner.signal.SIGKILL),
+    )
+
+def assert_phase_individual_signal_outcome(
+    events,
+    signum,
+    coordinator,
+    roles,
+    direct_roles=(),
+    process_roles=(),
+):
+    """Assert Linux exact pidfd delivery or Darwin fail-closed emptiness."""
+    roles = tuple(roles)
+    direct_roles = tuple(direct_roles)
+    process_roles = tuple(process_roles)
+    actors = phase_signal_actor_entries()
+    capability = phase_individual_signal_capable()
+    if capability:
+        assert_phase_actor_signals(
+            events,
+            signum,
+            roles,
+            coordinator,
+            direct_roles,
+            process_roles,
+        )
+        return
+    assert_phase_individual_signal_matrix(
+        events,
+        signum,
+        actors,
+        coordinator.phase_direct_ledger(signum),
+        coordinator.phase_process_ledger(signum),
+        roles,
+        direct_roles,
+        process_roles,
+        False,
+    )
 
 def assert_phase_group_failure(events, coordinator, expected_pgid, group_event_expected, include_saved=False):
     for signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
@@ -4193,22 +4820,262 @@ def assert_phase_group_failure(events, coordinator, expected_pgid, group_event_e
         assert len(group_events) == (1 if group_event_expected else 0), (signum, events)
         assert coordinator.group_unverified.get(signum, set()) == {expected_pgid}
         assert not coordinator.group_covered.get(signum, set())
-    actors = phase_signal_actor_entries()
-    expected_direct = {
-        (int(actors["direct-managed"]["pid"]), str(actors["direct-managed"]["process_generation"]))
-    }
-    expected_holders = {
-        (int(actors[role]["pid"]), str(actors[role]["process_generation"]))
-        for role in ("lease-only", "stdio-only")
-    }
-    if include_saved:
-        expected_holders.add(
-            (int(actors["saved-only"]["pid"]), str(actors["saved-only"]["process_generation"]))
+        expected_roles = phase_actor_roles + (("saved-only",) if include_saved else ())
+        expected_process_roles = ("lease-only", "stdio-only") + (("saved-only",) if include_saved else ())
+        assert_phase_individual_signal_outcome(
+            events,
+            signum,
+            coordinator,
+            expected_roles,
+            direct_roles=("direct-managed",),
+            process_roles=expected_process_roles,
         )
-    assert coordinator.term_direct_ledger == expected_direct
-    assert coordinator.kill_direct_ledger == expected_direct
-    assert coordinator.term_process_ledger == expected_holders
-    assert coordinator.kill_process_ledger == expected_holders
+
+def assert_phase_individual_signal_matrix_fixture():
+    """Exercise platform outcomes without process, signal, or file access."""
+    actors = {
+        "direct-managed": {
+            "pid": 101,
+            "start": "direct-start",
+            "process_generation": "linux:101",
+        },
+        "lease-only": {
+            "pid": 102,
+            "start": "lease-start",
+            "process_generation": "linux:102",
+        },
+        "stdio-only": {
+            "pid": 103,
+            "start": "stdio-start",
+            "process_generation": "linux:103",
+        },
+        "saved-only": {
+            "pid": 104,
+            "start": "saved-start",
+            "process_generation": "linux:104",
+        },
+    }
+    roles = ("direct-managed", "lease-only", "stdio-only")
+    direct_roles = ("direct-managed",)
+    process_roles = ("lease-only", "stdio-only")
+    signum = 15
+    linux_events = []
+    for index, role in enumerate(roles, start=1):
+        actor = actors[role]
+        fd = 700 + index
+        linux_events.extend(
+            (
+                ("pidfd-open", role, actor["pid"], fd),
+                ("pidfd-generation", role, actor["pid"], fd, actor["process_generation"]),
+                ("pidfd", role, actor["pid"], actor["start"], signum, actor["process_generation"], fd),
+            )
+        )
+    linux_direct = {(101, "linux:101")}
+    linux_process = {(102, "linux:102"), (103, "linux:103")}
+    assert_phase_individual_signal_matrix(
+        linux_events,
+        signum,
+        actors,
+        linux_direct,
+        linux_process,
+        roles,
+        direct_roles,
+        process_roles,
+        True,
+    )
+
+    assert_phase_individual_signal_matrix(
+        [], signum, actors, set(), set(), roles, direct_roles, process_roles, False
+    )
+
+    def reject(
+        mutated_events,
+        direct=linux_direct,
+        process=linux_process,
+        capable=True,
+        trace_signums=None,
+        check_signum=None,
+        expected_direct_roles=direct_roles,
+        expected_process_roles=process_roles,
+    ):
+        matrix_signum = signum if check_signum is None else check_signum
+        if trace_signums is None:
+            trace_signums = (matrix_signum,)
+        try:
+            assert_phase_individual_signal_matrix(
+                mutated_events,
+                matrix_signum,
+                actors,
+                direct,
+                process,
+                roles,
+                expected_direct_roles,
+                expected_process_roles,
+                capable,
+                trace_signums=trace_signums,
+            )
+        except AssertionError:
+            return
+        raise AssertionError("synthetic matrix accepted an invalid outcome")
+
+    for darwin_signum in (signum, 9):
+        assert_phase_individual_signal_matrix(
+            [],
+            darwin_signum,
+            actors,
+            set(),
+            set(),
+            roles,
+            direct_roles,
+            process_roles,
+            False,
+        )
+        reject(
+            [],
+            direct={(101, "linux:101")},
+            process=set(),
+            capable=False,
+            check_signum=darwin_signum,
+        )
+        reject(
+            [],
+            direct=set(),
+            process={(102, "linux:102")},
+            capable=False,
+            check_signum=darwin_signum,
+        )
+        reject(
+            [
+                ("pidfd-open", "direct-managed", 101, 999),
+                ("pidfd-generation", "direct-managed", 101, 999, "linux:101"),
+                ("pidfd", "direct-managed", 101, "direct-start", darwin_signum, "linux:101", 999),
+            ],
+            direct=set(),
+            process=set(),
+            capable=False,
+            check_signum=darwin_signum,
+        )
+    reject(
+        linux_events,
+        direct=linux_direct,
+        process={(102, "linux:102")},
+        expected_process_roles=("lease-only",),
+    )
+    reject(linux_events[:-1])
+    reject(linux_events + [linux_events[-1]])
+    reject(
+        linux_events[:2]
+        + [
+            (
+                "pidfd",
+                "direct-managed",
+                actors["direct-managed"]["pid"],
+                actors["direct-managed"]["start"],
+                signum,
+                "linux:999",
+                701,
+            )
+        ]
+        + linux_events[3:]
+    )
+    reject(
+        linux_events[:2]
+        + [
+            (
+                "pidfd",
+                "direct-managed",
+                actors["direct-managed"]["pid"],
+                actors["direct-managed"]["start"],
+                signum,
+                actors["direct-managed"]["process_generation"],
+                799,
+            )
+        ]
+        + linux_events[3:]
+    )
+    reject(
+        [
+            ("pid", "direct-managed", 101, "direct-start", signum, "linux:101")
+        ] + linux_events[3:]
+    )
+    reject(linux_events, direct=set(), process=linux_process)
+    reject(
+        [("pidfd", "direct-managed", 101, "direct-start", signum, "linux:101", 701)],
+        direct=set(),
+        process=set(),
+    )
+    reject(
+        [
+            ("pid", "direct-managed", 101, "direct-start", signum, "linux:101")
+        ],
+        direct=set(),
+        process=set(),
+        capable=False,
+    )
+    reject(
+        linux_events + [("pidfd-open", "direct-managed", 101, 999)],
+    )
+    reject(
+        linux_events + [("pidfd-generation", "direct-managed", 101, 998, "linux:101")],
+    )
+    reject(
+        [linux_events[0], linux_events[0]] + linux_events[1:],
+    )
+    reject(
+        linux_events[:2] + [linux_events[1]] + linux_events[2:],
+    )
+    reject(
+        linux_events + [("pidfd-open", "unknown", 999, 999)],
+    )
+    reject(
+        linux_events[:2]
+        + [("pidfd", "unknown", 999, "unknown-start", signum, "linux:999", 999)]
+        + linux_events[3:],
+    )
+    reject(
+        [
+            ("pidfd-open", "direct-managed", 101, 999),
+            ("pidfd-generation", "direct-managed", 101, 999, "linux:101"),
+        ],
+        direct=set(),
+        process=set(),
+    )
+    reject(
+        [
+            ("pidfd-open", "direct-managed", 101, 999),
+            ("pidfd-generation", "direct-managed", 101, 999, "linux:101"),
+            ("pidfd", "direct-managed", 101, "direct-start", signum, "linux:101", 999),
+        ],
+        direct=set(),
+        process=set(),
+        capable=False,
+    )
+
+    linux_kill_events = []
+    for index, role in enumerate(roles, start=11):
+        actor = actors[role]
+        fd = 700 + index
+        linux_kill_events.extend(
+            (
+                ("pidfd-open", role, actor["pid"], fd),
+                ("pidfd-generation", role, actor["pid"], fd, actor["process_generation"]),
+                ("pidfd", role, actor["pid"], actor["start"], 9, actor["process_generation"], fd),
+            )
+        )
+    assert_phase_individual_signal_matrix(
+        linux_events + linux_kill_events,
+        signum,
+        actors,
+        linux_direct,
+        linux_process,
+        roles,
+        direct_roles,
+        process_roles,
+        True,
+        trace_signums=(signum, 9),
+    )
+
+assert_phase_individual_signal_matrix_fixture()
 
 run_live_pgid_escape_focus()
 
@@ -4224,8 +5091,6 @@ phase_status, phase_events = phase_case_with_trace(
     expected_emergency_invocations=1,
 )
 assert not [event for event in phase_events if event[0] == "pgid"]
-for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
-    assert_phase_actor_signals(phase_events, phase_signum)
 assert_phase_group_failure(
     phase_events,
     coordinators[-1],
@@ -4251,25 +5116,13 @@ for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
         int(actors["saved-only"]["pid"]),
         str(actors["saved-only"]["start"]),
     )
-    lease_actor = (
-        "lease-only",
-        int(actors["lease-only"]["pid"]),
-        str(actors["lease-only"]["start"]),
+    assert_phase_individual_signal_outcome(
+        phase_events,
+        phase_signum,
+        coordinators[-1],
+        ("lease-only", "stdio-only"),
+        process_roles=("lease-only", "stdio-only"),
     )
-    stdio_actor = (
-        "stdio-only",
-        int(actors["stdio-only"]["pid"]),
-        str(actors["stdio-only"]["start"]),
-    )
-    actor_signals = [
-        (event[1], event[2], event[3])
-        for event in phase_events
-        if event[0] in ("pid", "pidfd") and event[4] == phase_signum
-    ]
-    assert direct_actor not in actor_signals, (phase_signum, phase_events)
-    assert saved_actor not in actor_signals, (phase_signum, phase_events)
-    assert actor_signals.count(lease_actor) == 1, (phase_signum, phase_events)
-    assert actor_signals.count(stdio_actor) == 1, (phase_signum, phase_events)
     assert coordinators[-1].group_covered.get(phase_signum) == {
         (direct_actor[1], str(actors["direct-managed"]["process_generation"])),
         (saved_actor[1], str(actors["saved-only"]["process_generation"])),
@@ -4284,8 +5137,6 @@ for error_type, label in ((PermissionError, "permission"), (OSError, "oserror"))
         killpg_error=error_type,
         expected_empty_ledgers=False,
     )
-    for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
-        assert_phase_actor_signals(phase_events, phase_signum, phase_actor_roles + ("saved-only",))
     assert_phase_group_failure(
         phase_events,
         coordinators[-1],
@@ -4310,10 +5161,6 @@ assert phase_exec_release.exists()
 assert coordinators[-1].failure
 assert not coordinators[-1].result
 assert coordinators[-1].last_cleanup_result is False
-for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
-    assert_phase_actor_signals(
-        phase_events, phase_signum, phase_actor_roles
-    )
 assert_phase_group_failure(
     phase_events,
     coordinators[-1],
@@ -4334,8 +5181,6 @@ for error_type, label in ((PermissionError, "permission"), (OSError, "oserror"))
         expected_empty_ledgers=False,
         expected_emergency_invocations=1,
     )
-    for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
-        assert_phase_actor_signals(phase_events, phase_signum)
     assert_phase_group_failure(
         phase_events,
         coordinators[-1],
@@ -4452,22 +5297,13 @@ for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
         (int(failure_actors["saved-only"]["pid"]), str(failure_actors["saved-only"]["process_generation"])),
     }, (phase_signum, failure_events)
     assert not failure_coordinator.group_unverified.get(phase_signum, set())
-    expected_process_ledger = {
-        (int(failure_actors[role]["pid"]), str(failure_actors[role]["process_generation"]))
-        for role in ("lease-only", "stdio-only")
-    }
-    assert failure_coordinator.phase_direct_ledger(phase_signum) == set()
-    assert failure_coordinator.phase_process_ledger(phase_signum) == expected_process_ledger
-    expected_holder_events = {
-        (role, int(failure_actors[role]["pid"]), str(failure_actors[role]["start"]))
-        for role in ("lease-only", "stdio-only")
-    }
-    actual_holder_events = {
-        (event[1], event[2], event[3])
-        for event in failure_events
-        if event[0] in ("pid", "pidfd") and event[4] == phase_signum
-    }
-    assert actual_holder_events == expected_holder_events, (phase_signum, failure_events)
+    assert_phase_individual_signal_outcome(
+        failure_events,
+        phase_signum,
+        failure_coordinator,
+        ("lease-only", "stdio-only"),
+        process_roles=("lease-only", "stdio-only"),
+    )
     assert all(failure_events.count(event) == 1 for event in failure_events)
 
 def run_phase_registration_guard_case():
@@ -4535,9 +5371,15 @@ def run_phase_registration_guard_case():
     assert all(phase_saved_tuple_retired(phase_saved_actor_entries()[entry["role"]]) for entry in guard_entries)
     assert saved_guard_entry.get("retired")
     assert phase_saved_tuple_retired(phase_signal_actor_entries()["saved-only"])
-    assert events
-    assert_phase_actor_signals(events, runner.signal.SIGTERM)
-    assert_phase_actor_signals(events, runner.signal.SIGKILL)
+    for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+        assert_phase_individual_signal_outcome(
+            events,
+            phase_signum,
+            coordinators[-1],
+            phase_actor_roles,
+            direct_roles=("direct-managed",),
+            process_roles=("lease-only", "stdio-only"),
+        )
     assert all(events.count(event) == 1 for event in events)
 
 run_phase_registration_guard_case()
