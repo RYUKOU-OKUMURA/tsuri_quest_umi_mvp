@@ -5,52 +5,3795 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 fixture_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_contract.XXXXXX)"
 log="$fixture_root/runner.log"
 record="$fixture_root/handoff.json"
+lease_path="$fixture_root/owner.lease"
+lease_identity=""
+handoff_expected="$fixture_root/expected_identity.json"
+preexisting_regular_root=""
+preexisting_symlink_root=""
+isolation_root=""
+transition_root=""
+transition_runner_pid=""
+transition_runner_start=""
+transition_runner_generation=""
+transition_runner_parent=""
+transition_runner_group=""
+transition_runner_command=""
+transition_target_pid=""
+transition_target_start=""
+transition_target_generation=""
+transition_target_parent=""
+transition_target_group=""
+transition_target_command=""
+transition_cleanup_failed=0
+generation_root=""
+generation_baseline_pid=""
+generation_baseline_start=""
+generation_baseline_group=""
+generation_baseline_command=""
+generation_baseline_parent=""
+generation_baseline_signal=""
+generation_new_pid=""
+generation_new_generation=""
+generation_new_group=""
+generation_new_command=""
+generation_new_parent=""
+generation_new_term=""
+generation_cleanup_failed=0
+lease_generation_focus=0
+if [[ "${1:-}" == "--lease-generation-focus" && "$#" -eq 1 ]]; then
+    lease_generation_focus=1
+fi
+baseline_scan_failure_focus=0
+if [[ "${1:-}" == "--baseline-scan-failure-focus" && "$#" -eq 1 ]]; then
+    baseline_scan_failure_focus=1
+fi
+short_lived_identity_focus=0
+if [[ "${1:-}" == "--short-lived-identity-focus" && "$#" -eq 1 ]]; then
+    short_lived_identity_focus=1
+    export TSURI_HANDOFF_LIVE_AUTHORITY_FOCUS=1
+fi
+precise_generation_for_pid() {
+    python3 - "$ROOT/tools/export_command_runner.py" "$1" <<'PY'
+import importlib.util
+import sys
+
+runner_path, raw_pid = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("handoff_generation_runner", runner_path)
+if spec is None or spec.loader is None:
+    raise SystemExit(125)
+runner = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = runner
+spec.loader.exec_module(runner)
+print(runner._precise_generation_token(int(raw_pid)))
+PY
+}
+
+assert_static_process_contract() {
+    python3 - "$ROOT/tools/export_command_runner.py" "$0" <<'PY'
+import ast
+from pathlib import Path
+import re
+import sys
+
+runner_source = Path(sys.argv[1]).read_text(encoding="utf-8")
+contract_source = Path(sys.argv[2]).read_text(encoding="utf-8")
+
+# Every dynamic import must publish its module before executing it.  This
+# includes imports embedded in generated child snippets.
+for match in re.finditer(r"module_" + r"from_spec", contract_source):
+    suffix = contract_source[match.end(): match.end() + 320]
+    exec_position = suffix.find("exec_module")
+    assert exec_position >= 0 and "sys.modules" in suffix[:exec_position], match.start()
+
+tree = ast.parse(runner_source)
+functions = {
+    node.name: ast.get_source_segment(runner_source, node)
+    for node in ast.walk(tree)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+}
+for name, generation_helper in (
+    ("_signal_saved_process", "_saved_generation_matches"),
+    ("_signal_one_lease_holder", "_pidfd_generation_matches"),
+    ("_signal_one_secondary_holder", "_pidfd_generation_matches"),
+):
+    body = functions[name]
+    assert body is not None
+    open_position = body.index("_open_individual_pidfd")
+    check_position = body.index(generation_helper)
+    send_position = body.index("signal.pidfd_send_signal")
+    assert open_position < check_position < send_position
+
+trace_start = contract_source.index("def install_" + "phase_signal_trace")
+trace_end = contract_source.index("def restore_" + "phase_signal_trace", trace_start)
+trace_source = contract_source[trace_start:trace_end]
+for marker in ("pidfd-open", "pidfd-generation", "pidfd"):
+    assert marker in trace_source
+assert "return traced_kill" not in trace_source
+handoff_generation_regex = r"(?:linux:[0-9]+|darwin:[0-9]+:[0-9]+)"
+assert f'fullmatch(r"{handoff_generation_regex}", record["generation"])' in contract_source
+generation_pattern = re.compile(handoff_generation_regex)
+assert generation_pattern.fullmatch("linux:123456")
+assert generation_pattern.fullmatch("darwin:1700000000:123456")
+assert not generation_pattern.fullmatch(r"linux:\\d+")
+assert not generation_pattern.fullmatch("linux:")
+PY
+}
+
+assert_static_process_contract
+
 cleanup() {
     local exit_status="$?"
     trap - EXIT HUP INT TERM
+    [[ "$exit_status" == "0" ]] || transition_cleanup_failed=1
+    if [[ "$generation_baseline_pid" =~ ^[0-9]+$ ]] && kill -0 "$generation_baseline_pid" 2>/dev/null; then
+        generation_current_start="$(precise_generation_for_pid "$generation_baseline_pid" 2>/dev/null || true)"
+        generation_current_group="$(ps -o pgid= -p "$generation_baseline_pid" 2>/dev/null | tr -d ' ' || true)"
+        generation_current_command="$(ps -o command= -p "$generation_baseline_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+        if [[ "$generation_current_start" == "$generation_baseline_start" && "$generation_current_group" == "$generation_baseline_group" && "$generation_current_command" == "$generation_baseline_command" ]]; then
+            kill -KILL "$generation_baseline_pid" 2>/dev/null || true
+            wait "$generation_baseline_pid" 2>/dev/null || true
+        else
+            generation_cleanup_failed=1
+        fi
+    fi
+    if [[ "$generation_new_pid" =~ ^[0-9]+$ ]] && kill -0 "$generation_new_pid" 2>/dev/null; then
+        generation_current_start="$(precise_generation_for_pid "$generation_new_pid" 2>/dev/null || true)"
+        generation_current_group="$(ps -o pgid= -p "$generation_new_pid" 2>/dev/null | tr -d ' ' || true)"
+        generation_current_command="$(ps -o command= -p "$generation_new_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+        if [[ "$generation_current_start" == "$generation_new_generation" && "$generation_current_group" == "$generation_new_group" && "$generation_current_command" == "$generation_new_command" ]]; then
+            kill -KILL "$generation_new_pid" 2>/dev/null || true
+            for _generation_attempt in $(seq 1 100); do
+                generation_new_state="$(ps -o stat= -p "$generation_new_pid" 2>/dev/null | tr -d ' ' || true)"
+                [[ -z "$generation_new_state" || "$generation_new_state" == Z* ]] && break
+                sleep 0.01
+            done
+        else
+            generation_cleanup_failed=1
+        fi
+    fi
+    if [[ "$transition_target_pid" =~ ^[0-9]+$ && -n "$transition_target_start" && -n "$transition_target_group" ]] && kill -0 "$transition_target_pid" 2>/dev/null; then
+        current_transition_target_start="$(precise_generation_for_pid "$transition_target_pid" 2>/dev/null || true)"
+        current_transition_target_parent="$(ps -o ppid= -p "$transition_target_pid" 2>/dev/null | tr -d ' ' || true)"
+        current_transition_target_group="$(ps -o pgid= -p "$transition_target_pid" 2>/dev/null | tr -d ' ' || true)"
+        current_transition_target_command="$(ps -o command= -p "$transition_target_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+        current_transition_runner_start="$(precise_generation_for_pid "$transition_runner_pid" 2>/dev/null || true)"
+        current_transition_runner_parent="$(ps -o ppid= -p "$transition_runner_pid" 2>/dev/null | tr -d ' ' || true)"
+        current_transition_runner_group="$(ps -o pgid= -p "$transition_runner_pid" 2>/dev/null | tr -d ' ' || true)"
+        current_transition_runner_command="$(ps -o command= -p "$transition_runner_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+        if [[ "$current_transition_target_start" == "$transition_target_generation" && "$current_transition_target_parent" == "$transition_target_parent" && "$current_transition_target_group" == "$transition_target_group" && "$current_transition_target_command" == "$transition_target_command" && "$current_transition_runner_start" == "$transition_runner_generation" && "$current_transition_runner_parent" == "$transition_runner_parent" && "$current_transition_runner_group" == "$transition_runner_group" && "$current_transition_runner_command" == "$transition_runner_command" ]]; then
+            kill -KILL "$transition_target_pid" 2>/dev/null || true
+        else
+            transition_cleanup_failed=1
+        fi
+    fi
+    if [[ "$transition_runner_pid" =~ ^[0-9]+$ && -n "$transition_runner_start" && -n "$transition_runner_group" ]] && kill -0 "$transition_runner_pid" 2>/dev/null; then
+        current_transition_start="$(precise_generation_for_pid "$transition_runner_pid" 2>/dev/null || true)"
+        current_transition_parent="$(ps -o ppid= -p "$transition_runner_pid" 2>/dev/null | tr -d ' ' || true)"
+        current_transition_group="$(ps -o pgid= -p "$transition_runner_pid" 2>/dev/null | tr -d ' ' || true)"
+        current_transition_command="$(ps -o command= -p "$transition_runner_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+        if [[ "$current_transition_start" == "$transition_runner_generation" && "$current_transition_parent" == "$transition_runner_parent" && "$current_transition_group" == "$transition_runner_group" && "$current_transition_command" == "$transition_runner_command" ]]; then
+            kill -KILL "$transition_runner_pid" 2>/dev/null || true
+        else
+            transition_cleanup_failed=1
+        fi
+        wait "$transition_runner_pid" 2>/dev/null || true
+    fi
+    [[ "$transition_cleanup_failed" == "0" ]] || exit_status=125
+    [[ "$generation_cleanup_failed" == "0" ]] || exit_status=125
     if [[ "$exit_status" != "0" ]]; then
         cat "$log" >&2 2>/dev/null || true
     fi
-    [[ -d "$fixture_root" && ! -L "$fixture_root" ]] && find "$fixture_root" -depth -delete
-    exit "$exit_status"
+	if [[ "$exit_status" == "0" && ! -e "$fixture_root/retain-root" ]]; then
+		[[ -d "$fixture_root" && ! -L "$fixture_root" ]] && find "$fixture_root" -depth -delete
+	else
+		echo "handoff fixture failure root: $fixture_root" >&2
+	fi
+	for extra_root in "$preexisting_regular_root" "$preexisting_symlink_root"; do
+		[[ -n "$extra_root" && -d "$extra_root" && ! -L "$extra_root" ]] || continue
+		extra_real="$(cd "$extra_root" 2>/dev/null && pwd -P || true)"
+		case "$(basename "$extra_real")" in
+			tsuri_title_process_handoff_existing_regular.*|tsuri_title_process_handoff_existing_symlink.*) ;;
+			*) continue ;;
+		esac
+		[[ "$extra_real" == "$extra_root" && "$(dirname "$extra_real")" == "/private/tmp" && "$(stat -f '%Su' "$extra_real" 2>/dev/null || true)" == "$(id -un)" ]] || continue
+		find "$extra_real" -depth -delete
+	done
+    if [[ "$transition_cleanup_failed" == "0" && "$generation_cleanup_failed" == "0" ]]; then
+        for extra_root in "$isolation_root" "$transition_root" "$generation_root"; do
+			[[ -n "$extra_root" && -d "$extra_root" && ! -L "$extra_root" ]] || continue
+			extra_real="$(cd "$extra_root" 2>/dev/null && pwd -P || true)"
+            case "$(basename "$extra_real")" in
+                tsuri_title_process_handoff_nested.*|tsuri_title_process_handoff_transition.*|tsuri_title_process_handoff_generation.*) ;;
+				*) continue ;;
+			esac
+			[[ "$extra_real" == "$extra_root" && "$(dirname "$extra_real")" == "/private/tmp" && "$(stat -f '%Su' "$extra_real" 2>/dev/null || true)" == "$(id -un)" ]] || continue
+			find "$extra_real" -depth -delete
+		done
+    else
+        echo "handoff fixture cleanup identity mismatch; retaining owned roots: $isolation_root $transition_root $generation_root" >&2
+    fi
+	exit "$exit_status"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+lease_identity="$(python3 - "$lease_path" <<'PY'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, flags, 0o600)
+try:
+    value = os.fstat(fd)
+    assert value.st_uid == os.getuid() and stat.S_ISREG(value.st_mode)
+    print(f"{value.st_dev}:{value.st_ino}")
+finally:
+    os.close(fd)
+PY
+)"
+
 run_runner() {
     local record_path="$1" log_path="$2" runner_status
     set +e
     TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$record_path" \
+        TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$lease_path" \
+        TSURI_TITLE_GUARD_OWNER_LEASE_ID="$lease_identity" \
+        TSURI_HANDOFF_EXPECTED="$handoff_expected" \
         python3 "$ROOT/tools/export_command_runner.py" run \
         --timeout-seconds 3 --term-grace-seconds 0.5 --log "$log_path" -- \
-        python3 -c 'import time; time.sleep(0.2)'
+        python3 -c 'import importlib.util, json, os, pathlib, subprocess, sys; runner_path=sys.argv[1]; spec=importlib.util.spec_from_file_location("handoff_child_runner", runner_path); assert spec is not None and spec.loader is not None; runner=importlib.util.module_from_spec(spec); sys.modules[spec.name]=runner; spec.loader.exec_module(runner); pid=os.getpid(); expected={"pid":pid,"pgid":os.getpgid(pid),"start":subprocess.check_output(["ps","-o","lstart=","-p",str(pid)],text=True).strip(),"generation":runner._precise_generation_token(pid),"command":subprocess.check_output(["ps","-o","command=","-p",str(pid)],text=True).strip()}; pathlib.Path(os.environ["TSURI_HANDOFF_EXPECTED"]).write_text(json.dumps(expected, sort_keys=True)+chr(10))' \
+        "$ROOT/tools/export_command_runner.py"
     runner_status=$?
     set -e
     return "$runner_status"
 }
 
+if [[ "$baseline_scan_failure_focus" == "1" ]]; then
+    baseline_scan_failure_fixture="$fixture_root/baseline_scan_failure.py"
+    baseline_scan_failure_result="$fixture_root/baseline_scan_failure.result"
+    baseline_scan_failure_calls="$fixture_root/baseline_scan_failure.calls"
+    baseline_scan_failure_popen="$fixture_root/baseline_scan_failure.popen"
+    cat >"$baseline_scan_failure_fixture" <<'PY'
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+root_value, runner_value, lease_value, lease_id, result_value, calls_value, popen_value = sys.argv[1:]
+root = Path(root_value)
+runner_path = Path(runner_value)
+lease_path = Path(lease_value)
+result_path = Path(result_value)
+calls_path = Path(calls_value)
+popen_path = Path(popen_value)
+spec = importlib.util.spec_from_file_location("export_command_runner_fixture", runner_path)
+assert spec is not None and spec.loader is not None
+runner = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = runner
+spec.loader.exec_module(runner)
+os.environ[runner.OWNER_LEASE_PATH_ENV] = str(lease_path)
+os.environ[runner.OWNER_LEASE_ID_ENV] = lease_id
+os.environ.pop(runner.HANDOFF_RECORD_ENV, None)
+calls = {"count": 0}
+
+def fail_before_spawn(*_args, **_kwargs):
+    calls["count"] += 1
+    calls_path.write_text(str(calls["count"]), encoding="utf-8")
+    raise runner.OwnerLeaseError("injected baseline lease scan failure")
+
+def forbidden_popen(*_args, **_kwargs):
+    popen_path.write_text("called", encoding="utf-8")
+    raise AssertionError("Popen was reached after baseline scan failure")
+
+runner.scan_owner_lease_holders = fail_before_spawn
+runner.subprocess.Popen = forbidden_popen
+status = runner.main([
+    "run",
+    "--timeout-seconds",
+    "1",
+    "--term-grace-seconds",
+    "0.1",
+    "--log",
+    str(root / "unreachable.log"),
+    "--",
+    sys.executable,
+    "-c",
+    "raise SystemExit(99)",
+])
+result_path.write_text(str(status), encoding="utf-8")
+assert status == runner.PROCESS_GROUP_CLEANUP_EXIT_CODE
+assert calls["count"] == 1
+assert not popen_path.exists()
+PY
+    if python3 "$baseline_scan_failure_fixture" "$fixture_root" "$ROOT/tools/export_command_runner.py" "$lease_path" "$lease_identity" "$baseline_scan_failure_result" "$baseline_scan_failure_calls" "$baseline_scan_failure_popen"; then
+        baseline_scan_failure_status=0
+    else
+        baseline_scan_failure_status=$?
+    fi
+    if [[ "$baseline_scan_failure_status" != "0" || ! -s "$baseline_scan_failure_result" || "$(<"$baseline_scan_failure_result")" != "125" || ! -s "$baseline_scan_failure_calls" || "$(<"$baseline_scan_failure_calls")" != "1" || -e "$baseline_scan_failure_popen" || -e "$fixture_root/unreachable.log" ]]; then
+        echo "baseline lease scan failure was not fail-closed before Popen" >&2
+        exit 125
+    fi
+    if ! rg -q "\(holder\.pid, holder\.start\) not in baseline_exclusions" "$ROOT/tools/export_command_runner.py"; then
+        echo "baseline lease exclusion is not keyed by pid/generation" >&2
+        exit 125
+    fi
+    echo "title_exterior_process_handoff_contract: baseline scan failure fail-closed rc125, Popen=0"
+    exit 0
+fi
+
+if [[ "$short_lived_identity_focus" == "1" ]]; then
+    short_lived_identity_fixture="$fixture_root/short_lived_identity.py"
+    cat >"$short_lived_identity_fixture" <<'PY'
+import importlib.util
+import atexit
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+import secrets
+
+root_value, runner_value, lease_value, lease_id = sys.argv[1:]
+root = Path(root_value)
+runner_path = Path(runner_value)
+lease_path = Path(lease_value)
+assert os.environ.get("TSURI_HANDOFF_LIVE_AUTHORITY_FOCUS") == "1"
+fd = os.open(lease_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+if fd != 9:
+    os.dup2(fd, 9)
+    os.close(fd)
+lease_stat = os.fstat(9)
+expected_device, expected_inode = (int(part) for part in lease_id.split(":", 1))
+assert lease_stat.st_uid == os.getuid() and stat.S_ISREG(lease_stat.st_mode)
+assert (lease_stat.st_dev, lease_stat.st_ino) == (expected_device, expected_inode)
+os.environ["TSURI_TITLE_GUARD_OWNER_LEASE_PATH"] = str(lease_path)
+os.environ["TSURI_TITLE_GUARD_OWNER_LEASE_ID"] = lease_id
+os.environ.pop("TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD", None)
+spec = importlib.util.spec_from_file_location("short_lived_runner", runner_path)
+assert spec is not None and spec.loader is not None
+runner = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = runner
+spec.loader.exec_module(runner)
+fixture_original_kill = os.kill
+
+def retire_verified_pair(pid, saved_identity, child=None):
+    if not isinstance(pid, int) or not saved_identity:
+        return False
+    current = runner._process_identity(pid)
+    if current is None:
+        if child is not None:
+            try:
+                child.wait(timeout=2)
+            except (subprocess.TimeoutExpired, ChildProcessError):
+                return False
+        return True
+    if current["generation"] != saved_identity["generation"]:
+        return False
+    try:
+        os.kill(pid, runner.signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    for _attempt in range(200):
+        state = runner._process_field(pid, "stat")
+        if not state or state.startswith("Z"):
+            break
+        time.sleep(0.01)
+    else:
+        return False
+    if child is not None:
+        try:
+            child.wait(timeout=2)
+        except (subprocess.TimeoutExpired, ChildProcessError):
+            return False
+    return True
+
+def reap_direct_child_exact(pid, saved_generation):
+    for _attempt in range(200):
+        try:
+            waited_pid, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if waited_pid == pid:
+            return True
+        current = runner._process_identity(pid)
+        if current is not None and current["generation"] == saved_generation:
+            if not runner._process_field(pid, "stat").startswith("Z"):
+                fixture_original_kill(pid, runner.signal.SIGKILL)
+        time.sleep(0.01)
+    return False
+
+holder_ready = root / "short-lived-baseline.ready"
+holder_term = root / "short-lived-baseline.term"
+holder_code = (
+    "import pathlib, signal, sys, time; "
+    "ready=pathlib.Path(sys.argv[1]); term=pathlib.Path(sys.argv[2]); "
+    "signal.signal(signal.SIGTERM, lambda *_: term.write_text('unexpected')); "
+    "signal.signal(signal.SIGHUP, lambda *_: term.write_text('unexpected')); "
+    "ready.write_text(str(__import__('os').getpid())); time.sleep(30)"
+)
+baseline_holder = subprocess.Popen(
+    [sys.executable, "-c", holder_code, str(holder_ready), str(holder_term)],
+    pass_fds=(9,),
+    start_new_session=True,
+)
+baseline_identity = runner._process_identity(baseline_holder.pid)
+assert baseline_identity is not None
+for _attempt in range(200):
+    if holder_ready.exists():
+        break
+    time.sleep(0.01)
+assert holder_ready.exists()
+
+def cleanup_baseline_holder():
+    if baseline_holder.poll() is None:
+        retire_verified_pair(baseline_holder.pid, baseline_identity, baseline_holder)
+
+atexit.register(cleanup_baseline_holder)
+
+wait_counts = []
+coordinators = []
+detached_holder_pid = None
+detached_holder_identity = None
+detached_holder_record = root / "detached.identity.json"
+original_wait_once = runner._CleanupCoordinator.wait_once
+original_init = runner._CleanupCoordinator.__init__
+original_reserve = runner._reserve_process_identity
+original_group_members = runner._process_group_members
+original_killpg = runner.os.killpg
+
+def tracked_init(coordinator):
+    original_init(coordinator)
+    coordinators.append(coordinator)
+
+def tracked_wait_once(coordinator, callback):
+    wait_counts.append(1)
+    return original_wait_once(coordinator, callback)
+
+runner._CleanupCoordinator.__init__ = tracked_init
+runner._CleanupCoordinator.wait_once = tracked_wait_once
+
+def cleanup_detached_holder():
+    identity = detached_holder_identity
+    pid = detached_holder_pid
+    if identity is None and detached_holder_record.exists():
+        try:
+            record = json.loads(detached_holder_record.read_text(encoding="utf-8"))
+            pid = int(record["pid"])
+            identity = {"start": record["start"], "pgid": record["pgid"]}
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            return
+    if pid is not None and identity is not None:
+        retire_verified_pair(pid, identity)
+
+atexit.register(cleanup_detached_holder)
+
+phase_direct_pid = root / "phase-direct.pid"
+phase_lease_pid = root / "phase-lease-only.pid"
+phase_stdio_pid = root / "phase-stdio-only.pid"
+phase_direct_record = root / "phase-direct.identity.json"
+phase_lease_record = root / "phase-lease-only.identity.json"
+phase_stdio_record = root / "phase-stdio-only.identity.json"
+phase_saved_record = root / "phase-saved-only.identity.json"
+phase_escape_release = root / "phase-pgid-escape.release"
+phase_escape_initial_record = root / "phase-pgid-escape.initial.identity.json"
+phase_escape_moved_record = root / "phase-pgid-escape.moved.identity.json"
+phase_cooperative_exit = root / "phase-cooperative-exit"
+# Keep the existing variable names as aliases for the target paths; the
+# contents are durable identity records, never bare PID markers.
+phase_direct_pid = phase_direct_record
+phase_lease_pid = phase_lease_record
+phase_stdio_pid = phase_stdio_record
+phase_cleanup_registry = []
+phase_registry_collected_generations = set()
+phase_original_popen = runner.subprocess.Popen
+phase_ready_complete = False
+phase_generation = None
+phase_spawn_intent = None
+phase_actor_roles = ("direct-managed", "lease-only", "stdio-only")
+phase_spawn_roles = phase_actor_roles + ("saved-only",)
+phase_release_after_group_observation = False
+phase_release_observed = False
+phase_escape_initial_observation = None
+phase_root_stat = os.lstat(root)
+phase_root_anchor = (
+    phase_root_stat.st_dev,
+    phase_root_stat.st_ino,
+    phase_root_stat.st_uid,
+    phase_root_stat.st_mode & 0o777,
+)
+
+def phase_is_managed_spawn(kwargs):
+    return (
+        kwargs.get("start_new_session") is True
+        and kwargs.get("preexec_fn") is runner._unblock_handled_signals_in_child
+    )
+
+def phase_registry_key(generation, role, pid, process_generation):
+    # The case generation scopes the fixture run; the precise process
+    # generation is the PID-reuse authority.  Display-only lstart remains a
+    # diagnostic field and never keys cleanup ownership.
+    return (str(generation), str(role), int(pid), str(process_generation))
+
+def phase_open_root_dir():
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(root, flags)
+    try:
+        current = os.fstat(descriptor)
+        path_current = os.lstat(root)
+        signature = (
+            current.st_dev,
+            current.st_ino,
+            current.st_uid,
+            current.st_mode & 0o777,
+        )
+        path_signature = (
+            path_current.st_dev,
+            path_current.st_ino,
+            path_current.st_uid,
+            path_current.st_mode & 0o777,
+        )
+        if (
+            not stat.S_ISDIR(current.st_mode)
+            or signature != phase_root_anchor
+            or path_signature != phase_root_anchor
+        ):
+            raise OSError("phase root directory identity changed")
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+def phase_update_record(entry):
+    current = runner._process_identity(entry["pid"])
+    parent = runner._process_field(entry["pid"], "ppid")
+    try:
+        session = str(os.getsid(entry["pid"]))
+    except OSError:
+        return False
+    if current is None or not parent:
+        return False
+    entry.update({
+        "start": current["start"],
+        "process_generation": current["generation"],
+        "parent": parent,
+        "pgid": current["pgid"],
+        "sid": session,
+        "command": current["command"],
+    })
+    entry["key"] = phase_registry_key(
+        entry["generation"], entry["role"], entry["pid"], entry["process_generation"]
+    )
+    return True
+
+def phase_register_record(role, pid, process=None, generation=None):
+    if generation is None:
+        generation = phase_generation
+    entry = next(
+        (
+            item for item in phase_cleanup_registry
+            if item["generation"] == generation
+            and item["role"] == role
+            and item["pid"] == pid
+            and (process is None or item.get("process") is process)
+        ),
+        None,
+    )
+    if entry is None:
+        entry = {
+            "generation": generation,
+            "role": role,
+            "pid": pid,
+            "process": process,
+            "start": None,
+            "process_generation": None,
+            "parent": None,
+            "pgid": None,
+            "sid": None,
+            "command": None,
+            "waitable": process is not None,
+            "wait_attempted": False,
+            "wait_calls": 0,
+        }
+        phase_cleanup_registry.append(entry)
+    elif process is not None:
+        entry["process"] = process
+        entry["waitable"] = True
+    return phase_update_record(entry)
+
+def phase_read_identity_record(path, role):
+    """Read a fixture identity only from an unchanged, private regular file."""
+    if path.parent != root:
+        return None
+    root_fd = None
+    fd = None
+    record = None
+    try:
+        root_fd = phase_open_root_dir()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path.name, flags, dir_fd=root_fd)
+        before = os.fstat(fd)
+        path_before = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.getuid()
+            or (before.st_mode & 0o777) != 0o600
+            or before.st_nlink != 1
+            or before.st_size > 8192
+            or not stat.S_ISREG(path_before.st_mode)
+            or (before.st_dev, before.st_ino) != (path_before.st_dev, path_before.st_ino)
+        ):
+            return None
+        data = os.read(fd, 8193)
+        after = os.fstat(fd)
+        path_after = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+        root_after = os.fstat(root_fd)
+        stable = (
+            before.st_dev,
+            before.st_ino,
+            before.st_mode,
+            before.st_uid,
+            before.st_nlink,
+            before.st_size,
+        ) == (
+            after.st_dev,
+            after.st_ino,
+            after.st_mode,
+            after.st_uid,
+            after.st_nlink,
+            after.st_size,
+        ) and (after.st_dev, after.st_ino) == (path_after.st_dev, path_after.st_ino)
+        root_stable = (
+            root_after.st_dev,
+            root_after.st_ino,
+            root_after.st_uid,
+            root_after.st_mode & 0o777,
+        ) == phase_root_anchor
+        if len(data) > 8192 or len(data) != before.st_size or not stable or not root_stable:
+            return None
+        record = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if root_fd is not None:
+            os.close(root_fd)
+    if not isinstance(record, dict) or record.get("role") != role:
+        return None
+    if phase_spawn_intent is not None:
+        if record.get("generation") != phase_spawn_intent["generation"]:
+            return None
+        if role not in phase_spawn_intent["roles"]:
+            return None
+    if phase_generation is not None and record.get("generation") != phase_generation:
+        return None
+    required = ("pid", "start", "ppid", "pgid", "sid", "state", "command", "process_generation", "role", "generation")
+    if any(not record.get(field) for field in required):
+        return None
+    try:
+        if any(int(record[field]) <= 0 for field in ("pid", "ppid", "pgid", "sid")):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return record
+
+def phase_read_actor_records():
+    records = (
+        phase_read_identity_record(phase_direct_record, "direct-managed"),
+        phase_read_identity_record(phase_lease_record, "lease-only"),
+        phase_read_identity_record(phase_stdio_record, "stdio-only"),
+    )
+    return records if all(record is not None for record in records) else None
+
+def phase_signal_actor_entries():
+    actors = phase_saved_actor_entries()
+    saved_record = phase_read_identity_record(phase_saved_record, "saved-only")
+    if saved_record is not None:
+        actors["saved-only"] = saved_record
+    return actors
+
+def phase_register_identity_record(record, process=None):
+    if phase_spawn_intent is not None:
+        if record.get("generation") != phase_spawn_intent["generation"]:
+            return False
+        if record.get("role") not in phase_spawn_intent["roles"]:
+            return False
+    generation = record["generation"]
+    pid = int(record["pid"])
+    key = phase_registry_key(
+        generation, record["role"], pid, record["process_generation"]
+    )
+    entry = next(
+        (
+            item for item in phase_cleanup_registry
+            if item.get("key") == key
+            or (
+                record["role"] == "direct-managed"
+                and item.get("generation") == generation
+                and item.get("pid") == pid
+                and item.get("start") is None
+            )
+        ),
+        None,
+    )
+    if entry is None:
+        entry = {
+            "generation": generation,
+            "role": record["role"],
+            "pid": pid,
+            "process": process,
+            "start": None,
+            "process_generation": None,
+            "parent": None,
+            "pgid": None,
+            "sid": None,
+            "command": None,
+            "waitable": process is not None,
+            "wait_attempted": False,
+            "wait_calls": 0,
+        }
+        phase_cleanup_registry.append(entry)
+    elif process is not None:
+        entry["process"] = process
+        entry["waitable"] = True
+    entry.update({
+        "generation": generation,
+        "start": record["start"],
+        "process_generation": record["process_generation"],
+        "parent": str(record["ppid"]),
+        "pgid": str(record["pgid"]),
+        "sid": str(record["sid"]),
+        "command": record["command"],
+    })
+    entry["key"] = key
+    return phase_record_matches(entry)
+
+def phase_capture_popen(*args, **kwargs):
+    if not phase_is_managed_spawn(kwargs):
+        return phase_original_popen(*args, **kwargs)
+    process = phase_original_popen(*args, **kwargs)
+    entry = {
+        "generation": phase_generation,
+        "role": "direct-managed",
+        "pid": process.pid,
+        "process": process,
+        "start": None,
+        "parent": None,
+        "pgid": None,
+        "sid": None,
+        "command": None,
+        "process_generation": None,
+        "waitable": True,
+        "wait_attempted": False,
+        "wait_calls": 0,
+    }
+    phase_cleanup_registry.append(entry)
+    # The Popen object is registered before any identity probe.  It is the
+    # unreaped direct-child capability used by the failure cleanup fallback.
+    phase_register_record("direct-managed", process.pid, process, phase_generation)
+    return process
+
+def phase_record_matches(entry):
+    if entry.get("generation") != phase_generation:
+        return False
+    current = runner._process_identity(entry["pid"])
+    parent = runner._process_field(entry["pid"], "ppid")
+    try:
+        session = str(os.getsid(entry["pid"]))
+    except OSError:
+        return False
+    parent_matches = parent == entry["parent"]
+    if not parent_matches and entry["role"] != "direct-managed":
+        try:
+            saved_parent_pid = int(entry["parent"])
+        except (TypeError, ValueError):
+            saved_parent_pid = -1
+        direct_entry = next(
+            (
+                item for item in phase_cleanup_registry
+                if item["generation"] == entry["generation"]
+                and item["role"] == "direct-managed"
+                and item["pid"] == saved_parent_pid
+            ),
+            None,
+        )
+        direct_retired = False
+        if direct_entry is not None:
+            direct_process = direct_entry.get("process")
+            direct_state = runner._process_field(direct_entry["pid"], "stat")
+            direct_identity_reserved = (
+                direct_process is not None
+                and direct_entry.get("start")
+                and direct_entry.get("command")
+                and direct_entry.get("key") == phase_registry_key(
+                    direct_entry["generation"],
+                    direct_entry["role"],
+                    direct_entry["pid"],
+                    direct_entry["process_generation"],
+                )
+            )
+            direct_retired = (
+                direct_identity_reserved
+                and direct_process.returncode is not None
+            ) or (
+                direct_identity_reserved
+                and (not direct_state or direct_state.startswith("Z"))
+            )
+        parent_matches = (
+            direct_retired
+            and str(parent) == "1"
+        )
+    return (
+        current is not None
+        and parent
+        and entry["start"] is not None
+        and entry["process_generation"] is not None
+        and current["start"] == entry["start"]
+        and current["generation"] == entry["process_generation"]
+        and parent_matches
+        and current["pgid"] == entry["pgid"]
+        and session == entry["sid"]
+        and current["command"] == entry["command"]
+    )
+
+def phase_current_matches_record(record):
+    try:
+        current = runner._process_identity(int(record["pid"]))
+        parent = runner._process_field(int(record["pid"]), "ppid")
+        state = runner._process_field(int(record["pid"]), "stat")
+        session = str(os.getsid(int(record["pid"])))
+    except (OSError, ValueError):
+        return False
+    return (
+        current is not None
+        and state
+        and not state.startswith("Z")
+        and current["start"] == record["start"]
+        and current["generation"] == record["process_generation"]
+        and parent == str(record["ppid"])
+        and current["pgid"] == str(record["pgid"])
+        and session == str(record["sid"])
+        and current["command"] == record["command"]
+        and record.get("generation") == phase_generation
+    )
+
+def phase_retire_record(entry):
+    if entry.get("retired"):
+        return True
+    process = entry.get("process")
+    if process is not None and process.returncode is not None:
+        entry["retired"] = True
+        return True
+    if not all(entry.get(field) for field in ("generation", "start", "process_generation", "parent", "pgid", "sid", "command")):
+        if process is None:
+            return False
+        retired = False
+        for signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+            state = runner._process_field(process.pid, "stat")
+            if not state or state.startswith("Z"):
+                retired = True
+                break
+            try:
+                fixture_original_kill(process.pid, signum)
+            except ProcessLookupError:
+                retired = True
+                break
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                state = runner._process_field(process.pid, "stat")
+                if not state or state.startswith("Z"):
+                    retired = True
+                    break
+                time.sleep(0.01)
+            if retired or signum == runner.signal.SIGKILL:
+                break
+        if not retired or entry["wait_attempted"]:
+            return False
+        entry["wait_attempted"] = True
+        entry["wait_calls"] += 1
+        try:
+            process.wait(timeout=2.0)
+        except (ChildProcessError, subprocess.TimeoutExpired):
+            return False
+        entry["retired"] = True
+        return True
+    retired = False
+    for signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+        current_state = runner._process_field(entry["pid"], "stat")
+        if not current_state:
+            retired = True
+            break
+        if current_state.startswith("Z"):
+            if process is not None:
+                retired = True
+                break
+            time.sleep(0.01)
+            continue
+        if not phase_record_matches(entry):
+            return False
+        try:
+            fixture_original_kill(entry["pid"], signum)
+        except ProcessLookupError:
+            if not runner._process_field(entry["pid"], "stat"):
+                retired = True
+                break
+            return False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            current_state = runner._process_field(entry["pid"], "stat")
+            if not current_state or current_state.startswith("Z"):
+                if not current_state or process is not None:
+                    retired = True
+                    break
+            if not phase_record_matches(entry):
+                return False
+            time.sleep(0.01)
+        if retired:
+            break
+        if signum == runner.signal.SIGKILL:
+            return False
+    if not retired:
+        return False
+    if process is not None:
+        if process.returncode is not None:
+            entry["retired"] = True
+            return True
+        if entry["wait_attempted"]:
+            return False
+        entry["wait_attempted"] = True
+        entry["wait_calls"] += 1
+        try:
+            process.wait(timeout=2.0)
+        except (ChildProcessError, subprocess.TimeoutExpired):
+            return False
+    entry["retired"] = True
+    return True
+
+def phase_saved_tuple_retired(saved):
+    """Classify only absent or PID-reused records as gone."""
+    try:
+        state = runner._process_field(int(saved["pid"]), "stat")
+    except (runner.OwnerLeaseError, OSError, ValueError):
+        return False
+    if not state:
+        try:
+            runner.os.kill(int(saved["pid"]), 0)
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OSError):
+            return False
+        return False
+    if state.startswith("Z"):
+        return False
+    try:
+        current = runner._process_identity(int(saved["pid"]))
+    except (runner.OwnerLeaseError, OSError, ValueError):
+        return False
+    if current is None or not current.get("generation"):
+        return False
+    if current["generation"] != saved["process_generation"]:
+        return True
+    # Same-start live and same-start zombie are both retained, not gone.
+    return False
+
+def cleanup_phase_registry():
+    global phase_cleanup_failure, phase_registry_collected_generations
+    phase_cleanup_failure = False
+    # Collect durable records at most once for a generation, before any
+    # retirement attempt.  A later EXIT/atexit pass must not re-register a
+    # live PID from a record after explicit cleanup has already begun.
+    if phase_generation not in phase_registry_collected_generations:
+        phase_registry_collected_generations.add(phase_generation)
+        for path, role in (
+        (phase_direct_record, "direct-managed"),
+        (phase_lease_record, "lease-only"),
+        (phase_stdio_record, "stdio-only"),
+        (phase_saved_record, "saved-only"),
+        ):
+            record = phase_read_identity_record(path, role)
+            if record is not None:
+                phase_register_identity_record(record)
+    results = []
+    active_entries = [
+        entry for entry in phase_cleanup_registry
+        if entry.get("generation") == phase_generation and not entry.get("retired")
+    ]
+    # Retire the Popen-owned direct child first.  Its holder children then
+    # reparent to init and can be classified as the same-generation records;
+    # killing holders first would leave unreaped zombies under a live direct
+    # parent that the fixture does not own.
+    ordered_entries = sorted(
+        active_entries,
+        key=lambda entry: 0 if entry.get("role") == "direct-managed" else 1,
+    )
+    for entry in ordered_entries:
+        try:
+            results.append(bool(phase_retire_record(entry)))
+        except Exception:
+            # Never short-circuit the registry: all known actors must receive
+            # their own fail-closed retirement attempt.
+            results.append(False)
+    phase_cleanup_failure = not all(results)
+    if phase_cleanup_failure:
+        raise RuntimeError("phase cleanup registry failed closed")
+    return True
+
+phase_cleanup_failure = False
+atexit.register(cleanup_phase_registry)
+
+def wait_for_zombie(process_id):
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if runner._process_is_zombie(process_id):
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"child did not reach zombie boundary: {process_id}")
+
+def reserve_after_exit(process_id, _initial):
+    wait_for_zombie(process_id)
+    raise runner.ProcessIdentityReservationError("fixture immediate exit", None)
+
+def reserve_while_live(_process_id, _initial):
+    raise runner.ProcessIdentityReservationError("fixture live child", None)
+
+phase_ready_log_path = None
+phase_ready_ack = root / "phase-ready.ack"
+phase_trace_target_checker = None
+phase_trace_pidfd_restore = None
+phase_authoritative_tuples = {}
+
+def phase_saved_actor_entries():
+    if phase_authoritative_tuples.get("generation") != phase_generation:
+        return {}
+    fields = ("generation", "role", "pid", "start", "process_generation", "ppid", "pgid", "sid", "command", "state")
+    return {
+        role: dict(zip(fields, values))
+        for role, values in phase_authoritative_tuples.get("actors", {}).items()
+    }
+
+def phase_actor_values():
+    actors = phase_saved_actor_entries()
+    if set(actors) != set(phase_actor_roles):
+        records = phase_read_actor_records()
+        if records is None:
+            raise AssertionError("phase actor identity record is missing or malformed")
+        actors = {record["role"]: record for record in records}
+    values = [int(actors[role]["pid"]) for role in phase_actor_roles]
+    if len(set(values)) != 3:
+        raise AssertionError(f"phase actor markers are not distinct: {values}")
+    return tuple(values)
+
+def phase_ready_identity(process_id):
+    """Publish all three actor identities before any failure injection."""
+    global phase_ready_complete, phase_authoritative_tuples
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        records = phase_read_actor_records()
+        if records is None:
+            time.sleep(0.01)
+            continue
+        direct_record, lease_record, stdio_record = records
+        direct_value = int(direct_record["pid"])
+        lease_value = int(lease_record["pid"])
+        stdio_value = int(stdio_record["pid"])
+        if direct_value != process_id:
+            raise AssertionError(
+                f"phase direct marker identity mismatch: {direct_value} != {process_id}"
+            )
+        if lease_record["ppid"] != direct_value or stdio_record["ppid"] != direct_value:
+            raise AssertionError("holder record parent is not the exact direct actor")
+        states = [runner._process_field(value, "stat") for value in (direct_value, lease_value, stdio_value)]
+        if any(not state or state.startswith("Z") for state in states):
+            time.sleep(0.01)
+            continue
+        if runner._process_field(direct_value, "pgid") != str(process_id):
+            raise AssertionError("phase direct child did not reserve its own PGID")
+        if not all(phase_current_matches_record(record) for record in records):
+            time.sleep(0.01)
+            continue
+        if phase_ready_log_path is None:
+            raise AssertionError("phase log path was not registered before readiness")
+        try:
+            log_stat = os.stat(phase_ready_log_path, follow_symlinks=False)
+        except OSError as error:
+            raise AssertionError("phase log was not available before readiness") from error
+        if log_stat.st_uid != os.getuid() or not stat.S_ISREG(log_stat.st_mode):
+            raise AssertionError("phase log ownership/type is invalid")
+        log_identity = f"{log_stat.st_dev}:{log_stat.st_ino}"
+        lease_holders = runner.scan_owner_lease_holders(str(lease_path), lease_id)
+        if not any(
+            holder.pid == lease_value and holder.start == lease_record["process_generation"]
+            for holder in lease_holders
+        ):
+            time.sleep(0.01)
+            continue
+        secondary_holders = runner.scan_secondary_lease_holders(
+            str(phase_ready_log_path), log_identity
+        )
+        if not any(
+            holder.pid == stdio_value and holder.start == stdio_record["process_generation"]
+            for holder in secondary_holders
+        ):
+            time.sleep(0.01)
+            continue
+        if any(holder.pid == stdio_value for holder in lease_holders):
+            raise AssertionError("stdio-only actor retained FD9")
+        if any(holder.pid == lease_value for holder in secondary_holders):
+            raise AssertionError("lease-only actor retained runner log FD")
+        saved_record = phase_read_identity_record(phase_saved_record, "saved-only")
+        if saved_record is None or saved_record["ppid"] != str(direct_value):
+            time.sleep(0.01)
+            continue
+        if not phase_current_matches_record(saved_record):
+            time.sleep(0.01)
+            continue
+        records_ready = all(phase_register_identity_record(record) for record in records)
+        if not records_ready or not phase_register_identity_record(saved_record):
+            time.sleep(0.01)
+            continue
+        phase_authoritative_tuples = {
+            "generation": phase_generation,
+            "actors": {
+                record["role"]: tuple(
+                    record[field]
+                    for field in (
+                        "generation", "role", "pid", "start", "process_generation", "ppid",
+                        "pgid", "sid", "command", "state",
+                    )
+                )
+                for record in records
+            },
+        }
+        if set(phase_saved_actor_entries()) != set(phase_actor_roles):
+            raise AssertionError("phase authoritative actor set is incomplete")
+        if phase_trace_target_checker is None:
+            raise AssertionError("phase signal tracer was not installed before readiness")
+        expected_trace_pids = {direct_value, lease_value, stdio_value, int(saved_record["pid"])}
+        if phase_trace_target_checker() != expected_trace_pids:
+            raise AssertionError("phase signal tracer did not recognize every actor")
+        phase_ready_ack.write_text(
+            f"{phase_generation}:{process_id}:{direct_value}:{lease_value}:{stdio_value}:{saved_record['pid']}\n",
+            encoding="utf-8",
+        )
+        identity = runner._process_identity(process_id)
+        phase_ready_complete = True
+        return identity
+    raise AssertionError("phase readiness timeout or identity mismatch")
+
+def reserve_phase_when_ready(process_id, _initial):
+    phase_ready_identity(process_id)
+    raise runner.ProcessIdentityReservationError("fixture phase ready", None)
+
+def reserve_phase_identity(process_id, _initial):
+    identity = phase_ready_identity(process_id)
+    if identity is None:
+        raise AssertionError("phase direct identity disappeared after readiness")
+    return identity
+
+persistent_authoritative_snapshot = None
+
+def reserve_persistent_final_scan(process_id, _initial):
+    global persistent_authoritative_snapshot
+    identity = phase_ready_identity(process_id)
+    persistent_authoritative_snapshot = phase_signal_actor_entries()
+    if identity is None or set(persistent_authoritative_snapshot) != set(phase_spawn_roles):
+        raise AssertionError("persistent final-scan authoritative tuples were not frozen")
+    raise runner.ProcessIdentityReservationError("fixture persistent final scan", identity)
+
+def run_case(label, code, expected_status, reserve, scan_error=False, transient_term_scan=False,
+             expected_wait_count=1, expected_completed=True, expected_result=True,
+             expected_empty_ledgers=None, phase_case_override=None,
+             expected_invocation_count=0, expected_emergency_invocations=0,
+             release_after_group_observation=False):
+    global phase_ready_complete, phase_ready_log_path, phase_generation, phase_spawn_intent, phase_authoritative_tuples
+    global phase_release_after_group_observation, phase_release_observed, phase_escape_initial_observation
+    wait_counts.clear()
+    case_log_path = root / f"{label}.log"
+    # Keep the first immediate cases independent from helpers defined in the
+    # later appended fixture block.  Phase cases pass this explicit marker.
+    phase_case = (
+        phase_case_override
+        if phase_case_override is not None
+        else reserve in (reserve_phase_when_ready, reserve_phase_identity)
+    )
+    if phase_case:
+        phase_generation = f"{label}-{secrets.token_hex(8)}"
+        phase_spawn_intent = {
+        "generation": phase_generation,
+        "roles": phase_spawn_roles,
+        }
+        phase_authoritative_tuples = {}
+        phase_ready_complete = False
+        for ready_path in (
+            phase_direct_pid,
+            phase_lease_pid,
+            phase_stdio_pid,
+            phase_saved_record,
+            phase_ready_ack,
+            phase_exec_release,
+            phase_escape_release,
+            phase_escape_initial_record,
+            phase_escape_moved_record,
+            phase_cooperative_exit,
+        ):
+            try:
+                ready_path.unlink()
+            except FileNotFoundError:
+                pass
+        phase_ready_log_path = case_log_path
+        phase_release_after_group_observation = release_after_group_observation
+        phase_release_observed = False
+        phase_escape_initial_observation = None
+    runner._reserve_process_identity = reserve
+    original_owned_pgid_scan = runner._owned_pgid_has_live_members
+    term_scan_calls = [0]
+    if scan_error:
+        def failed_group_scan(_group):
+            raise runner.OwnerLeaseError("fixture group scan failure")
+        runner._process_group_members = failed_group_scan
+    else:
+        runner._process_group_members = original_group_members
+    if transient_term_scan:
+        def fail_first_term_scan(_group):
+            term_scan_calls[0] += 1
+            if term_scan_calls[0] == 1:
+                raise runner.OwnerLeaseError("fixture transient TERM scan failure")
+            return original_owned_pgid_scan(_group)
+        runner._owned_pgid_has_live_members = fail_first_term_scan
+    previous_popen = runner.subprocess.Popen
+    previous_merge = runner._merge_process_group_members
+    if release_after_group_observation:
+        def release_after_observed_group(process_group_id, saved_members, saved_identity):
+            global phase_release_observed, phase_escape_initial_observation
+            previous_merge(process_group_id, saved_members, saved_identity)
+            if phase_release_observed:
+                return
+            saved_record = phase_read_identity_record(phase_saved_record, "saved-only")
+            if saved_record is None:
+                return
+            observed = next(
+                (
+                    member for member in saved_members
+                    if str(member.get("pid")) == str(saved_record["pid"])
+                    and str(member.get("start")) == str(saved_record["start"])
+                ),
+                None,
+            )
+            if observed is None:
+                return
+            phase_escape_initial_observation = dict(observed)
+            if phase_escape_initial_observation["pgid"] != saved_identity["pgid"]:
+                raise AssertionError("saved-only actor was not observed in the managed group")
+            observed_record = {
+                **phase_escape_initial_observation,
+                "process_generation": phase_escape_initial_observation["generation"],
+                "ppid": runner._process_field(int(saved_record["pid"]), "ppid"),
+                "sid": str(os.getsid(int(saved_record["pid"]))),
+                "state": runner._process_field(int(saved_record["pid"]), "stat"),
+                "role": "saved-only",
+                "generation": phase_generation,
+            }
+            write_identity(
+                phase_escape_initial_record,
+                observed_record,
+                root,
+            )
+            phase_escape_release.write_text("release\n", encoding="utf-8")
+            deadline = time.monotonic() + 2.0
+            moved = None
+            while time.monotonic() < deadline:
+                moved = phase_read_identity_record(phase_escape_moved_record, "saved-only")
+                if moved is not None and moved["pid"] == saved_record["pid"]:
+                    break
+                time.sleep(0.01)
+            if moved is None or moved["start"] != saved_record["start"]:
+                raise AssertionError("saved-only actor did not publish its post-setsid identity")
+            if moved["pgid"] == phase_escape_initial_observation["pgid"]:
+                raise AssertionError("saved-only actor did not leave the managed PGID")
+            phase_release_observed = True
+        runner._merge_process_group_members = release_after_observed_group
+    if phase_case:
+        runner.subprocess.Popen = phase_capture_popen
+    try:
+        command = [
+            "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+            "--log", str(case_log_path), "--", sys.executable, "-c", code,
+        ]
+        if phase_case:
+            command.append(phase_generation)
+        status = runner.main(command)
+    finally:
+        runner._reserve_process_identity = original_reserve
+        runner._process_group_members = original_group_members
+        runner._owned_pgid_has_live_members = original_owned_pgid_scan
+        runner._merge_process_group_members = previous_merge
+        if phase_case:
+            runner.subprocess.Popen = previous_popen
+    observation = {
+        "label": label,
+        "status": status,
+        "coordinator": {
+            "completed": coordinators[-1].completed,
+            "result": coordinators[-1].result,
+            "failure": coordinators[-1].failure,
+            "invocation_count": coordinators[-1].invocation_count,
+            "emergency_invocations": coordinators[-1].emergency_invocations,
+            "wait_count": coordinators[-1].wait_count,
+            "wait_started": coordinators[-1].wait_started,
+            "wait_pending": coordinators[-1].wait_pending,
+            "wait_completed": coordinators[-1].wait_completed,
+            "term_group_ledger": sorted(coordinators[-1].term_group_ledger),
+            "kill_group_ledger": sorted(coordinators[-1].kill_group_ledger),
+            "term_process_ledger": sorted(coordinators[-1].term_process_ledger),
+            "kill_process_ledger": sorted(coordinators[-1].kill_process_ledger),
+            "term_direct_ledger": sorted(coordinators[-1].term_direct_ledger),
+            "kill_direct_ledger": sorted(coordinators[-1].kill_direct_ledger),
+            "group_unverified": {
+                str(signum): sorted(groups)
+                for signum, groups in coordinators[-1].group_unverified.items()
+            },
+        },
+        "log": str(root / f"{label}.log"),
+    }
+    (root / f"{label}.observation.json").write_text(
+        json.dumps(observation, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    assert status == expected_status, (label, status)
+    assert coordinators[-1].wait_count == expected_wait_count, (label, coordinators[-1].wait_count)
+    assert coordinators[-1].completed == expected_completed, label
+    assert coordinators[-1].result == expected_result, label
+    assert coordinators[-1].invocation_count == expected_invocation_count, label
+    assert coordinators[-1].emergency_invocations == expected_emergency_invocations, label
+    if expected_wait_count:
+        assert coordinators[-1].wait_completed, label
+    if transient_term_scan:
+        assert term_scan_calls[0] >= 2, (label, term_scan_calls[0])
+    if expected_empty_ledgers is None:
+        expected_empty_ledgers = expected_status != 125
+    if expected_empty_ledgers:
+        assert not coordinators[-1].term_group_ledger, label
+        assert not coordinators[-1].kill_group_ledger, label
+        assert not coordinators[-1].term_process_ledger, label
+        assert not coordinators[-1].kill_process_ledger, label
+    return status
+
+def phase_case_run(*args, **kwargs):
+    """Give every phase case an explicit, idempotent teardown boundary."""
+    try:
+        return run_case(*args, **kwargs)
+    finally:
+        if sys.platform == "darwin":
+            # Darwin has no safe individual PID handle in this contract.  The
+            # fixture therefore asks its actors to retire cooperatively before
+            # the registry's exact owner cleanup runs; production never uses
+            # this gate as an authority.
+            phase_cooperative_exit.write_text("exit\n", encoding="utf-8")
+        cleanup_phase_registry()
+PY
+    cat >>"$short_lived_identity_fixture" <<'PY'
+immediate_exit_0_code="import sys; sys.exit(0)"
+immediate_exit_7_code="import sys; sys.exit(7)"
+killpg_calls=[]
+def forbidden_killpg(*_args):
+    killpg_calls.append(1)
+    raise AssertionError("identity-less waitable child attempted group signal")
+runner.os.killpg = forbidden_killpg
+try:
+    run_case("immediate-exit-0", immediate_exit_0_code, 0, reserve_after_exit)
+    run_case("immediate-exit-7", immediate_exit_7_code, 7, reserve_after_exit)
+finally:
+    runner.os.killpg = original_killpg
+assert not killpg_calls
+assert len(wait_counts) == 1
+assert not holder_term.exists(), "baseline holder received signal during short-lived reap"
+
+original_wait_once_for_pending = runner._CleanupCoordinator.wait_once
+pending_wait_callback_calls = [0]
+def signal_after_underlying_wait(coordinator, callback):
+    result = original_wait_once_for_pending(coordinator, callback)
+    pending_wait_callback_calls[0] += 1
+    if pending_wait_callback_calls[0] == 1:
+        fixture_original_kill(os.getpid(), runner.signal.SIGTERM)
+    return result
+runner._reserve_process_identity = reserve_after_exit
+runner._CleanupCoordinator.wait_once = signal_after_underlying_wait
+try:
+    pending_status = runner.main([
+        "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+        "--log", str(root / "pending-interrupt.log"), "--", sys.executable,
+        "-c", immediate_exit_0_code,
+    ])
+finally:
+    runner._reserve_process_identity = original_reserve
+    runner._CleanupCoordinator.wait_once = original_wait_once_for_pending
+runner.os.killpg = original_killpg
+assert pending_status == 143
+assert pending_wait_callback_calls == [1]
+assert coordinators[-1].wait_count == 1
+assert coordinators[-1].wait_started and not coordinators[-1].wait_pending
+assert coordinators[-1].wait_completed
+assert coordinators[-1].completed and coordinators[-1].result
+assert coordinators[-1].invocation_count == 0
+assert coordinators[-1].emergency_invocations == 0
+assert not coordinators[-1].term_group_ledger
+assert not coordinators[-1].kill_group_ledger
+assert not coordinators[-1].term_process_ledger
+assert not coordinators[-1].kill_process_ledger
+pending_log = (root / "pending-interrupt.log").read_text(encoding="utf-8")
+assert "completion-short-lived status=0" in pending_log
+assert "identity reservation fallback" not in pending_log
+assert "cleanup coordinator failed" not in pending_log
+assert not holder_term.exists(), "baseline holder received signal during pending interrupt cleanup"
+
+# Normal reserved-child completion has a separate boundary from the
+# reservation-error case above.  The signal is queued immediately after the
+# underlying wait callback, while reap/coordinator completion is still inside
+# the wait mask; no cleanup or PID-reuse inspection may follow it.
+normal_wait_callback_calls = [0]
+def reserve_normal_wait_identity(process_id, initial_identity):
+    identity = initial_identity or runner._process_identity(process_id)
+    assert identity is not None
+    return identity
+
+def signal_after_normal_wait(coordinator, callback):
+    result = original_wait_once(coordinator, callback)
+    normal_wait_callback_calls[0] += 1
+    if normal_wait_callback_calls[0] == 1:
+        fixture_original_kill(os.getpid(), runner.signal.SIGTERM)
+    return result
+
+runner._reserve_process_identity = reserve_normal_wait_identity
+runner._CleanupCoordinator.wait_once = signal_after_normal_wait
+runner.os.killpg = forbidden_killpg
+try:
+    normal_wait_status = runner.main([
+        "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+        "--log", str(root / "normal-wait-after-reap.log"), "--", sys.executable,
+        "-c", immediate_exit_0_code,
+    ])
+finally:
+    runner._reserve_process_identity = original_reserve
+    runner._CleanupCoordinator.wait_once = tracked_wait_once
+    runner.os.killpg = original_killpg
+assert normal_wait_status == 143
+assert normal_wait_callback_calls == [1]
+assert coordinators[-1].wait_count == 1
+assert coordinators[-1].wait_completed
+assert coordinators[-1].completed and coordinators[-1].result
+assert coordinators[-1].invocation_count == 0
+assert coordinators[-1].emergency_invocations == 0
+assert not coordinators[-1].term_group_ledger
+assert not coordinators[-1].kill_group_ledger
+assert not coordinators[-1].term_process_ledger
+assert not coordinators[-1].kill_process_ledger
+normal_wait_log = (root / "normal-wait-after-reap.log").read_text(encoding="utf-8")
+assert "cleanup coordinator" not in normal_wait_log
+
+def assert_exec_candidate_priority_fixture():
+    """Exercise production fallback ordering without starting or signaling a process."""
+    def identity(pid, command, pgid="700"):
+        return {
+            "pid": int(pid), "start": "same-start", "command": command,
+            "generation": f"linux:{pid}", "pgid": str(pgid),
+        }
+
+    old_a = identity(701, "A-old")
+    b = identity(702, "B")
+    latest_a = identity(701, "A-new")
+    current_a = identity(701, "A-current")
+    calls = []
+    coordinator = runner._CleanupCoordinator()
+    original_boundary = runner._leader_boundary_is_reserved
+    original_verified = runner._verified_group_members
+    original_process_identity = runner._process_identity
+    original_precise_generation = runner._precise_generation_token
+    original_saved_signal = runner._signal_saved_process
+    original_killpg_for_candidates = runner.os.killpg
+    try:
+        runner._leader_boundary_is_reserved = lambda _identity: "live"
+        runner._verified_group_members = lambda *_args: [current_a]
+        runner._process_identity = lambda pid: current_a if int(pid) == 701 else None
+        def record_saved_signal(candidate, signum, ledger):
+            if ledger is not None:
+                ledger.add((int(candidate["pid"]), candidate["generation"]))
+            calls.append(
+                (candidate["pid"], candidate["start"], candidate["command"], signum)
+            )
+            return True
+
+        runner._signal_saved_process = record_saved_signal
+        runner.os.killpg = lambda *_args: (_ for _ in ()).throw(OSError("fixture group scan failure"))
+        try:
+            runner._signal_verified_group_once(
+                700,
+                [old_a, b, latest_a],
+                old_a,
+                runner.signal.SIGTERM,
+                coordinator,
+            )
+        except runner.OwnerLeaseError as error:
+            assert "saved process group signal failed" in str(error), error
+        else:
+            raise AssertionError("group syscall failure did not remain an OwnerLeaseError")
+        assert {(pid, command) for pid, _start, command, _signum in calls} == {
+            (701, "A-current"), (702, "B")
+        }
+        assert len(calls) == 2
+        assert coordinator.term_group_ledger == {700}
+        assert coordinator.term_direct_ledger == {(701, "linux:701")}
+        assert coordinator.term_process_ledger == {(702, "linux:702")}
+        assert not coordinator.group_covered.get(runner.signal.SIGTERM, set())
+        assert coordinator.group_unverified.get(runner.signal.SIGTERM) == {700}
+
+        calls.clear()
+        coordinator_without_current = runner._CleanupCoordinator()
+        def no_current_members(*_args):
+            raise runner.OwnerLeaseError("fixture current group verification unavailable")
+
+        runner._verified_group_members = no_current_members
+        try:
+            runner._signal_verified_group_once(
+                700,
+                [old_a, b, latest_a],
+                old_a,
+                runner.signal.SIGTERM,
+                coordinator_without_current,
+            )
+        except runner.OwnerLeaseError as error:
+            assert "current group verification unavailable" in str(error), error
+        else:
+            raise AssertionError("saved-only fallback did not remain an OwnerLeaseError")
+        assert {(pid, command) for pid, _start, command, _signum in calls} == {
+            (701, "A-new"), (702, "B")
+        }
+        assert len(calls) == 2
+        assert coordinator_without_current.term_group_ledger == {700}
+        assert coordinator_without_current.term_direct_ledger == {(701, "linux:701")}
+        assert coordinator_without_current.term_process_ledger == {(702, "linux:702")}
+        assert not coordinator_without_current.group_covered.get(runner.signal.SIGTERM, set())
+        assert coordinator_without_current.group_unverified.get(runner.signal.SIGTERM) == {700}
+
+        # A successful group syscall must post-check every covered member.  In
+        # particular, this pure path guards against the old undefined
+        # ``pid, generation`` post-check and proves that group coverage, not
+        # individual ledgers, is recorded for the exact (pid,generation) set.
+        success_calls = []
+        success_coordinator = runner._CleanupCoordinator()
+        runner._verified_group_members = lambda *_args: [current_a, b]
+        runner._precise_generation_token = lambda pid: f"linux:{int(pid)}"
+        runner.os.killpg = lambda pgid, signum: success_calls.append((pgid, signum))
+        assert runner._signal_verified_group_once(
+            700,
+            [old_a, b, latest_a],
+            old_a,
+            runner.signal.SIGTERM,
+            success_coordinator,
+        )
+        assert success_calls == [(700, runner.signal.SIGTERM)]
+        assert success_coordinator.group_covered[runner.signal.SIGTERM] == {
+            (701, "linux:701"), (702, "linux:702")
+        }
+        assert not success_coordinator.term_direct_ledger
+        assert not success_coordinator.term_process_ledger
+        assert not success_coordinator.group_unverified.get(runner.signal.SIGTERM, set())
+
+        merge_members = []
+        observations = iter(([identity(701, "A")], [identity(701, "B")], [identity(701, "A")]))
+        runner._process_group_members = lambda _group: next(observations)
+        for _attempt in range(3):
+            runner._merge_process_group_members(700, merge_members, old_a)
+        assert len(merge_members) == 1
+        assert merge_members[0]["pid"] == 701
+        assert merge_members[0]["command"] == "A"
+    finally:
+        runner._leader_boundary_is_reserved = original_boundary
+        runner._verified_group_members = original_verified
+        runner._process_identity = original_process_identity
+        runner._precise_generation_token = original_precise_generation
+        runner._signal_saved_process = original_saved_signal
+        runner.os.killpg = original_killpg_for_candidates
+        runner._process_group_members = original_group_members
+
+assert_exec_candidate_priority_fixture()
+
+def assert_process_generation_token_fixtures():
+    """Exercise precise Linux/Darwin token parsing without calling either API."""
+    suffix = b" S " + b" ".join([b"0"] * 18) + b" 456"
+    assert runner._linux_starttime_token_from_stat(
+        b"703 (name ) with )" + suffix, 703
+    ) == "linux:456"
+    try:
+        runner._linux_starttime_token_from_stat(b"703 (short) S 1", 703)
+    except runner.OwnerLeaseError:
+        pass
+    else:
+        raise AssertionError("malformed Linux generation token was accepted")
+
+    info = runner._DarwinProcBsdInfo()
+    info.pbi_pid = 704
+    info.pbi_start_tvsec = 1700000000
+    info.pbi_start_tvusec = 123456
+    raw_info = bytes(info)
+    assert runner._darwin_start_token_from_buffer(raw_info, 704) == "darwin:1700000000:123456"
+    try:
+        runner._darwin_start_token_from_buffer(raw_info[:-1], 704)
+    except runner.OwnerLeaseError:
+        pass
+    else:
+        raise AssertionError("Darwin size mismatch was accepted")
+    try:
+        runner._darwin_start_token_from_buffer(raw_info, 705)
+    except runner.OwnerLeaseError:
+        pass
+    else:
+        raise AssertionError("Darwin PID mismatch was accepted")
+
+    try:
+        runner._validate_generation_token("lstart:Wed Jul 29 00:00:00 2026")
+    except runner.OwnerLeaseError:
+        pass
+    else:
+        raise AssertionError("display lstart was accepted as generation authority")
+    original_platform_for_api = runner.sys.platform
+    original_cdll = runner.ctypes.CDLL
+    try:
+        runner.sys.platform = "darwin"
+        runner.ctypes.CDLL = lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("fixture API failure"))
+        try:
+            runner._precise_generation_token(704)
+        except runner.OwnerLeaseError:
+            pass
+        else:
+            raise AssertionError("Darwin proc_pidinfo API failure was accepted")
+    finally:
+        runner.sys.platform = original_platform_for_api
+        runner.ctypes.CDLL = original_cdll
+
+    saved = {
+        "pid": 705, "start": "display", "generation": "linux:705",
+        "command": "old", "pgid": "705",
+    }
+    original_platform = runner.sys.platform
+    original_pidfd_open = getattr(runner.os, "pidfd_open", None)
+    original_pidfd_send = getattr(runner.signal, "pidfd_send_signal", None)
+    original_close = runner.os.close
+    original_identity = runner._process_identity
+    order = []
+    try:
+        runner.sys.platform = "linux"
+        runner.os.pidfd_open = lambda _pid, _flags: order.append("pidfd-open") or 99
+        runner.signal.pidfd_send_signal = lambda _fd, _signum: order.append("pidfd-signal")
+        runner.os.close = lambda _fd: order.append("pidfd-close")
+        runner._process_identity = lambda _pid: order.append("generation-check") or {
+            **saved, "command": "new", "pgid": "1705"
+        }
+        assert runner._signal_saved_process(saved, runner.signal.SIGTERM, set())
+        assert order == [
+            "pidfd-open", "generation-check", "pidfd-signal",
+            "generation-check", "pidfd-close",
+        ]
+    finally:
+        runner.sys.platform = original_platform
+        runner._process_identity = original_identity
+        runner.os.close = original_close
+        if original_pidfd_open is None:
+            delattr(runner.os, "pidfd_open")
+        else:
+            runner.os.pidfd_open = original_pidfd_open
+        if original_pidfd_send is None:
+            delattr(runner.signal, "pidfd_send_signal")
+        else:
+            runner.signal.pidfd_send_signal = original_pidfd_send
+
+assert_process_generation_token_fixtures()
+
+def assert_process_identity_census_fixtures():
+    """Reject a PID whose precise generation changes during one census."""
+    original_generation = runner._precise_generation_token
+    original_field = runner._process_field
+    original_getpgid = runner.os.getpgid
+    original_group_members = runner._process_group_members
+    original_process_identity = runner._process_identity
+    original_check_output = runner.subprocess.check_output
+    generation_samples = iter(("linux:801", "linux:802"))
+    try:
+        runner._precise_generation_token = lambda _pid: next(generation_samples)
+        runner._process_field = lambda _pid, field: {
+            "lstart": "display-start",
+            "command": "census-command",
+        }[field]
+        runner.os.getpgid = lambda _pid: 801
+        try:
+            runner._process_identity(801)
+        except runner.OwnerLeaseError:
+            pass
+        else:
+            raise AssertionError("mixed-generation identity census was accepted")
+
+        # The global ps row is only a candidate.  A stable identity that has
+        # already moved to another PGID/generation must never enter saved
+        # members, even when its numeric PID and the initial row match.
+        runner.subprocess.check_output = lambda *_args, **_kwargs: "801 801\n"
+        moved_identity = {
+            "pid": "801", "start": "display-start", "generation": "linux:802",
+            "command": "exec-transition", "pgid": "802",
+        }
+        runner._process_identity = lambda _pid: moved_identity
+        assert runner._process_group_members(801) == []
+
+        stable_identity = {**moved_identity, "generation": "linux:801", "pgid": "801"}
+        runner._process_identity = lambda _pid: stable_identity
+        assert runner._process_group_members(801) == [stable_identity]
+    finally:
+        runner._precise_generation_token = original_generation
+        runner._process_field = original_field
+        runner.os.getpgid = original_getpgid
+        runner._process_group_members = original_group_members
+        runner._process_identity = original_process_identity
+        runner.subprocess.check_output = original_check_output
+
+assert_process_identity_census_fixtures()
+
+def assert_platform_individual_signal_policy_fixture():
+    """Darwin must fail closed; Linux must require pidfd APIs."""
+    original_platform = runner.sys.platform
+    original_kill = runner.os.kill
+    had_pidfd_open = hasattr(runner.os, "pidfd_open")
+    had_pidfd_send = hasattr(runner.signal, "pidfd_send_signal")
+    original_pidfd_open = getattr(runner.os, "pidfd_open", None)
+    original_pidfd_send = getattr(runner.signal, "pidfd_send_signal", None)
+    kill_calls = []
+    try:
+        runner.sys.platform = "darwin"
+        runner.os.kill = lambda *args: kill_calls.append(args)
+        try:
+            runner._open_individual_pidfd(802, "fixture Darwin actor")
+        except runner.OwnerLeaseError:
+            pass
+        else:
+            raise AssertionError("Darwin individual signal capability was accepted")
+        assert not kill_calls
+
+        runner.sys.platform = "linux"
+        if had_pidfd_open:
+            delattr(runner.os, "pidfd_open")
+        if had_pidfd_send:
+            delattr(runner.signal, "pidfd_send_signal")
+        try:
+            runner._open_individual_pidfd(802, "fixture missing pidfd actor")
+        except runner.OwnerLeaseError:
+            pass
+        else:
+            raise AssertionError("Linux individual signal without pidfd was accepted")
+    finally:
+        runner.sys.platform = original_platform
+        runner.os.kill = original_kill
+        if had_pidfd_open:
+            runner.os.pidfd_open = original_pidfd_open
+        elif hasattr(runner.os, "pidfd_open"):
+            delattr(runner.os, "pidfd_open")
+        if had_pidfd_send:
+            runner.signal.pidfd_send_signal = original_pidfd_send
+        elif hasattr(runner.signal, "pidfd_send_signal"):
+            delattr(runner.signal, "pidfd_send_signal")
+
+assert_platform_individual_signal_policy_fixture()
+
+def assert_owner_lease_fd_lifecycle_fixture():
+    """Every pre-transfer failure closes the opened descriptor exactly once."""
+    original_configuration = runner._owner_lease_configuration
+    original_validate = runner._validate_lease_path
+    original_parse = runner._parse_identity
+    original_open = runner.os.open
+    original_fstat = runner.os.fstat
+    original_dup2 = runner.os.dup2
+    original_close = runner.os.close
+    original_getuid = runner.os.getuid
+    close_calls = []
+    try:
+        runner._owner_lease_configuration = lambda: ("/fixture/owner.lease", "1:2")
+        runner._validate_lease_path = lambda *_args: (1, 2)
+        runner._parse_identity = lambda _raw: (1, 2)
+        runner.os.getuid = lambda: 42
+        runner.os.open = lambda *_args, **_kwargs: 10
+        runner.os.fstat = lambda _fd: type(
+            "LeaseStat", (), {
+                "st_uid": 42,
+                "st_mode": stat.S_IFREG | 0o600,
+                "st_dev": 1,
+                "st_ino": 2,
+            }
+        )()
+        runner.os.dup2 = lambda *_args, **_kwargs: None
+        runner.os.close = lambda fd: close_calls.append(fd)
+        assert runner.open_owner_lease() == runner.OWNER_LEASE_FD
+        assert close_calls == [10]
+
+        for failing_call in ("fstat", "dup2"):
+            close_calls.clear()
+            if failing_call == "fstat":
+                runner.os.fstat = lambda _fd: (_ for _ in ()).throw(OSError("fstat"))
+            else:
+                runner.os.fstat = original_fstat
+                runner.os.fstat = lambda _fd: type(
+                    "LeaseStat", (), {
+                        "st_uid": 42, "st_mode": stat.S_IFREG | 0o600,
+                        "st_dev": 1, "st_ino": 2,
+                    }
+                )()
+                runner.os.dup2 = lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("dup2"))
+            try:
+                runner.open_owner_lease()
+            except runner.OwnerLeaseError:
+                pass
+            else:
+                raise AssertionError(f"{failing_call} failure was accepted")
+            assert close_calls == [10], (failing_call, close_calls)
+
+        close_calls.clear()
+        runner.os.open = lambda *_args, **_kwargs: runner.OWNER_LEASE_FD
+        runner.os.dup2 = lambda *_args, **_kwargs: None
+        runner.open_owner_lease()
+        assert close_calls == []
+    finally:
+        runner._owner_lease_configuration = original_configuration
+        runner._validate_lease_path = original_validate
+        runner._parse_identity = original_parse
+        runner.os.open = original_open
+        runner.os.fstat = original_fstat
+        runner.os.dup2 = original_dup2
+        runner.os.close = original_close
+        runner.os.getuid = original_getuid
+
+assert_owner_lease_fd_lifecycle_fixture()
+
+def assert_saved_actor_generation_matcher_fixture():
+    """Saved authority is PID/precise-generation-only while reuse and inspection fail closed."""
+    saved = {
+        "pid": "703", "start": "escape-start", "command": "old-command",
+        "generation": "linux:703", "pgid": "703",
+    }
+    current = {
+        "pid": "703", "start": "escape-start", "command": "new-command",
+        "generation": "linux:703", "pgid": "1703",
+    }
+    original_field = runner._process_field
+    original_identity = runner._process_identity
+    original_kill = runner.os.kill
+    original_platform = runner.sys.platform
+    had_pidfd_open = hasattr(runner.os, "pidfd_open")
+    had_pidfd_send = hasattr(runner.signal, "pidfd_send_signal")
+    original_pidfd_open = getattr(runner.os, "pidfd_open", None)
+    original_pidfd_send = getattr(runner.signal, "pidfd_send_signal", None)
+    original_close = runner.os.close
+    production_signal_events = []
+    try:
+        runner._process_field = lambda _pid, field: "R" if field == "stat" else "1703"
+        runner._process_identity = lambda _pid: current
+        runner.sys.platform = "linux"
+        runner.os.pidfd_open = lambda _pid, _flags: 99
+        runner.signal.pidfd_send_signal = lambda _fd, signum: production_signal_events.append((703, signum))
+        runner.os.close = lambda _fd: None
+        coordinator = runner._CleanupCoordinator()
+        ledger = coordinator.phase_direct_ledger(runner.signal.SIGTERM)
+        assert runner._signal_saved_process(
+            saved, runner.signal.SIGTERM, ledger
+        )
+        assert production_signal_events == [(703, runner.signal.SIGTERM)]
+        assert ledger == {(703, "linux:703")}
+        assert not runner._signal_saved_process(saved, runner.signal.SIGTERM, ledger)
+        assert production_signal_events == [(703, runner.signal.SIGTERM)]
+
+        production_signal_events.clear()
+        reuse_ledger = set()
+        runner._process_identity = lambda _pid: {
+            **current, "generation": "linux:1703"
+        }
+        assert not runner._signal_saved_process(saved, runner.signal.SIGTERM, reuse_ledger)
+        assert production_signal_events == []
+        assert reuse_ledger == set()
+
+        def inspection_failure(_pid):
+            raise runner.OwnerLeaseError("fixture saved identity inspection failure")
+
+        runner._process_identity = inspection_failure
+        try:
+            runner._signal_saved_process(saved, runner.signal.SIGTERM, set())
+        except runner.OwnerLeaseError:
+            pass
+        else:
+            raise AssertionError("saved identity inspection failure was accepted")
+        assert production_signal_events == []
+        escape_observation = {
+            "status": 0, "result": True, "wait_count": coordinator.wait_count,
+            "production_signal_events": tuple(production_signal_events),
+        }
+        assert escape_observation["status"] == 0
+        assert escape_observation["result"] is True
+        assert escape_observation["wait_count"] == 0
+    finally:
+        runner._process_field = original_field
+        runner._process_identity = original_identity
+        runner.sys.platform = original_platform
+        runner.os.kill = original_kill
+        runner.os.close = original_close
+        if had_pidfd_open:
+            runner.os.pidfd_open = original_pidfd_open
+        elif hasattr(runner.os, "pidfd_open"):
+            delattr(runner.os, "pidfd_open")
+        if had_pidfd_send:
+            runner.signal.pidfd_send_signal = original_pidfd_send
+        elif hasattr(runner.signal, "pidfd_send_signal"):
+            delattr(runner.signal, "pidfd_send_signal")
+
+assert_saved_actor_generation_matcher_fixture()
+
+def assert_saved_actor_retirement_classifier_fixture():
+    """Keep absent/zombie/reused distinct from same-generation live residue."""
+    saved = {
+        "pid": "704", "start": "saved-start", "command": "old",
+        "generation": "linux:704", "pgid": "704",
+    }
+    original_field = runner._process_field
+    original_identity = runner._process_identity
+    original_kill = runner.os.kill
+    try:
+        runner._process_field = lambda _pid, _field: "R"
+        runner._process_identity = lambda _pid: {
+            **saved, "command": "new", "pgid": "1704"
+        }
+        assert not runner._saved_members_are_retired([], saved)
+
+        runner._process_identity = lambda _pid: {**saved, "generation": "linux:1705"}
+        assert runner._saved_members_are_retired([], saved)
+
+        def inspection_error(_pid, _field):
+            raise runner.OwnerLeaseError("fixture inspection error")
+
+        runner._process_field = inspection_error
+        assert not runner._saved_members_are_retired([], saved)
+
+        runner._process_field = lambda _pid, _field: "Z"
+        assert runner._saved_members_are_retired([], saved)
+
+        runner._process_field = lambda _pid, _field: ""
+        runner._process_identity = lambda _pid: None
+        runner.os.kill = lambda *_args: (_ for _ in ()).throw(ProcessLookupError())
+        assert runner._saved_members_are_retired([], saved)
+    finally:
+        runner._process_field = original_field
+        runner._process_identity = original_identity
+        runner.os.kill = original_kill
+
+assert_saved_actor_retirement_classifier_fixture()
+
+def assert_emergency_individual_failure_is_sticky():
+    """Individual emergency failures stay failed after actors disappear."""
+    original_group = runner._signal_reserved_group_once
+    original_direct = runner._signal_unreaped_child_once
+    original_lease = runner._signal_lease_holders
+    original_secondary = runner._signal_secondary_holders
+    original_group_scan = runner._owned_pgid_has_live_members
+    original_lease_scan = runner._lease_holders_except_runner
+    original_secondary_scan = runner._secondary_holders_except_runner
+    try:
+        runner._signal_reserved_group_once = lambda *_args, **_kwargs: False
+        def individual_failure(*_args, **_kwargs):
+            raise runner.OwnerLeaseError("fixture individual emergency signal failure")
+
+        runner._signal_unreaped_child_once = individual_failure
+        runner._signal_lease_holders = individual_failure
+        runner._signal_secondary_holders = individual_failure
+        runner._owned_pgid_has_live_members = lambda _pgid: False
+        runner._lease_holders_except_runner = lambda *_args, **_kwargs: []
+        runner._secondary_holders_except_runner = lambda *_args, **_kwargs: []
+        wait_calls = []
+        coordinator = runner._CleanupCoordinator()
+        fake_process = type("FakeProcess", (), {"pid": 1701})()
+        result = runner._emergency_cleanup_reserved_child(
+            fake_process,
+            0.0,
+            ("/fixture/lease", "1:1"),
+            ("/fixture/log", "1:2"),
+            coordinator=coordinator,
+            reap_callback=lambda: wait_calls.append(1) or 0,
+        )
+        coordinator.finish(result)
+        assert result is False
+        assert coordinator.failure and not coordinator.result
+        assert coordinator.emergency_fallback_failures == {
+            runner.signal.SIGTERM, runner.signal.SIGKILL
+        }
+        assert wait_calls == [1]
+
+        original_emergency = runner._emergency_cleanup_reserved_child
+        try:
+            runner._emergency_cleanup_reserved_child = lambda *_args, **_kwargs: True
+            mechanical = runner._CleanupCoordinator()
+            mechanical.begin("normal")
+            mechanical.sticky_failure = True
+            mechanical_result = runner._emergency_cleanup_reserved_child(fake_process, 0.0, None, None)
+            mechanical.finish(mechanical_result)
+            assert mechanical_result is True
+            assert mechanical.failure and not mechanical.result
+        finally:
+            runner._emergency_cleanup_reserved_child = original_emergency
+    finally:
+        runner._signal_reserved_group_once = original_group
+        runner._signal_unreaped_child_once = original_direct
+        runner._signal_lease_holders = original_lease
+        runner._signal_secondary_holders = original_secondary
+        runner._owned_pgid_has_live_members = original_group_scan
+        runner._lease_holders_except_runner = original_lease_scan
+        runner._secondary_holders_except_runner = original_secondary_scan
+
+assert_emergency_individual_failure_is_sticky()
+
+def assert_sticky_main_orchestration_fixture():
+    """Exercise main -> nested coordinated_cleanup with a mechanical emergency pass."""
+    original_popen = runner.subprocess.Popen
+    original_identity = runner._process_identity
+    original_reserve = runner._reserve_process_identity
+    original_wait_for_exit = runner._wait_for_process_exit
+    original_terminate = runner.terminate_process_group
+    original_emergency = runner._emergency_cleanup_reserved_child
+    original_retired = runner._saved_members_are_retired
+    original_owner_configuration = runner._owner_lease_configuration
+    class MockProcess:
+        pid = 1811
+        args = ["mock-managed-child"]
+        returncode = None
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+        def poll(self):
+            return self.returncode
+
+    process = MockProcess()
+    identity = {
+        "pid": str(process.pid), "start": "mock-start", "ppid": str(os.getpid()),
+        "generation": "linux:1811", "pgid": str(process.pid), "command": "mock-command",
+    }
+    orchestration_log = root / "sticky-main-orchestration.log"
+    def mock_popen(*_args, **_kwargs):
+        return process
+    def mock_identity(pid):
+        return dict(identity) if int(pid) == process.pid else None
+    def mock_timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["mock-managed-child"], 2)
+    try:
+        runner.subprocess.Popen = mock_popen
+        runner._process_identity = mock_identity
+        runner._reserve_process_identity = lambda _pid, _initial: dict(identity)
+        runner._wait_for_process_exit = mock_timeout
+        runner.terminate_process_group = lambda *_args, **_kwargs: False
+        runner._emergency_cleanup_reserved_child = lambda *_args, **_kwargs: True
+        runner._saved_members_are_retired = lambda *_args, **_kwargs: True
+        runner._owner_lease_configuration = lambda: None
+        status = runner.main([
+            "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+            "--log", str(orchestration_log), "--", sys.executable, "-c", "pass",
+        ])
+        coordinator = coordinators[-1]
+        log_text = orchestration_log.read_text(encoding="utf-8")
+        assert status == 125
+        assert coordinator.invocation_count == 2
+        assert coordinator.emergency_invocations == 1
+        assert coordinator.completed and coordinator.failure and not coordinator.result
+        assert process.returncode == 0
+        assert "cleanup coordinator failed" in log_text
+        assert "timeout after" not in log_text
+        assert "cleaned surviving owned process" not in log_text
+    finally:
+        runner.subprocess.Popen = original_popen
+        runner._process_identity = original_identity
+        runner._reserve_process_identity = original_reserve
+        runner._wait_for_process_exit = original_wait_for_exit
+        runner.terminate_process_group = original_terminate
+        runner._emergency_cleanup_reserved_child = original_emergency
+        runner._saved_members_are_retired = original_retired
+        runner._owner_lease_configuration = original_owner_configuration
+
+assert_sticky_main_orchestration_fixture()
+
+live_pid = root / "live.pid"
+live_code = f"import pathlib, os, time; pathlib.Path({str(live_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
+phase_generation_tools = (
+    f"import importlib.util\n"
+    f"_generation_spec=importlib.util.spec_from_file_location('phase_runner_generation', {str(runner_path)!r})\n"
+    "_generation_runner=importlib.util.module_from_spec(_generation_spec)\n"
+    "sys.modules[_generation_spec.name]=_generation_runner\n"
+    "_generation_spec.loader.exec_module(_generation_runner)\n"
+    "def precise_generation_for_pid(pid):\n"
+    "    return _generation_runner._precise_generation_token(int(pid))\n"
+)
+phase_identity_tools = phase_generation_tools + r'''
+import json
+import os
+import pathlib
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+RECORD_LIMIT = 8192
+ROOT_ANCHORS = {}
+
+def _root_signature(value):
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_uid,
+        value.st_mode & 0o777,
+    )
+
+def _open_root_dir(root_dir):
+    root_dir = pathlib.Path(root_dir)
+    path_stat = os.lstat(root_dir)
+    path_signature = _root_signature(path_stat)
+    if not stat.S_ISDIR(path_stat.st_mode) or path_stat.st_uid != os.getuid() or (path_stat.st_mode & 0o777) != 0o700:
+        raise RuntimeError("identity root is not a private directory")
+    key = str(root_dir)
+    expected = ROOT_ANCHORS.setdefault(key, path_signature)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(root_dir, flags)
+    try:
+        fd_stat = os.fstat(descriptor)
+        if _root_signature(fd_stat) != expected or path_signature != expected:
+            raise RuntimeError("identity root was renamed or replaced")
+        return descriptor, expected
+    except Exception:
+        os.close(descriptor)
+        raise
+
+def _ps_field(pid, field):
+    value = subprocess.check_output(
+        ["ps", "-o", f"{field}=", "-p", str(pid)], text=True
+    ).strip()
+    if not value:
+        raise RuntimeError(f"ps field {field} was empty for pid {pid}")
+    return value
+
+def _identity_sample(pid):
+    pid = int(pid)
+    sample = {
+        "pid": pid,
+        "start": _ps_field(pid, "lstart"),
+        "ppid": int(_ps_field(pid, "ppid")),
+        "pgid": int(_ps_field(pid, "pgid")),
+        "sid": int(_ps_field(pid, "sid")),
+        "state": _ps_field(pid, "stat"),
+        "command": _ps_field(pid, "command"),
+        "process_generation": precise_generation_for_pid(pid),
+    }
+    if (
+        sample["pid"] <= 0
+        or sample["ppid"] <= 0
+        or sample["pgid"] <= 0
+        or sample["sid"] <= 0
+        or not sample["start"]
+        or not sample["command"]
+        or not sample["state"]
+        or sample["state"].startswith("Z")
+    ):
+        raise RuntimeError("process identity sample was incomplete or non-live")
+    return sample
+
+def identity_for_pid(pid, role, generation):
+    previous = None
+    for _attempt in range(2):
+        current = _identity_sample(pid)
+        if previous == current:
+            return {**current, "role": role, "generation": generation}
+        previous = current
+        time.sleep(0.01)
+    raise RuntimeError("process identity did not stabilize")
+
+def _record_signature(value):
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_uid,
+        value.st_nlink,
+        value.st_size,
+    )
+
+def write_identity(path, payload, root_dir):
+    path = pathlib.Path(path)
+    root_dir = pathlib.Path(root_dir)
+    if path.parent != root_dir:
+        raise RuntimeError("identity record parent is not the exact private root")
+    encoded = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    if len(encoded) > RECORD_LIMIT:
+        raise ValueError("identity record exceeds bounded size")
+    root_fd, root_anchor = _open_root_dir(root_dir)
+    temporary = path.with_name(
+        f".{path.name}.{payload['pid']}.{payload['generation']}.tmp"
+    )
+    descriptor = -1
+    try:
+        parent_before = _root_signature(os.fstat(root_fd))
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(temporary.name, flags, 0o600, dir_fd=root_fd)
+        os.fchmod(descriptor, 0o600)
+        written = 0
+        while written < len(encoded):
+            written += os.write(descriptor, encoded[written:])
+        os.fsync(descriptor)
+        temporary_stat = os.stat(temporary.name, dir_fd=root_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(temporary_stat.st_mode)
+            or temporary_stat.st_uid != os.getuid()
+            or (temporary_stat.st_mode & 0o777) != 0o600
+            or temporary_stat.st_nlink != 1
+        ):
+            raise RuntimeError("temporary identity record is unsafe")
+        try:
+            os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(path)
+        os.close(descriptor)
+        descriptor = -1
+        # link() publishes without replacing a pre-existing final path.
+        os.link(
+            temporary.name,
+            path.name,
+            src_dir_fd=root_fd,
+            dst_dir_fd=root_fd,
+            follow_symlinks=False,
+        )
+        os.unlink(temporary.name, dir_fd=root_fd)
+        os.fsync(root_fd)
+        if _root_signature(os.fstat(root_fd)) != parent_before or parent_before != root_anchor:
+            raise RuntimeError("identity root changed during publish")
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary.name, dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
+        os.close(root_fd)
+
+def read_identity(path, expected_role, expected_generation, root_dir):
+    path = pathlib.Path(path)
+    root_dir = pathlib.Path(root_dir)
+    if path.parent != root_dir:
+        return None
+    root_fd = None
+    descriptor = None
+    record = None
+    try:
+        root_fd, root_anchor = _open_root_dir(root_dir)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path.name, flags, dir_fd=root_fd)
+        before = os.fstat(descriptor)
+        path_before = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.getuid()
+            or (before.st_mode & 0o777) != 0o600
+            or before.st_nlink != 1
+            or before.st_size > RECORD_LIMIT
+            or _record_signature(before) != _record_signature(path_before)
+        ):
+            return None
+        chunks = []
+        size = 0
+        while True:
+            chunk = os.read(descriptor, min(4096, RECORD_LIMIT + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > RECORD_LIMIT or size > before.st_size:
+                return None
+        if size != before.st_size:
+            return None
+        after = os.fstat(descriptor)
+        path_after = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+        root_after = os.fstat(root_fd)
+        if (
+            _record_signature(before) != _record_signature(after)
+            or _record_signature(after) != _record_signature(path_after)
+            or _root_signature(root_after) != root_anchor
+        ):
+            return None
+        record = json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError):
+        return None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if root_fd is not None:
+            os.close(root_fd)
+    if not isinstance(record, dict):
+        return None
+    if record.get("role") != expected_role or record.get("generation") != expected_generation:
+        return None
+    required = ("pid", "start", "ppid", "pgid", "sid", "state", "command", "process_generation", "role", "generation")
+    if any(not record.get(field) for field in required):
+        return None
+    try:
+        if any(int(record[field]) <= 0 for field in ("pid", "ppid", "pgid", "sid")):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return record
+'''
+phase_holder_code = (
+    f"{phase_identity_tools}\n"
+    "control_fd=int(sys.argv[1]); record_path=pathlib.Path(sys.argv[2]); "
+    "role=sys.argv[3]; generation=sys.argv[4]; root_dir=pathlib.Path(sys.argv[5]); "
+    "cooperative_exit=pathlib.Path(sys.argv[7]); "
+    "ROOT_ANCHORS[str(root_dir)]=tuple(int(item) for item in sys.argv[6].split(':'))\n"
+    "token=os.read(control_fd, 1); os.close(control_fd)\n"
+    "if token != b'G':\n"
+    "    sys.exit(125)\n"
+    "record=read_identity(record_path, role, generation, root_dir)\n"
+    "current=identity_for_pid(os.getpid(), role, generation)\n"
+    "if record != current:\n"
+    "    sys.exit(125)\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "while not cooperative_exit.exists():\n"
+    "    time.sleep(0.01)"
+)
+phase_saved_child_code = (
+    "import pathlib, signal, sys, time; "
+    "cooperative_exit=pathlib.Path(sys.argv[1]); "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "while not cooperative_exit.exists(): time.sleep(0.01)"
+)
+phase_saved_child_escape_code = (
+    f"{phase_generation_tools}\n"
+    f"import json, os, pathlib, signal, subprocess, sys, time\n"
+    f"release=pathlib.Path({str(phase_escape_release)!r}); moved=pathlib.Path({str(phase_escape_moved_record)!r}); cooperative_exit=pathlib.Path(sys.argv[1]); generation=sys.argv[2]\n"
+    "while not release.exists():\n"
+    "    time.sleep(0.01)\n"
+    "os.setsid()\n"
+    "def field(name):\n"
+    "    return subprocess.check_output(['ps', '-o', name + '=', '-p', str(os.getpid())], text=True).strip()\n"
+    "payload=json.dumps({'pid': str(os.getpid()), 'start': field('lstart'), 'process_generation': precise_generation_for_pid(os.getpid()), 'ppid': field('ppid'), 'pgid': field('pgid'), 'sid': field('sid'), 'state': field('stat'), 'command': field('command'), 'role': 'saved-only', 'generation': generation}, sort_keys=True).encode('utf-8') + b'\\n'\n"
+    "moved_fd=os.open(moved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)\n"
+    "try:\n"
+    "    os.write(moved_fd, payload); os.fsync(moved_fd)\n"
+    "finally:\n"
+    "    os.close(moved_fd)\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "while not cooperative_exit.exists():\n"
+    "    time.sleep(0.01)"
+)
+phase_direct_code = (
+    f"{phase_identity_tools}\n"
+    f"generation=sys.argv[1]; root_dir=pathlib.Path({str(root)!r}); "
+    f"direct_path=pathlib.Path({str(phase_direct_pid)!r}); "
+    f"lease_path_local=pathlib.Path({str(phase_lease_pid)!r}); "
+    f"stdio_path_local=pathlib.Path({str(phase_stdio_pid)!r}); "
+    f"saved_path=pathlib.Path({str(phase_saved_record)!r}); "
+    f"cooperative_exit_local=pathlib.Path({str(phase_cooperative_exit)!r}); "
+    f"holder_code={phase_holder_code!r}; "
+    f"saved_code={phase_saved_child_code!r}; "
+    f"ROOT_ANCHORS[str(root_dir)]={phase_root_anchor!r}; "
+    f"root_anchor_text=':'.join(str(item) for item in {phase_root_anchor!r}); "
+    "direct_first=identity_for_pid(os.getpid(), 'direct-managed', generation); "
+    "direct_second=identity_for_pid(os.getpid(), 'direct-managed', generation)\n"
+    "if direct_first != direct_second:\n"
+    "    sys.exit(125)\n"
+    "write_identity(direct_path, direct_first, root_dir)\n"
+    "saved_child=subprocess.Popen([sys.executable, '-c', saved_code, str(cooperative_exit_local), generation], close_fds=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=False)\n"
+    "saved_identity=identity_for_pid(saved_child.pid, 'saved-only', generation)\n"
+    "write_identity(saved_path, saved_identity, root_dir)\n"
+    "def spawn_holder(record_path, role, keep_fd9, inherit_stdio):\n"
+    "    read_fd, write_fd = os.pipe()\n"
+    "    pass_fds = (read_fd, 9) if keep_fd9 else (read_fd,)\n"
+    "    child = subprocess.Popen([sys.executable, '-c', holder_code, str(read_fd), str(record_path), role, generation, str(root_dir), root_anchor_text, str(cooperative_exit_local)], pass_fds=pass_fds, stdout=None if inherit_stdio else subprocess.DEVNULL, stderr=None if inherit_stdio else subprocess.DEVNULL, start_new_session=True)\n"
+    "    os.close(read_fd)\n"
+    "    stable = None\n"
+    "    deadline = time.monotonic() + 2.0\n"
+    "    while time.monotonic() < deadline:\n"
+    "        try:\n"
+    "            first = identity_for_pid(child.pid, role, generation)\n"
+    "            second = identity_for_pid(child.pid, role, generation)\n"
+    "            state = subprocess.check_output(['ps', '-o', 'stat=', '-p', str(child.pid)], text=True).strip()\n"
+    "        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):\n"
+    "            first = second = None; state = ''\n"
+    "        if first is not None and first == second and first['ppid'] == os.getpid() and state and not state.startswith('Z'):\n"
+    "            stable = first\n"
+    "            break\n"
+    "        time.sleep(0.01)\n"
+    "    if stable is None:\n"
+    "        os.close(write_fd)\n"
+    "        try:\n"
+    "            child.wait(timeout=2.0)\n"
+    "        except (OSError, subprocess.TimeoutExpired):\n"
+    "            pass\n"
+    "        return None\n"
+    "    try:\n"
+    "        write_identity(record_path, stable, root_dir)\n"
+    "        if read_identity(record_path, role, generation, root_dir) != stable:\n"
+    "            raise RuntimeError('published holder identity did not round-trip')\n"
+    "        os.write(write_fd, b'G')\n"
+    "    except (OSError, RuntimeError, ValueError):\n"
+    "        os.close(write_fd)\n"
+    "        try:\n"
+    "            child.wait(timeout=2.0)\n"
+    "        except (OSError, subprocess.TimeoutExpired):\n"
+    "            pass\n"
+    "        return None\n"
+    "    os.close(write_fd)\n"
+    "    return child\n"
+    "lease_child=spawn_holder(lease_path_local, 'lease-only', True, False)\n"
+    "stdio_child=spawn_holder(stdio_path_local, 'stdio-only', False, True)\n"
+    "if lease_child is None or stdio_child is None:\n"
+    "    sys.exit(125)\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "while not cooperative_exit_local.exists():\n"
+    "    time.sleep(0.01)"
+)
+phase_live_pgid_escape_code = phase_direct_code.replace(
+    f"saved_code={phase_saved_child_code!r}",
+    f"saved_code={phase_saved_child_escape_code!r}",
+)
+
+phase_exec_release = root / "phase-exec.release"
+phase_exec_transition_code = (
+    f"import os, pathlib, sys, time\n"
+    f"release=pathlib.Path({str(phase_exec_release)!r})\n"
+    "while not release.exists():\n"
+    "    time.sleep(0.01)\n"
+    f"os.execv(sys.executable, [sys.executable, '-c', {phase_direct_code!r}, sys.argv[1]])\n"
+)
+
+def reserve_phase_pgid_escape_identity(process_id, _initial):
+    """Reserve the direct group before the saved actor performs its release."""
+    global phase_escape_initial_observation
+    identity = phase_ready_identity(process_id)
+    saved = phase_read_identity_record(phase_saved_record, "saved-only")
+    if identity is None or saved is None:
+        raise AssertionError("PGID escape actor was not ready before reservation")
+    if saved["pgid"] != identity["pgid"]:
+        raise AssertionError("saved-only actor was not initially in the direct group")
+    phase_escape_initial_observation = dict(saved)
+    return identity
+
+def reserve_phase_exec_identity(process_id, initial_identity):
+    if initial_identity is None:
+        raise AssertionError("exec transition did not expose an initial identity")
+    phase_exec_release.write_text("go\n", encoding="utf-8")
+    identity = phase_ready_identity(process_id)
+    if identity is None:
+        raise AssertionError("exec transition identity disappeared")
+    return identity
+
+def install_phase_signal_trace(killpg_error=None):
+    global phase_trace_target_checker, phase_trace_pidfd_restore
+    events = []
+    original_kill = runner.os.kill
+    original_killpg = runner.os.killpg
+    original_saved_generation_matches = runner._saved_generation_matches
+    original_pidfd_generation_matches = getattr(runner, "_pidfd_generation_matches", None)
+    original_identity = runner._process_identity
+    def target_entries():
+        actors = phase_saved_actor_entries()
+        if set(actors) == set(phase_actor_roles):
+            entries = {
+                int(actor["pid"]): (role, str(actor["start"]))
+                for role, actor in actors.items()
+            }
+            saved_record = phase_read_identity_record(phase_saved_record, "saved-only")
+            if saved_record is not None:
+                entries[int(saved_record["pid"])] = ("saved-only", str(saved_record["start"]))
+            return entries
+        return {
+            int(entry["pid"]): (entry["role"], str(entry["start"]))
+            for entry in phase_cleanup_registry
+            if entry.get("generation") == phase_generation
+            and entry.get("role") in phase_actor_roles
+            and entry.get("start")
+        }
+    def target_pids():
+        return set(target_entries())
+    def traced_kill(pid, signum):
+        actor = target_entries().get(pid)
+        if actor is not None:
+            role, _expected_start = actor
+            try:
+                current = runner._process_identity(pid)
+                actual_start = current["start"] if current is not None else runner._process_field(pid, "lstart")
+                actual_generation = current["generation"] if current is not None else ""
+            except (runner.OwnerLeaseError, OSError, ValueError):
+                actual_start = ""
+                actual_generation = ""
+            events.append(("pid", role, pid, actual_start, signum, actual_generation))
+        return original_kill(pid, signum)
+    def traced_killpg(pgid, signum):
+        events.append(("pgid", pgid, signum, ""))
+        if killpg_error is not None:
+            raise killpg_error("fixture killpg failure")
+        return original_killpg(pgid, signum)
+
+    def pidfd_role(pid):
+        return target_entries().get(int(pid), ("unknown", ""))[0]
+
+    phase_trace_target_checker = target_pids
+    runner.os.kill = traced_kill
+    runner.os.killpg = traced_killpg
+    pid_by_fd = {}
+    fd_by_pid = {}
+    sent_fds = set()
+    if (
+        sys.platform.startswith("linux")
+        and hasattr(runner.os, "pidfd_open")
+        and hasattr(runner.signal, "pidfd_send_signal")
+    ):
+        original_pidfd_open = runner.os.pidfd_open
+        original_pidfd_send = runner.signal.pidfd_send_signal
+        original_close = runner.os.close
+        next_fd = [2_000_000]
+        def traced_pidfd_open(pid, _flags):
+            next_fd[0] += 1
+            fd = next_fd[0]
+            pid_by_fd[fd] = int(pid)
+            fd_by_pid[int(pid)] = fd
+            events.append(("pidfd-open", pidfd_role(pid), int(pid), fd))
+            return next_fd[0]
+
+        def traced_saved_generation_matches(pid, expected):
+            result = original_saved_generation_matches(pid, expected)
+            fd = fd_by_pid.get(int(pid))
+            if fd is not None and fd not in sent_fds:
+                current = original_identity(int(pid))
+                actual_generation = "" if current is None else str(current.get("generation", ""))
+                events.append(("pidfd-generation", pidfd_role(pid), int(pid), fd, actual_generation))
+            return result
+
+        def traced_pidfd_generation_matches(pid, expected):
+            if original_pidfd_generation_matches is None:
+                raise runner.OwnerLeaseError("pidfd generation helper was unavailable")
+            result = original_pidfd_generation_matches(pid, expected)
+            fd = fd_by_pid.get(int(pid))
+            if fd is not None and fd not in sent_fds:
+                current = original_identity(int(pid))
+                actual_generation = "" if current is None else str(current.get("generation", ""))
+                events.append(("pidfd-generation", pidfd_role(pid), int(pid), fd, actual_generation))
+            return result
+
+        def traced_pidfd_send(fd, signum):
+            pid = pid_by_fd[int(fd)]
+            current = original_identity(pid)
+            actual_start = "" if current is None else str(current.get("start", ""))
+            actual_generation = "" if current is None else str(current.get("generation", ""))
+            events.append(("pidfd", pidfd_role(pid), pid, actual_start, signum, actual_generation, int(fd)))
+            sent_fds.add(int(fd))
+            # Keep pidfd delivery as its own trace event.  It must not be
+            # folded into traced_kill, which represents raw PID delivery.
+            return original_kill(pid, signum)
+        def traced_close(fd):
+            if int(fd) in pid_by_fd:
+                pid = pid_by_fd.pop(int(fd), None)
+                if pid is not None and fd_by_pid.get(pid) == int(fd):
+                    fd_by_pid.pop(pid, None)
+                return None
+            return original_close(fd)
+        runner.os.pidfd_open = traced_pidfd_open
+        runner.signal.pidfd_send_signal = traced_pidfd_send
+        runner.os.close = traced_close
+        runner._saved_generation_matches = traced_saved_generation_matches
+        runner._pidfd_generation_matches = traced_pidfd_generation_matches
+        phase_trace_pidfd_restore = (
+            original_pidfd_open,
+            original_pidfd_send,
+            original_close,
+            original_saved_generation_matches,
+            original_pidfd_generation_matches,
+            original_identity,
+        )
+    return events, original_kill, original_killpg
+
+def restore_phase_signal_trace():
+    global phase_trace_pidfd_restore
+    if phase_trace_pidfd_restore is None:
+        return
+    (
+        original_pidfd_open,
+        original_pidfd_send,
+        original_close,
+        original_saved_generation_matches,
+        original_pidfd_generation_matches,
+        original_identity,
+    ) = phase_trace_pidfd_restore
+    runner.os.pidfd_open = original_pidfd_open
+    runner.signal.pidfd_send_signal = original_pidfd_send
+    runner.os.close = original_close
+    runner._saved_generation_matches = original_saved_generation_matches
+    if original_pidfd_generation_matches is not None:
+        runner._pidfd_generation_matches = original_pidfd_generation_matches
+    runner._process_identity = original_identity
+    phase_trace_pidfd_restore = None
+
+def phase_case_with_trace(label, code, expected_status, reserve, killpg_error=None,
+                          scan_error=False, transient_term_scan=False,
+                          getpgid_error=None, expected_wait_count=1,
+                          expected_completed=True, expected_result=True,
+                          expected_empty_ledgers=None,
+                          expected_invocation_count=1,
+                          expected_emergency_invocations=0,
+                          release_after_group_observation=False):
+    events, original_kill, original_killpg = install_phase_signal_trace(killpg_error)
+    original_getpgid = runner.os.getpgid
+    if getpgid_error is not None:
+        def failing_getpgid(process_id):
+            if phase_ready_complete and process_id == phase_actor_values()[0]:
+                raise getpgid_error("fixture getpgid failure")
+            return original_getpgid(process_id)
+        runner.os.getpgid = failing_getpgid
+    try:
+        status = phase_case_run(
+            label,
+            code,
+            expected_status,
+            reserve,
+            scan_error=scan_error,
+            transient_term_scan=transient_term_scan,
+            expected_wait_count=expected_wait_count,
+            expected_completed=expected_completed,
+            expected_result=expected_result,
+            expected_empty_ledgers=expected_empty_ledgers,
+            phase_case_override=True,
+            expected_invocation_count=expected_invocation_count,
+            expected_emergency_invocations=expected_emergency_invocations,
+            release_after_group_observation=release_after_group_observation,
+        )
+    finally:
+        runner.os.getpgid = original_getpgid
+        runner.os.kill = original_kill
+        runner.os.killpg = original_killpg
+        restore_phase_signal_trace()
+    return status, events
+
+def run_live_pid_reuse_focus():
+    """Use a live child while simulating a different PID generation."""
+    child = phase_original_popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    saved = None
+    original_identity = runner._process_identity
+    original_kill = runner.os.kill
+    events = []
+    try:
+        saved = runner._process_identity(child.pid)
+        assert saved is not None
+        def reused_identity(pid):
+            current = original_identity(pid)
+            if int(pid) == child.pid and current is not None:
+                generation_parts = str(saved["generation"]).split(":")
+                if saved["generation"].startswith("linux:"):
+                    replacement_generation = f"linux:{int(generation_parts[1]) + 1}"
+                elif saved["generation"].startswith("darwin:"):
+                    replacement_generation = (
+                        f"darwin:{int(generation_parts[1]) + 1}:{generation_parts[2]}"
+                    )
+                else:
+                    raise AssertionError("saved generation token was not platform precise")
+                return {**current, "generation": replacement_generation}
+            return current
+
+        def traced_kill(pid, signum):
+            events.append((int(pid), signum))
+            return original_kill(pid, signum)
+
+        runner._process_identity = reused_identity
+        runner.os.kill = traced_kill
+        coordinator = runner._CleanupCoordinator()
+        try:
+            result = runner._signal_saved_process(
+                saved,
+                runner.signal.SIGTERM,
+                coordinator.phase_direct_ledger(runner.signal.SIGTERM),
+            )
+        except runner.OwnerLeaseError:
+            result = None
+        assert result is None or result is False
+        assert events == []
+        assert child.poll() is None
+    finally:
+        runner._process_identity = original_identity
+        runner.os.kill = original_kill
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=2)
+    assert child.returncode is not None
+
+def run_live_pgid_escape_focus():
+    """A saved in-group actor releases itself to a new session before fallback."""
+    individual_signal_supported = (
+        sys.platform.startswith("linux")
+        and hasattr(runner.os, "pidfd_open")
+        and hasattr(runner.signal, "pidfd_send_signal")
+    )
+    if not individual_signal_supported:
+        # Darwin has no stable per-PID kernel handle in this contract.  The
+        # production path must fail closed (no unsafe individual signal); the
+        # actors leave through the fixture-only cooperative gate in
+        # phase_case_run's finally block.
+        status, events = phase_case_with_trace(
+            "live-pgid-escape-darwin-fail-closed",
+            phase_live_pgid_escape_code,
+            125,
+            reserve_phase_pgid_escape_identity,
+            killpg_error=OSError,
+            expected_wait_count=0,
+            expected_result=False,
+            expected_empty_ledgers=False,
+            expected_invocation_count=2,
+            expected_emergency_invocations=1,
+            release_after_group_observation=True,
+        )
+        assert status == 125
+        assert phase_cooperative_exit.exists()
+        assert not [event for event in events if event[0] in ("pid", "pidfd")]
+        assert coordinators[-1].failure and not coordinators[-1].result
+        assert not coordinators[-1].term_direct_ledger
+        assert not coordinators[-1].kill_direct_ledger
+        assert not coordinators[-1].term_process_ledger
+        assert not coordinators[-1].kill_process_ledger
+        phase_cooperative_exit.unlink()
+        return
+    status, events = phase_case_with_trace(
+        "live-pgid-escape",
+        phase_live_pgid_escape_code,
+        124,
+        reserve_phase_pgid_escape_identity,
+        killpg_error=OSError,
+        expected_empty_ledgers=False,
+        release_after_group_observation=True,
+    )
+    assert status == 124
+    actors = phase_signal_actor_entries()
+    assert phase_escape_initial_observation is not None
+    assert phase_escape_initial_observation["pgid"] == actors["direct-managed"]["pgid"]
+    initial_record = phase_read_identity_record(phase_escape_initial_record, "saved-only")
+    assert initial_record is not None
+    assert initial_record["pid"] == phase_escape_initial_observation["pid"]
+    assert initial_record["start"] == phase_escape_initial_observation["start"]
+    moved = phase_read_identity_record(phase_escape_moved_record, "saved-only")
+    assert moved is not None
+    assert moved["pid"] == phase_escape_initial_observation["pid"]
+    assert moved["start"] == phase_escape_initial_observation["start"]
+    assert moved["pgid"] != phase_escape_initial_observation["pgid"]
+    assert phase_escape_release.exists()
+    assert phase_release_observed
+    for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+        assert_phase_actor_signals(events, phase_signum, phase_actor_roles + ("saved-only",))
+    assert_phase_group_failure(
+        events,
+        coordinators[-1],
+        int(actors["direct-managed"]["pgid"]),
+        True,
+        include_saved=True,
+    )
+
+run_live_pid_reuse_focus()
+
+def assert_pidfd_signal_trace(events, signum, roles):
+    """Require open -> generation check -> same-fd send for each pidfd signal."""
+    for event_index, event in enumerate(events):
+        if event[0] != "pidfd" or event[4] != signum or event[1] not in roles:
+            continue
+        role, pid, actual_generation, fd = (
+            event[1], int(event[2]), str(event[5]), int(event[6])
+        )
+        opens = [
+            candidate for candidate in events[:event_index]
+            if candidate[0] == "pidfd-open"
+            and candidate[1] == role
+            and int(candidate[2]) == pid
+            and int(candidate[3]) == fd
+        ]
+        checks = [
+            candidate for candidate in events[:event_index]
+            if candidate[0] == "pidfd-generation"
+            and candidate[1] == role
+            and int(candidate[2]) == pid
+            and int(candidate[3]) == fd
+            and str(candidate[4]) == actual_generation
+        ]
+        assert opens and checks, (event, events)
+        assert not any(
+            candidate[0] == "pid"
+            and int(candidate[2]) == pid
+            and candidate[4] == signum
+            for candidate in events
+        ), (event, events)
+
+def assert_phase_actor_signals(events, signum, roles=None):
+    roles = tuple(roles or phase_actor_roles)
+    actors = phase_signal_actor_entries()
+    expected = {
+        (role, int(actor["pid"]), str(actor["start"]))
+        for role, actor in actors.items()
+        if role in roles
+    }
+    expected_generations = {
+        (role, int(actor["pid"]), str(actor["process_generation"]))
+        for role, actor in actors.items()
+        if role in roles
+    }
+    actual_events = [
+        event for event in events
+        if event[0] in ("pid", "pidfd") and event[4] == signum and event[1] in roles
+    ]
+    actual = {(event[1], event[2], event[3]) for event in actual_events}
+    actual_generations = {
+        (event[1], event[2], event[5])
+        for event in actual_events
+        if len(event) >= 6
+    }
+    assert len(actual_events) == len(expected), (signum, events)
+    assert actual == expected, (signum, events)
+    assert actual_generations == expected_generations, (signum, events)
+    assert all(actual_events.count(event) == 1 for event in actual_events), (signum, events)
+    assert_pidfd_signal_trace(events, signum, roles)
+
+def assert_phase_group_failure(events, coordinator, expected_pgid, group_event_expected, include_saved=False):
+    for signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+        group_events = [
+            event for event in events
+            if event[0] == "pgid" and event[1] == expected_pgid and event[2] == signum
+        ]
+        assert len(group_events) == (1 if group_event_expected else 0), (signum, events)
+        assert coordinator.group_unverified.get(signum, set()) == {expected_pgid}
+        assert not coordinator.group_covered.get(signum, set())
+    actors = phase_signal_actor_entries()
+    expected_direct = {
+        (int(actors["direct-managed"]["pid"]), str(actors["direct-managed"]["process_generation"]))
+    }
+    expected_holders = {
+        (int(actors[role]["pid"]), str(actors[role]["process_generation"]))
+        for role in ("lease-only", "stdio-only")
+    }
+    if include_saved:
+        expected_holders.add(
+            (int(actors["saved-only"]["pid"]), str(actors["saved-only"]["process_generation"]))
+        )
+    assert coordinator.term_direct_ledger == expected_direct
+    assert coordinator.kill_direct_ledger == expected_direct
+    assert coordinator.term_process_ledger == expected_holders
+    assert coordinator.kill_process_ledger == expected_holders
+
+run_live_pgid_escape_focus()
+
+phase_status, phase_events = phase_case_with_trace(
+    "phase-group-scan-failure",
+    phase_direct_code,
+    125,
+    reserve_phase_when_ready,
+    scan_error=True,
+    expected_wait_count=0,
+    expected_result=False,
+    expected_empty_ledgers=False,
+    expected_emergency_invocations=1,
+)
+assert not [event for event in phase_events if event[0] == "pgid"]
+for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+    assert_phase_actor_signals(phase_events, phase_signum)
+assert_phase_group_failure(
+    phase_events,
+    coordinators[-1],
+    int(phase_saved_actor_entries()["direct-managed"]["pgid"]),
+    False,
+)
+
+phase_status, phase_events = phase_case_with_trace(
+    "phase-group-scan-success", phase_direct_code, 125, reserve_phase_when_ready,
+    expected_empty_ledgers=False,
+    expected_emergency_invocations=1,
+)
+for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+    assert len([event for event in phase_events if event[0] == "pgid" and event[2] == phase_signum]) == 1
+    actors = phase_signal_actor_entries()
+    direct_actor = (
+        "direct-managed",
+        int(actors["direct-managed"]["pid"]),
+        str(actors["direct-managed"]["start"]),
+    )
+    saved_actor = (
+        "saved-only",
+        int(actors["saved-only"]["pid"]),
+        str(actors["saved-only"]["start"]),
+    )
+    lease_actor = (
+        "lease-only",
+        int(actors["lease-only"]["pid"]),
+        str(actors["lease-only"]["start"]),
+    )
+    stdio_actor = (
+        "stdio-only",
+        int(actors["stdio-only"]["pid"]),
+        str(actors["stdio-only"]["start"]),
+    )
+    actor_signals = [
+        (event[1], event[2], event[3])
+        for event in phase_events
+        if event[0] in ("pid", "pidfd") and event[4] == phase_signum
+    ]
+    assert direct_actor not in actor_signals, (phase_signum, phase_events)
+    assert saved_actor not in actor_signals, (phase_signum, phase_events)
+    assert actor_signals.count(lease_actor) == 1, (phase_signum, phase_events)
+    assert actor_signals.count(stdio_actor) == 1, (phase_signum, phase_events)
+    assert coordinators[-1].group_covered.get(phase_signum) == {
+        (direct_actor[1], str(actors["direct-managed"]["process_generation"])),
+        (saved_actor[1], str(actors["saved-only"]["process_generation"])),
+    }, (phase_signum, phase_events)
+
+for error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):
+    phase_status, phase_events = phase_case_with_trace(
+        f"normal-killpg-{label}",
+        phase_direct_code,
+        124,
+        reserve_phase_identity,
+        killpg_error=error_type,
+        expected_empty_ledgers=False,
+    )
+    for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+        assert_phase_actor_signals(phase_events, phase_signum, phase_actor_roles + ("saved-only",))
+    assert_phase_group_failure(
+        phase_events,
+        coordinators[-1],
+        int(phase_saved_actor_entries()["direct-managed"]["pgid"]),
+        True,
+        include_saved=True,
+    )
+
+phase_status, phase_events = phase_case_with_trace(
+    "normal-exec-transition-group-failure",
+    phase_exec_transition_code,
+    125,
+    reserve_phase_exec_identity,
+    scan_error=True,
+    expected_wait_count=0,
+    expected_result=False,
+    expected_empty_ledgers=False,
+    expected_invocation_count=2,
+    expected_emergency_invocations=1,
+)
+assert phase_exec_release.exists()
+assert coordinators[-1].failure
+assert not coordinators[-1].result
+assert coordinators[-1].last_cleanup_result is False
+for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+    assert_phase_actor_signals(
+        phase_events, phase_signum, phase_actor_roles
+    )
+assert_phase_group_failure(
+    phase_events,
+    coordinators[-1],
+    int(phase_saved_actor_entries()["direct-managed"]["pgid"]),
+    False,
+    include_saved=False,
+)
+
+for error_type, label in ((PermissionError, "permission"), (OSError, "oserror")):
+    phase_status, phase_events = phase_case_with_trace(
+        f"emergency-getpgid-{label}",
+        phase_direct_code,
+        125,
+        reserve_phase_when_ready,
+        getpgid_error=error_type,
+        expected_wait_count=0,
+        expected_result=False,
+        expected_empty_ledgers=False,
+        expected_emergency_invocations=1,
+    )
+    for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+        assert_phase_actor_signals(phase_events, phase_signum)
+    assert_phase_group_failure(
+        phase_events,
+        coordinators[-1],
+        int(phase_saved_actor_entries()["direct-managed"]["pid"]),
+        False,
+    )
+
+failure_events, failure_original_kill, failure_original_killpg = install_phase_signal_trace()
+original_owned_pgid_scan = runner._owned_pgid_has_live_members
+def persistent_final_scan_failure(_group):
+    raise runner.OwnerLeaseError("fixture persistent final scan failure")
+for ready_path in (phase_direct_pid, phase_lease_pid, phase_stdio_pid, phase_saved_record, phase_ready_ack):
+    try:
+        ready_path.unlink()
+    except FileNotFoundError:
+        pass
+phase_ready_log_path = root / "persistent-final-scan-failure.log"
+phase_ready_complete = False
+phase_generation = f"persistent-final-scan-failure-{secrets.token_hex(8)}"
+phase_authoritative_tuples = {}
+phase_spawn_intent = {"generation": phase_generation, "roles": phase_spawn_roles}
+runner._reserve_process_identity = reserve_persistent_final_scan
+runner._process_group_members = original_group_members
+runner._owned_pgid_has_live_members = persistent_final_scan_failure
+previous_popen = runner.subprocess.Popen
+runner.subprocess.Popen = phase_capture_popen
+failure_cleanup_error = None
+try:
+    failure_status = runner.main([
+        "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+        "--log", str(root / "persistent-final-scan-failure.log"), "--",
+        sys.executable, "-c", phase_direct_code, phase_generation,
+    ])
+finally:
+    try:
+        cleanup_phase_registry()
+    except Exception as error:
+        failure_cleanup_error = error
+    runner._reserve_process_identity = original_reserve
+    runner._process_group_members = original_group_members
+    runner._owned_pgid_has_live_members = original_owned_pgid_scan
+    runner.subprocess.Popen = previous_popen
+    runner.os.kill = failure_original_kill
+    runner.os.killpg = failure_original_killpg
+    restore_phase_signal_trace()
+failure_coordinator = coordinators[-1]
+assert failure_cleanup_error is None, failure_cleanup_error
+failure_saved_actors = persistent_authoritative_snapshot
+assert set(failure_saved_actors) == set(phase_spawn_roles)
+failure_observation = {
+    "label": "persistent-final-scan-failure",
+    "status": failure_status,
+    "coordinator": {
+        "completed": failure_coordinator.completed,
+        "result": failure_coordinator.result,
+        "failure": failure_coordinator.failure,
+        "wait_count": failure_coordinator.wait_count,
+        "wait_completed": failure_coordinator.wait_completed,
+        "invocation_count": failure_coordinator.invocation_count,
+        "emergency_invocations": failure_coordinator.emergency_invocations,
+        "term_group_ledger": sorted(failure_coordinator.term_group_ledger),
+        "kill_group_ledger": sorted(failure_coordinator.kill_group_ledger),
+        "term_direct_ledger": sorted(failure_coordinator.term_direct_ledger),
+        "kill_direct_ledger": sorted(failure_coordinator.kill_direct_ledger),
+        "term_process_ledger": sorted(failure_coordinator.term_process_ledger),
+        "kill_process_ledger": sorted(failure_coordinator.kill_process_ledger),
+        "group_covered": {
+            str(signum): sorted(pairs)
+            for signum, pairs in failure_coordinator.group_covered.items()
+        },
+        "group_unverified": {
+            str(signum): sorted(groups)
+            for signum, groups in failure_coordinator.group_unverified.items()
+        },
+    },
+    "log": str(root / "persistent-final-scan-failure.log"),
+}
+(root / "persistent-final-scan-failure.observation.json").write_text(
+    json.dumps(failure_observation, sort_keys=True) + "\n", encoding="utf-8"
+)
+assert failure_status == 125
+assert failure_coordinator.completed and not failure_coordinator.result
+assert failure_coordinator.failure and failure_coordinator.wait_count == 0
+assert failure_coordinator.invocation_count == 1
+assert failure_coordinator.emergency_invocations == 1
+for event in failure_events:
+    assert failure_events.count(event) == 1, (event, failure_events)
+failure_entries = [
+    entry for entry in phase_cleanup_registry
+    if entry.get("generation") == phase_generation
+    and entry["role"] in set(phase_spawn_roles)
+]
+assert {entry["role"] for entry in failure_entries} == set(phase_spawn_roles)
+assert all(entry.get("retired") for entry in failure_entries)
+assert all(phase_saved_tuple_retired(saved) for saved in failure_saved_actors.values())
+direct_failure_entry = next(
+    entry for entry in failure_entries if entry["role"] == "direct-managed"
+)
+assert direct_failure_entry["wait_calls"] <= 1
+failure_actors = phase_signal_actor_entries()
+failure_expected_pgid = int(failure_actors["direct-managed"]["pgid"])
+for phase_signum in (runner.signal.SIGTERM, runner.signal.SIGKILL):
+    group_events = [
+        event for event in failure_events
+        if event[0] == "pgid"
+        and event[1] == failure_expected_pgid
+        and event[2] == phase_signum
+    ]
+    assert len(group_events) == 1, (phase_signum, failure_events)
+    assert failure_coordinator.phase_group_ledger(phase_signum) == {failure_expected_pgid}
+    failure_group_covered = failure_coordinator.group_covered.get(phase_signum, set())
+    assert failure_group_covered == {
+        (int(failure_actors["direct-managed"]["pid"]), str(failure_actors["direct-managed"]["process_generation"])),
+        (int(failure_actors["saved-only"]["pid"]), str(failure_actors["saved-only"]["process_generation"])),
+    }, (phase_signum, failure_events)
+    assert not failure_coordinator.group_unverified.get(phase_signum, set())
+    expected_process_ledger = {
+        (int(failure_actors[role]["pid"]), str(failure_actors[role]["process_generation"]))
+        for role in ("lease-only", "stdio-only")
+    }
+    assert failure_coordinator.phase_direct_ledger(phase_signum) == set()
+    assert failure_coordinator.phase_process_ledger(phase_signum) == expected_process_ledger
+    expected_holder_events = {
+        (role, int(failure_actors[role]["pid"]), str(failure_actors[role]["start"]))
+        for role in ("lease-only", "stdio-only")
+    }
+    actual_holder_events = {
+        (event[1], event[2], event[3])
+        for event in failure_events
+        if event[0] in ("pid", "pidfd") and event[4] == phase_signum
+    }
+    assert actual_holder_events == expected_holder_events, (phase_signum, failure_events)
+    assert all(failure_events.count(event) == 1 for event in failure_events)
+
+def run_phase_registration_guard_case():
+    """Exercise an assertion after readiness with explicit registry teardown."""
+    global phase_generation, phase_ready_complete, phase_ready_log_path, phase_spawn_intent, phase_authoritative_tuples
+    phase_generation = f"phase-registration-guard-{secrets.token_hex(8)}"
+    phase_spawn_intent = {"generation": phase_generation, "roles": phase_spawn_roles}
+    phase_authoritative_tuples = {}
+    phase_ready_complete = False
+    phase_ready_log_path = root / "phase-registration-guard.log"
+    for ready_path in (phase_direct_pid, phase_lease_pid, phase_stdio_pid, phase_saved_record, phase_ready_ack):
+        try:
+            ready_path.unlink()
+        except FileNotFoundError:
+            pass
+    previous_reserve = runner._reserve_process_identity
+    previous_popen = runner.subprocess.Popen
+    previous_group_members = runner._process_group_members
+    events, original_kill, original_killpg = install_phase_signal_trace()
+    cleanup_error = None
+
+    def guard_reserve(process_id, _initial):
+        phase_ready_identity(process_id)
+        phase_lease_record.unlink()
+        raise runner.OwnerLeaseError("fixture registration guard", None)
+
+    runner._reserve_process_identity = guard_reserve
+    runner.subprocess.Popen = phase_capture_popen
+    def guard_group_scan(_group):
+        raise runner.OwnerLeaseError("fixture registration guard group scan")
+    runner._process_group_members = guard_group_scan
+    try:
+        guard_status = runner.main([
+            "run", "--timeout-seconds", "2", "--term-grace-seconds", "0.1",
+            "--log", str(phase_ready_log_path), "--", sys.executable,
+            "-c", phase_direct_code, phase_generation,
+        ])
+    finally:
+        try:
+            cleanup_phase_registry()
+        except Exception as error:
+            cleanup_error = error
+        runner._reserve_process_identity = previous_reserve
+        runner.subprocess.Popen = previous_popen
+        runner._process_group_members = previous_group_members
+        runner.os.kill = original_kill
+        runner.os.killpg = original_killpg
+        restore_phase_signal_trace()
+    assert cleanup_error is None, cleanup_error
+    assert guard_status == 125
+    assert coordinators[-1].invocation_count == 1
+    assert coordinators[-1].emergency_invocations == 1
+    guard_entries = [
+        entry for entry in phase_cleanup_registry
+        if entry.get("generation") == phase_generation
+        and entry["role"] in set(phase_actor_roles)
+    ]
+    saved_guard_entry = next(
+        entry for entry in phase_cleanup_registry
+        if entry.get("generation") == phase_generation and entry["role"] == "saved-only"
+    )
+    assert {entry["role"] for entry in guard_entries} == {
+        "direct-managed", "lease-only", "stdio-only"
+    }
+    assert all(phase_saved_tuple_retired(phase_saved_actor_entries()[entry["role"]]) for entry in guard_entries)
+    assert saved_guard_entry.get("retired")
+    assert phase_saved_tuple_retired(phase_signal_actor_entries()["saved-only"])
+    assert events
+    assert_phase_actor_signals(events, runner.signal.SIGTERM)
+    assert_phase_actor_signals(events, runner.signal.SIGKILL)
+    assert all(events.count(event) == 1 for event in events)
+
+run_phase_registration_guard_case()
+
+original_popen = runner.subprocess.Popen
+def is_managed_spawn(args, kwargs):
+    return (
+        kwargs.get("start_new_session") is True
+        and kwargs.get("preexec_fn") is runner._unblock_handled_signals_in_child
+    )
+
+def assert_regular_log(path):
+    log_stat = os.stat(path, follow_symlinks=False)
+    assert stat.S_ISREG(log_stat.st_mode), path
+
+previous_handlers = {
+    signum: runner.signal.getsignal(signum) for signum in runner.HANDLED_SIGNALS
+}
+previous_mask = runner.signal.pthread_sigmask(runner.signal.SIG_BLOCK, [])
+pending_popen_calls = [0]
+def pending_popen_failure(*args, **kwargs):
+    if not is_managed_spawn(args, kwargs):
+        return original_popen(*args, **kwargs)
+    pending_popen_calls[0] += 1
+    fixture_original_kill(os.getpid(), runner.signal.SIGTERM)
+    raise OSError("fixture Popen failure with pending signal")
+runner.subprocess.Popen = pending_popen_failure
+pending_log_path = root / "popen-pending.log"
+try:
+    pending_popen_status = runner.main([
+        "run", "--timeout-seconds", "1", "--term-grace-seconds", "0.1",
+        "--log", str(pending_log_path), "--", sys.executable,
+        "-c", immediate_exit_0_code,
+    ])
+finally:
+    runner.subprocess.Popen = original_popen
+assert pending_popen_status == 143
+assert pending_popen_calls[0] == 1
+assert_regular_log(pending_log_path)
+pending_popen_coordinator = coordinators[-1]
+assert pending_popen_coordinator.interrupt_dispatched
+assert pending_popen_coordinator.wait_count == 0
+assert pending_popen_coordinator.completed and pending_popen_coordinator.result
+assert runner.signal.pthread_sigmask(runner.signal.SIG_BLOCK, []) == previous_mask
+assert all(runner.signal.getsignal(signum) == handler for signum, handler in previous_handlers.items())
+
+ordinary_popen_calls = [0]
+def ordinary_popen_failure(*args, **kwargs):
+    if not is_managed_spawn(args, kwargs):
+        return original_popen(*args, **kwargs)
+    ordinary_popen_calls[0] += 1
+    raise OSError("fixture ordinary Popen failure")
+runner.subprocess.Popen = ordinary_popen_failure
+ordinary_log_path = root / "popen-ordinary.log"
+try:
+    ordinary_popen_status = runner.main([
+        "run", "--timeout-seconds", "1", "--term-grace-seconds", "0.1",
+        "--log", str(ordinary_log_path), "--", sys.executable,
+        "-c", immediate_exit_0_code,
+    ])
+finally:
+    runner.subprocess.Popen = original_popen
+assert ordinary_popen_status == 2
+assert ordinary_popen_calls[0] == 1
+assert_regular_log(ordinary_log_path)
+assert coordinators[-1].wait_count == 0
+assert runner.signal.pthread_sigmask(runner.signal.SIG_BLOCK, []) == previous_mask
+assert all(runner.signal.getsignal(signum) == handler for signum, handler in previous_handlers.items())
+
+run_case(
+    "emergency-transient-term-scan",
+    live_code,
+    125,
+    reserve_while_live,
+    transient_term_scan=True,
+    expected_invocation_count=1,
+    expected_emergency_invocations=1,
+)
+assert not holder_term.exists(), "baseline holder received signal during transient scan"
+
+run_case(
+    "identity-live-fallback",
+    live_code,
+    125,
+    reserve_while_live,
+    expected_invocation_count=1,
+    expected_emergency_invocations=1,
+)
+assert live_pid.exists()
+
+scan_pid = root / "scan.pid"
+scan_code = f"import pathlib, os, time; pathlib.Path({str(scan_pid)!r}).write_text(str(os.getpid())); time.sleep(30)"
+run_case(
+    "identity-scan-error",
+    scan_code,
+    125,
+    reserve_while_live,
+    scan_error=True,
+    expected_invocation_count=1,
+    expected_emergency_invocations=1,
+)
+
+detached_pid = root / "detached.pid"
+detached_ready = root / "detached.ready"
+detached_term = root / "detached.term"
+detached_holder_code = (
+    "import pathlib, signal, sys, time; "
+    "ready=pathlib.Path(sys.argv[1]); term=pathlib.Path(sys.argv[2]); "
+    "signal.signal(signal.SIGTERM, lambda *_: term.write_text('term')); "
+    "ready.write_text(str(__import__('os').getpid())); time.sleep(30)"
+)
+detached_code = (
+    f"import importlib.util, json, os, pathlib, subprocess, sys, time; "
+    f"_generation_spec=importlib.util.spec_from_file_location('detached_generation_runner', {str(runner_path)!r}); "
+    "_generation_runner=importlib.util.module_from_spec(_generation_spec); sys.modules[_generation_spec.name]=_generation_runner; _generation_spec.loader.exec_module(_generation_runner); "
+    f"pid=pathlib.Path({str(detached_pid)!r}); "
+    f"record=pathlib.Path({str(detached_holder_record)!r}); "
+    f"child=subprocess.Popen([sys.executable, '-c', {detached_holder_code!r}, {str(detached_ready)!r}, {str(detached_term)!r}], pass_fds=(9,), start_new_session=True); "
+    "pid.write_text(str(child.pid)); "
+    "record.write_text(json.dumps({'pid': child.pid, 'start': subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(child.pid)], text=True).strip(), 'generation': _generation_runner._precise_generation_token(child.pid), 'pgid': os.getpgid(child.pid)}) + chr(10)); "
+    "time.sleep(0.1)"
+)
+run_case(
+    "identity-detached-holder",
+    detached_code,
+    125,
+    reserve_after_exit,
+    expected_invocation_count=1,
+    expected_emergency_invocations=1,
+)
+detached_record = json.loads(detached_holder_record.read_text(encoding="utf-8"))
+detached_holder_pid = int(detached_record["pid"])
+detached_holder_identity = {
+    "start": detached_record["start"],
+    "pgid": detached_record["pgid"],
+}
+assert detached_pid.exists() and detached_term.exists()
+detached_pid_value = int(detached_pid.read_text())
+state = ""
+for _attempt in range(200):
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(detached_pid_value)],
+        text=True,
+        capture_output=True,
+        check=False,
+    ).stdout.strip()
+    if not state:
+        break
+    time.sleep(0.01)
+assert not state, f"detached holder residue: {state}"
+
+phase_cleanup_registry_result = cleanup_phase_registry()
+assert phase_cleanup_registry_result and not phase_cleanup_failure
+assert all(
+    entry["wait_calls"] == (1 if entry["wait_attempted"] else 0)
+    for entry in phase_cleanup_registry
+)
+for entry in phase_cleanup_registry:
+    if entry.get("generation") != phase_generation:
+        continue
+    saved = phase_signal_actor_entries().get(entry.get("role"))
+    assert saved is not None
+    process = entry.get("process")
+    if process is not None:
+        assert process.returncode is not None, entry
+        assert entry["wait_calls"] <= 1, entry
+        assert phase_saved_tuple_retired(saved), entry
+    else:
+        assert phase_saved_tuple_retired(saved), entry
+
+baseline_holder.kill()
+baseline_holder.wait()
+assert not holder_term.exists()
+PY
+    if python3 "$short_lived_identity_fixture" "$fixture_root" "$ROOT/tools/export_command_runner.py" "$lease_path" "$lease_identity"; then
+        short_lived_identity_status=0
+    else
+        short_lived_identity_status=$?
+    fi
+    if [[ "$short_lived_identity_status" != "0" ]]; then
+        echo "short-lived identity focus failed rc=$short_lived_identity_status" >&2
+        exit 125
+    fi
+    echo "title_exterior_process_handoff_contract: short-lived identity completion/fallback focus pass"
+    exit 0
+fi
+
+# Keep the short-lived completion fixture in the ordinary handoff gate.  The
+# guard prevents recursive dispatch; a focused invocation itself runs once.
+if [[ "$#" -eq 0 \
+    && "${TSURI_HANDOFF_SHORT_LIVED_GATE:-0}" != "1" \
+    && "${TSURI_HANDOFF_LEASE_GENERATION_GATE:-0}" != "1" ]]; then
+    if TSURI_HANDOFF_SHORT_LIVED_GATE=1 TSURI_HANDOFF_LIVE_AUTHORITY_FOCUS=1 bash "$0" --short-lived-identity-focus; then
+        :
+    else
+        short_lived_gate_status=$?
+        echo "short-lived identity gate failed rc=$short_lived_gate_status" >&2
+        exit "$short_lived_gate_status"
+    fi
+    set +e
+    lease_generation_gate_output="$(
+        TSURI_HANDOFF_SHORT_LIVED_GATE=1 \
+        TSURI_HANDOFF_LEASE_GENERATION_GATE=1 \
+        bash "$0" --lease-generation-focus 2>&1
+    )"
+    lease_generation_gate_status=$?
+    set -e
+    if [[ "$lease_generation_gate_status" != "0" ]]; then
+        echo "$lease_generation_gate_output" >&2
+        echo "lease generation gate failed rc=$lease_generation_gate_status" >&2
+        exit 125
+    fi
+    lease_generation_gate_root="$(printf '%s\n' "$lease_generation_gate_output" | sed -n 's/.* root=\(\/private\/tmp\/tsuri_title_process_handoff_generation\.[A-Za-z0-9]*\).*/\1/p' | tail -n 1)"
+    [[ "$lease_generation_gate_output" == *"lease generation baseline preserved, new holder cleaned"* ]]
+    [[ -n "$lease_generation_gate_root" && ! -e "$lease_generation_gate_root" && ! -L "$lease_generation_gate_root" ]]
+fi
+
 run_runner "$record" "$log"
 [[ -s "$record" ]]
-python3 - "$record" <<'PY'
+python3 - "$record" "$lease_path" "$lease_identity" <<'PY'
 import json
 import sys
 
 record = json.loads(open(sys.argv[1], encoding="utf-8").read())
-assert set(record) == {"command", "pgid", "pid", "ppid", "start"}
+expected = json.loads(open(sys.argv[1].replace("handoff.json", "expected_identity.json"), encoding="utf-8").read())
+assert set(record) == {"command", "generation", "lease", "lease_id", "pgid", "pid", "ppid", "start"}
 assert all(isinstance(record[key], int) and record[key] > 0 for key in ("pid", "pgid", "ppid"))
-assert record["start"] and record["command"]
+assert record["start"] and record["command"] and record["generation"]
+assert __import__("re").fullmatch(r"(?:linux:[0-9]+|darwin:[0-9]+:[0-9]+)", record["generation"])
+# ``start`` is display-only; precise ``generation`` is the handoff authority.
+assert {key: record[key] for key in ("pid", "pgid", "start", "generation", "command")} == expected
+assert record["lease"] == sys.argv[2]
+assert record["lease_id"] == sys.argv[3]
 PY
 
-preexisting="$fixture_root/preexisting"
-printf '%s\n' sentinel >"$preexisting"
+isolation_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_nested.XXXXXX)"
+isolation_record="$isolation_root/handoff.json"
+isolation_outer_log="$isolation_root/outer.log"
+isolation_nested_log="$isolation_root/nested.log"
+isolation_env_marker="$isolation_root/child-handoff-env"
+isolation_nested_status="$isolation_root/nested.status"
+isolation_nested_stderr="$isolation_root/nested.stderr"
+isolation_child="$isolation_root/child.py"
+cat >"$isolation_child" <<'PY'
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+
+marker, nested_status, nested_stderr, nested_log, runner = map(pathlib.Path, sys.argv[1:])
+handoff_key = "TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD"
+lease_path = os.environ.get("TSURI_TITLE_GUARD_OWNER_LEASE_PATH", "")
+lease_id = os.environ.get("TSURI_TITLE_GUARD_OWNER_LEASE_ID", "")
+if handoff_key in os.environ or not lease_path or not lease_id:
+    marker.write_text("invalid", encoding="utf-8")
+    raise SystemExit(21)
+try:
+    expected_device, expected_inode = (int(part) for part in lease_id.split(":", 1))
+    path_stat = os.stat(lease_path, follow_symlinks=False)
+    fd_stat = os.fstat(9)
+except (OSError, ValueError):
+    marker.write_text("lease-fd9-invalid", encoding="utf-8")
+    raise SystemExit(22)
+if (
+    path_stat.st_uid != os.getuid()
+    or fd_stat.st_uid != os.getuid()
+    or not stat.S_ISREG(path_stat.st_mode)
+    or not stat.S_ISREG(fd_stat.st_mode)
+    or (path_stat.st_dev, path_stat.st_ino) != (expected_device, expected_inode)
+    or (fd_stat.st_dev, fd_stat.st_ino) != (expected_device, expected_inode)
+):
+    marker.write_text("lease-fd9-mismatch", encoding="utf-8")
+    raise SystemExit(23)
+nested_environment = os.environ.copy()
+nested = subprocess.run(
+    [
+        sys.executable,
+        str(runner),
+        "run",
+        "--timeout-seconds",
+        "3",
+        "--term-grace-seconds",
+        "0.5",
+        "--log",
+        str(nested_log),
+        "--",
+        sys.executable,
+        "-c",
+        "import sys; sys.exit(0)",
+    ],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    check=False,
+    env=nested_environment,
+)
+nested_status.write_text(str(nested.returncode), encoding="utf-8")
+nested_stderr.write_bytes(nested.stderr)
+if nested.returncode != 0:
+    marker.write_text("nested-failed", encoding="utf-8")
+    raise SystemExit(nested.returncode)
+marker.write_text("nested-complete-with-lease", encoding="utf-8")
+raise SystemExit(nested.returncode)
+PY
 set +e
-TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$preexisting" \
-    python3 "$ROOT/tools/export_command_runner.py" run --timeout-seconds 3 --term-grace-seconds 0.5 --log "$fixture_root/preexisting.log" -- \
-    python3 -c 'import time; time.sleep(0.2)'
-preexisting_status=$?
+TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$isolation_record" \
+    TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$lease_path" \
+    TSURI_TITLE_GUARD_OWNER_LEASE_ID="$lease_identity" \
+    python3 "$ROOT/tools/export_command_runner.py" run \
+    --timeout-seconds 5 --term-grace-seconds 0.5 --log "$isolation_outer_log" -- \
+    python3 "$isolation_child" "$isolation_env_marker" "$isolation_nested_status" "$isolation_nested_stderr" "$isolation_nested_log" "$ROOT/tools/export_command_runner.py"
+isolation_status=$?
 set -e
+if [[ "$isolation_status" != "0" ]]; then
+    echo "handoff nested isolation outer runner failed rc=$isolation_status; retaining $isolation_root" >&2
+    cat "$isolation_outer_log" >&2 2>/dev/null || true
+    exit 125
+fi
+if [[ ! -s "$isolation_env_marker" || "$(<"$isolation_env_marker")" != "nested-complete-with-lease" || ! -s "$isolation_nested_status" || "$(<"$isolation_nested_status")" != "0" || ! -e "$isolation_outer_log" || ! -e "$isolation_nested_log" || ! -e "$isolation_nested_stderr" || -s "$isolation_nested_stderr" ]]; then
+    echo "handoff nested isolation evidence incomplete; retaining $isolation_root" >&2
+    for isolation_evidence in "$isolation_env_marker" "$isolation_nested_status" "$isolation_nested_stderr" "$isolation_outer_log" "$isolation_nested_log"; do
+        if [[ -e "$isolation_evidence" ]]; then
+            echo "[$isolation_evidence]" >&2
+            sed -n '1,80p' "$isolation_evidence" >&2 || true
+        else
+            echo "[$isolation_evidence] MISSING" >&2
+        fi
+    done
+    exit 125
+fi
+if rg -q 'handoff record already exists' "$isolation_outer_log" "$isolation_nested_log" "$isolation_nested_stderr"; then
+    echo "nested runner republished the outer handoff record; retaining $isolation_root" >&2
+    exit 125
+fi
+if [[ "$(find "$isolation_root" -type f -name handoff.json -print | wc -l | tr -d ' ')" != "1" ]]; then
+    echo "nested isolation handoff count was not exactly one; retaining $isolation_root" >&2
+    exit 125
+fi
+echo "title_exterior_process_handoff_contract: nested handoff env isolated"
+
+if [[ "$lease_generation_focus" == "1" ]]; then
+generation_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_generation.XXXXXX)"
+generation_baseline_script="$generation_root/baseline.py"
+generation_holder_script="$generation_root/holder.py"
+generation_child_script="$generation_root/spawn_holder.py"
+generation_baseline_ready="$generation_root/baseline.ready"
+generation_baseline_signal="$generation_root/baseline.term"
+generation_new_ready="$generation_root/new.ready"
+generation_new_pid_file="$generation_root/new.pid"
+generation_new_identity="$generation_root/new.identity"
+generation_new_term="$generation_root/new.term"
+generation_log="$generation_root/runner.log"
+cat >"$generation_baseline_script" <<'PY'
+import os
+import pathlib
+import signal
+import stat
+import sys
+import time
+
+lease_path_value, lease_id, ready_value, term_marker_value = sys.argv[1:]
+lease_path = pathlib.Path(lease_path_value)
+ready = pathlib.Path(ready_value)
+term_marker = pathlib.Path(term_marker_value)
+expected_device, expected_inode = (int(part) for part in lease_id.split(":", 1))
+fd = os.open(lease_path, os.O_RDONLY)
+if fd != 9:
+    os.dup2(fd, 9)
+    os.close(fd)
+path_stat = os.stat(lease_path, follow_symlinks=False)
+fd_stat = os.fstat(9)
+if (
+    path_stat.st_uid != os.getuid()
+    or fd_stat.st_uid != os.getuid()
+    or not stat.S_ISREG(path_stat.st_mode)
+    or not stat.S_ISREG(fd_stat.st_mode)
+    or (fd_stat.st_dev, fd_stat.st_ino) != (expected_device, expected_inode)
+):
+    raise SystemExit(31)
+signal.signal(signal.SIGTERM, lambda _signum, _frame: term_marker.write_text("unexpected", encoding="utf-8"))
+signal.signal(signal.SIGHUP, lambda _signum, _frame: term_marker.write_text("unexpected", encoding="utf-8"))
+ready.write_text(str(os.getpid()), encoding="utf-8")
+while True:
+    time.sleep(0.05)
+PY
+cat >"$generation_holder_script" <<'PY'
+import os
+import pathlib
+import signal
+import sys
+import time
+
+ready, term_marker = map(pathlib.Path, sys.argv[1:])
+signal.signal(signal.SIGTERM, lambda _signum, _frame: term_marker.write_text("term", encoding="utf-8"))
+ready.write_text(str(os.getpid()), encoding="utf-8")
+while True:
+    time.sleep(0.05)
+PY
+cat >"$generation_child_script" <<'PY'
+import importlib.util
+import json
+import pathlib
+import subprocess
+import sys
+import time
+
+runner_path, holder, ready, pid_file, identity_file, new_term = sys.argv[1:]
+holder = pathlib.Path(holder)
+ready = pathlib.Path(ready)
+pid_file = pathlib.Path(pid_file)
+identity_file = pathlib.Path(identity_file)
+new_term = pathlib.Path(new_term)
+spec = importlib.util.spec_from_file_location("generation_runner", runner_path)
+if spec is None or spec.loader is None:
+    raise SystemExit(125)
+runner = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = runner
+spec.loader.exec_module(runner)
+child = subprocess.Popen(
+    [sys.executable, str(holder), str(ready), str(new_term)],
+    close_fds=True,
+    pass_fds=(9,),
+    start_new_session=True,
+)
+pid = child.pid
+fields = {
+    "pid": pid,
+    "start": subprocess.check_output(["ps", "-o", "lstart=", "-p", str(pid)], text=True).strip(),
+    "generation": runner._precise_generation_token(pid),
+    "parent": subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], text=True).strip(),
+    "group": subprocess.check_output(["ps", "-o", "pgid=", "-p", str(pid)], text=True).strip(),
+    "command": subprocess.check_output(["ps", "-o", "command=", "-p", str(pid)], text=True).strip(),
+}
+pid_file.write_text(str(pid), encoding="utf-8")
+identity_file.write_text(json.dumps(fields, sort_keys=True) + "\n", encoding="utf-8")
+for _attempt in range(200):
+    if ready.exists():
+        break
+    time.sleep(0.01)
+if not ready.exists():
+    raise SystemExit(32)
+PY
+set +e
+python3 "$generation_baseline_script" "$lease_path" "$lease_identity" "$generation_baseline_ready" "$generation_baseline_signal" &
+generation_baseline_pid=$!
+set -e
+for _generation_attempt in $(seq 1 200); do
+    [[ -s "$generation_baseline_ready" ]] && break
+    kill -0 "$generation_baseline_pid" 2>/dev/null || break
+    sleep 0.01
+done
+if [[ ! -s "$generation_baseline_ready" ]]; then
+    echo "lease generation baseline did not become ready" >&2
+    exit 125
+fi
+generation_baseline_start="$(precise_generation_for_pid "$generation_baseline_pid" 2>/dev/null || true)"
+generation_baseline_parent="$(ps -o ppid= -p "$generation_baseline_pid" 2>/dev/null | tr -d ' ' || true)"
+generation_baseline_group="$(ps -o pgid= -p "$generation_baseline_pid" 2>/dev/null | tr -d ' ' || true)"
+generation_baseline_command="$(ps -o command= -p "$generation_baseline_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+if [[ -z "$generation_baseline_start" || "$generation_baseline_parent" != "$$" || -z "$generation_baseline_group" || -z "$generation_baseline_command" ]]; then
+    echo "lease generation baseline identity reservation failed" >&2
+    exit 125
+fi
+set +e
+TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$lease_path" \
+    TSURI_TITLE_GUARD_OWNER_LEASE_ID="$lease_identity" \
+    python3 "$ROOT/tools/export_command_runner.py" run \
+    --timeout-seconds 5 --term-grace-seconds 0.2 --log "$generation_log" -- \
+    python3 "$generation_child_script" "$ROOT/tools/export_command_runner.py" "$generation_holder_script" "$generation_new_ready" "$generation_new_pid_file" "$generation_new_identity" "$generation_new_term"
+generation_status=$?
+set -e
+if [[ ! -s "$generation_new_identity" || ! -s "$generation_new_pid_file" ]]; then
+    echo "lease generation detached holder identity was not recorded" >&2
+    exit 125
+fi
+IFS=$'\t' read -r generation_new_pid generation_new_generation generation_new_parent generation_new_group generation_new_command < <(
+    python3 - "$generation_new_identity" <<'PY'
+import json
+import sys
+
+fields = json.load(open(sys.argv[1], encoding="utf-8"))
+print("\t".join(str(fields[key]) for key in ("pid", "generation", "parent", "group", "command")))
+PY
+)
+if [[ "$generation_status" != "125" ]]; then
+    echo "lease generation expected survivor cleanup rc=125, got rc=$generation_status" >&2
+    exit 125
+fi
+if [[ ! -s "$generation_new_term" ]]; then
+    echo "lease generation detached holder did not receive TERM" >&2
+    exit 125
+fi
+generation_current_start="$(precise_generation_for_pid "$generation_baseline_pid" 2>/dev/null || true)"
+generation_current_group="$(ps -o pgid= -p "$generation_baseline_pid" 2>/dev/null | tr -d ' ' || true)"
+generation_current_command="$(ps -o command= -p "$generation_baseline_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+if ! kill -0 "$generation_baseline_pid" 2>/dev/null || [[ "$generation_current_start" != "$generation_baseline_start" || "$generation_current_group" != "$generation_baseline_group" || "$generation_current_command" != "$generation_baseline_command" || -e "$generation_baseline_signal" ]]; then
+    echo "lease generation baseline holder was not preserved without signal" >&2
+    exit 125
+fi
+for _generation_attempt in $(seq 1 200); do
+    generation_new_state="$(ps -o stat= -p "$generation_new_pid" 2>/dev/null | tr -d ' ' || true)"
+    [[ -z "$generation_new_state" ]] && break
+    sleep 0.01
+done
+if [[ -n "$generation_new_state" ]]; then
+    echo "lease generation detached holder remained: $generation_new_state" >&2
+    exit 125
+fi
+echo "title_exterior_process_handoff_contract: lease generation baseline preserved, new holder cleaned root=$generation_root"
+fi
+if [[ "$lease_generation_focus" == "1" ]]; then
+    exit 0
+fi
+
+transition_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_transition.XXXXXX)"
+transition_record="$transition_root/handoff.json"
+transition_gate="$transition_root/release"
+transition_ready="$transition_root/ready"
+transition_target="$transition_root/target.py"
+transition_shell="$transition_root/target.sh"
+transition_log="$transition_root/runner.log"
+cat >"$transition_target" <<'PY'
+import pathlib
+import sys
+import time
+
+pathlib.Path(sys.argv[1]).write_text("exec-reached", encoding="utf-8")
+time.sleep(1)
+PY
+cat >"$transition_shell" <<'SH'
+#!/bin/sh
+while [ ! -e "$1" ]; do sleep 0.01; done
+exec python3 "$2" "$3"
+SH
+chmod 700 "$transition_shell"
+set +e
+TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$transition_record" \
+    TSURI_TITLE_GUARD_OWNER_LEASE_PATH="$lease_path" \
+    TSURI_TITLE_GUARD_OWNER_LEASE_ID="$lease_identity" \
+    python3 "$ROOT/tools/export_command_runner.py" run \
+    --timeout-seconds 5 --term-grace-seconds 0.5 --log "$transition_log" -- \
+    sh "$transition_shell" "$transition_gate" "$transition_target" "$transition_ready" &
+transition_runner_pid=$!
+set -e
+transition_runner_start="$(precise_generation_for_pid "$transition_runner_pid" 2>/dev/null || true)"
+transition_runner_generation="$transition_runner_start"
+transition_runner_parent="$(ps -o ppid= -p "$transition_runner_pid" 2>/dev/null | tr -d ' ' || true)"
+transition_runner_group="$(ps -o pgid= -p "$transition_runner_pid" 2>/dev/null | tr -d ' ' || true)"
+transition_runner_command="$(ps -o command= -p "$transition_runner_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+for _attempt in $(seq 1 200); do
+    [[ -s "$transition_record" ]] && break
+    kill -0 "$transition_runner_pid" 2>/dev/null || break
+    sleep 0.01
+done
+[[ -s "$transition_record" && -n "$transition_runner_start" && -n "$transition_runner_group" ]]
+transition_fields="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1], encoding="utf-8")); assert r["lease"] == sys.argv[2] and r["pid"] > 0 and r["pgid"] > 0 and r["ppid"] > 0; print("\t".join(str(r[k]) for k in ("pid", "start", "generation", "ppid", "pgid", "command")))' "$transition_record" "$lease_path")"
+IFS=$'\t' read -r transition_target_pid transition_target_start transition_target_generation transition_target_parent transition_target_group transition_saved_command <<<"$transition_fields"
+transition_target_command="$transition_saved_command"
+[[ "$transition_target_pid" =~ ^[0-9]+$ && -n "$transition_target_start" && "$transition_target_generation" =~ ^(linux:[0-9]+|darwin:[0-9]+:[0-9]+)$ && "$transition_target_parent" =~ ^[0-9]+$ && "$transition_target_group" =~ ^[0-9]+$ && -n "$transition_saved_command" ]]
+: >"$transition_gate"
+for _attempt in $(seq 1 200); do
+    [[ -s "$transition_ready" ]] && break
+    kill -0 "$transition_target_pid" 2>/dev/null || break
+    sleep 0.01
+done
+[[ -s "$transition_ready" ]]
+transition_current_start="$(precise_generation_for_pid "$transition_target_pid" 2>/dev/null || true)"
+transition_current_parent="$(ps -o ppid= -p "$transition_target_pid" 2>/dev/null | tr -d ' ' || true)"
+transition_current_group="$(ps -o pgid= -p "$transition_target_pid" 2>/dev/null | tr -d ' ' || true)"
+transition_current_command="$(ps -o command= -p "$transition_target_pid" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)"
+[[ "$transition_current_start" == "$transition_target_generation" ]]
+[[ "$transition_current_parent" == "$transition_target_parent" ]]
+[[ "$transition_current_group" == "$transition_target_group" ]]
+[[ "$transition_current_command" != "$transition_saved_command" && "$transition_current_command" == *"target.py"* ]]
+set +e
+wait "$transition_runner_pid"
+transition_status=$?
+set -e
+transition_runner_pid=""
+[[ "$transition_status" == "0" ]]
+! rg -q 'handoff record already exists' "$transition_log"
+echo "title_exterior_process_handoff_contract: shebang transition verified"
+
+preexisting_regular_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_existing_regular.XXXXXX)"
+preexisting="$preexisting_regular_root/handoff.json"
+printf '%s\n' sentinel >"$preexisting"
+if run_runner "$preexisting" "$fixture_root/preexisting.log"; then
+    preexisting_status=0
+else
+    preexisting_status=$?
+fi
 [[ "$preexisting_status" != "0" ]]
 [[ "$(<"$preexisting")" == sentinel ]]
 
@@ -66,16 +3809,16 @@ set -e
 [[ ! -e "$external_record" && ! -L "$external_record" ]]
 find "$external_root" -depth -delete
 
-symlink_target="$fixture_root/symlink_target"
-symlink_record="$fixture_root/symlink-record"
+preexisting_symlink_root="$(mktemp -d /private/tmp/tsuri_title_process_handoff_existing_symlink.XXXXXX)"
+symlink_target="$preexisting_symlink_root/target"
+symlink_record="$preexisting_symlink_root/handoff.json"
 printf '%s\n' protected >"$symlink_target"
 ln -s "$symlink_target" "$symlink_record"
-set +e
-TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD="$symlink_record" \
-    python3 "$ROOT/tools/export_command_runner.py" run --timeout-seconds 3 --term-grace-seconds 0.5 --log "$fixture_root/symlink.log" -- \
-    python3 -c 'import time; time.sleep(0.2)'
-symlink_status=$?
-set -e
+if run_runner "$symlink_record" "$fixture_root/symlink.log"; then
+    symlink_status=0
+else
+    symlink_status=$?
+fi
 [[ "$symlink_status" != "0" ]]
 [[ -L "$symlink_record" && "$(<"$symlink_target")" == protected ]]
 
