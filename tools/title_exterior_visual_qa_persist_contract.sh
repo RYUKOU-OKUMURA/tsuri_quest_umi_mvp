@@ -8,10 +8,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 run_cross_interface_static_check() {
   local persist="$ROOT/tools/title_exterior_visual_qa_persist.sh"
+  local lease="$ROOT/tools/title_exterior_lease_negative_contract.sh"
   local runner="$ROOT/tools/export_command_runner.py"
   local self_test="$ROOT/tools/export_command_runner_self_test.py"
   local late="$ROOT/tools/title_exterior_persist_late_descendant_contract.sh"
-  local selector retired_interface mode_gate_line evidence_source_line
+  local selector retired_interface retired_lease_selector mode_gate_line evidence_source_line
   local retired_runner_lease='--runner-lease-index0-'negative
   local retired_outer_identity='--outer-runner-identity-'focus
   local retired_detached='--production-detached-'focus
@@ -24,6 +25,22 @@ run_cross_interface_static_check() {
       return 125
     fi
   done
+  for retired_lease_selector in \
+    --term-ownership-focus \
+    --term-ownership-fallback-worker \
+    --term-ownership-negative-focus \
+    --same-session-close-fds-focus; do
+    if rg -q --fixed-strings -- "$retired_lease_selector" "$lease"; then
+      return 125
+    fi
+  done
+  # Each public lease focus performs its own current-interface structural
+  # inspection. Calling them here keeps this boundary tied to behavior,
+  # rather than to a stale selector/mode literal inventory.
+  bash "$lease" --consumer-cleanup-authority-focus >/dev/null || return 125
+  bash "$lease" --runner-identity-focus >/dev/null || return 125
+  bash "$lease" --identity-cleanup-focus >/dev/null || return 125
+  bash "$lease" --process-handoff-static-focus >/dev/null || return 125
   for selector in \
     --persist-contract-mode-static-fixtures \
     --pending-before-generation-fixture \
