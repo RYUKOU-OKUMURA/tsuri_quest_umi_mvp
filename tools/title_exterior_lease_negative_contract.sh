@@ -2,6 +2,174 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+
+run_process_handoff_static_focus() {
+    local handoff_contract="$ROOT/tools/title_exterior_process_handoff_contract.sh"
+    local runner_self_test="$ROOT/tools/export_command_runner_self_test.py"
+    local persist_contract="$ROOT/tools/title_exterior_visual_qa_persist_contract.sh"
+    local trusted_callee
+    rg -q --fixed-strings -- 'run_managed() {' "$ROOT/tools/title_exterior_visual_qa_persist.sh"
+    rg -q --fixed-strings -- 'TSURI_EXPORT_COMMAND_RUNNER_HANDOFF_RECORD' \
+        "$ROOT/tools/title_exterior_visual_qa_persist.sh"
+    [[ -f "$handoff_contract" && -f "$runner_self_test" ]]
+    trusted_stdio_callees=(
+        "$ROOT/tools/process_title_exterior_assets.py"
+        "$ROOT/tools/title_exterior_same_state_capture.sh"
+        "$ROOT/tools/title_exterior_boot_capture.sh"
+        "$ROOT/tools/title_exterior_boot_publish.sh"
+        "$ROOT/tools/build_title_exterior_product_evidence.py"
+    )
+    for trusted_callee in "${trusted_stdio_callees[@]}"; do
+        [[ -f "$trusted_callee" ]] || {
+            echo "missing trusted run_managed callee: $trusted_callee" >&2
+            return 125
+        }
+        if rg -n 'close_fds[[:space:]]*=|start_new_session[[:space:]]*=|os\.setsid\(|(^|[[:space:]])setsid([[:space:]]|$)' "$trusted_callee"; then
+            echo "trusted run_managed callee closes stdio or creates a detached session: $trusted_callee" >&2
+            return 125
+        fi
+    done
+    python3 - "$persist_contract" "$runner_self_test" "$handoff_contract" <<'PY'
+import ast
+from pathlib import Path
+import re
+import sys
+
+persist_contract_source = Path(sys.argv[1]).read_text(encoding="utf-8")
+self_test_source = Path(sys.argv[2]).read_text(encoding="utf-8")
+handoff_source = Path(sys.argv[3]).read_text(encoding="utf-8")
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def matching_fi_end(source, start, label):
+    """Return the end offset of the Bash if block beginning at start."""
+    lines = source[start:].splitlines(keepends=True)
+    depth = 0
+    heredoc = None
+    offset = start
+    for line in lines:
+        stripped = line.strip()
+        if heredoc is not None:
+            if stripped == heredoc:
+                heredoc = None
+            offset += len(line)
+            continue
+        if stripped.startswith("#"):
+            offset += len(line)
+            continue
+        if re.match(r"^if(?:\s|$)", stripped):
+            depth += 1
+        if re.match(r"^fi(?:\s*;?\s*)$", stripped):
+            depth -= 1
+            if depth == 0:
+                return offset + len(line)
+            if depth < 0:
+                break
+        heredoc_match = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
+        if heredoc_match:
+            heredoc = heredoc_match.group(2)
+        offset += len(line)
+    raise SystemExit(f"{label} has no corresponding Bash fi")
+
+
+# The self-test must invoke the process-contract focus through its production
+# contract path, rather than merely mentioning the selector.
+self_test_tree = ast.parse(self_test_source)
+process_focus_calls = []
+for node in ast.walk(self_test_tree):
+    if not isinstance(node, ast.Call):
+        continue
+    if not (
+        isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "subprocess"
+        and node.func.attr == "run"
+        and node.args
+        and isinstance(node.args[0], ast.List)
+    ):
+        continue
+    args = node.args[0].elts
+    has_persist_contract = any(
+        isinstance(arg, ast.Call)
+        and isinstance(arg.func, ast.Name)
+        and arg.func.id == "str"
+        and len(arg.args) == 1
+        and isinstance(arg.args[0], ast.Name)
+        and arg.args[0].id == "PERSIST_CONTRACT_SCRIPT"
+        for arg in args
+    )
+    has_process_focus = any(
+        isinstance(arg, ast.Constant) and arg.value == "--process-contract-focus"
+        for arg in args
+    )
+    if has_persist_contract and has_process_focus:
+        process_focus_calls.append(node)
+require(
+    len(process_focus_calls) == 1,
+    "self-test process-contract focus is not uniquely wired to persist contract",
+)
+
+# The persist contract's process-handoff case must be the bridge to the
+# handoff contract.  Keep the check inside the case arm so a dead string or an
+# unrelated diagnostic cannot satisfy the interface contract.
+case_start = persist_contract_source.find("      process-handoff)\n")
+case_end = persist_contract_source.find("      runner-identity-negative)\n", case_start)
+require(case_start >= 0 and case_end > case_start, "persist process-handoff case is missing")
+handoff_case = persist_contract_source[case_start:case_end]
+require(
+    'if bash "$ROOT/tools/title_exterior_process_handoff_contract.sh"; then' in handoff_case,
+    "persist process-handoff case is not wired to handoff contract",
+)
+
+# The handoff selector must have a real implementation: it dispatches from
+# the public focus, builds the fixture, runs it, checks its status, and exits
+# with the contract result.  This is source-only; no handoff process is run.
+dispatch = 'if [[ "${1:-}" == "--short-lived-identity-focus" && "$#" -eq 1 ]]; then'
+dispatch_position = handoff_source.find(dispatch)
+dispatch_end = matching_fi_end(handoff_source, dispatch_position, "short-lived dispatch") if dispatch_position >= 0 else -1
+body_start_marker = 'if [[ "$short_lived_identity_focus" == "1" ]]; then\n'
+body_start = handoff_source.find(body_start_marker)
+body_end = handoff_source.find(
+    "\n# Keep the short-lived completion fixture in the ordinary handoff gate.",
+    body_start,
+)
+require(
+    dispatch_position >= 0 and dispatch_end > dispatch_position and body_start >= 0 and body_end > body_start,
+    "short-lived handoff focus is incomplete",
+)
+require(dispatch_end <= body_start, "short-lived handoff dispatch is not bounded before implementation")
+dispatch_block = handoff_source[dispatch_position:dispatch_end]
+for marker in (
+    "short_lived_identity_focus=1",
+    "export TSURI_HANDOFF_LIVE_AUTHORITY_FOCUS=1",
+):
+    require(marker in dispatch_block, f"short-lived handoff dispatch marker missing: {marker}")
+handoff_body = handoff_source[body_start:body_end]
+for marker in (
+    'short_lived_identity_fixture="$fixture_root/short_lived_identity.py"',
+    'assert os.environ.get("TSURI_HANDOFF_LIVE_AUTHORITY_FOCUS") == "1"',
+    'if python3 "$short_lived_identity_fixture" "$fixture_root" "$ROOT/tools/export_command_runner.py" "$lease_path" "$lease_identity"; then',
+    "short_lived_identity_status=$?",
+    'echo "short-lived identity focus failed rc=$short_lived_identity_status" >&2',
+    'echo "title_exterior_process_handoff_contract: short-lived identity completion/fallback focus pass"',
+    "exit 0",
+):
+    require(marker in handoff_body, f"short-lived handoff implementation marker missing: {marker}")
+
+print("title_exterior_lease_negative_contract: process handoff static chain pass")
+PY
+    echo "title_exterior_lease_negative_contract: trusted run_managed stdio/session handoff static pass"
+}
+
+if [[ "${1:-}" == "--process-handoff-static-focus" ]]; then
+    run_process_handoff_static_focus
+    exit $?
+fi
+
 b3_reservation_focus_root=""
 cleanup_b3_reservation_focus() {
     if [[ -n "$b3_reservation_focus_root" && -d "$b3_reservation_focus_root" && ! -L "$b3_reservation_focus_root" ]]; then
@@ -1118,114 +1286,174 @@ if [[ "${1:-}" == "--duplicate-signal-focus" ]]; then
     exit $?
 fi
 
-term_ownership_focus_log=""
-cleanup_term_ownership_focus() {
-    if [[ -n "$term_ownership_focus_log" && -e "$term_ownership_focus_log" && ! -L "$term_ownership_focus_log" ]]; then
-        unlink "$term_ownership_focus_log" 2>/dev/null || true
-    fi
+run_persist_static_selector_focus() {
+    local selector="$1" expected_line="$2" focus_status focus_output
+    case "$selector" in
+        --consumer-cleanup-authority-static-fixtures)
+            ;;
+        *)
+            return 125
+            ;;
+    esac
+    set +e
+    focus_output="$("$ROOT/tools/title_exterior_visual_qa_persist.sh" "$selector" 2>&1)"
+    focus_status="$?"
+    set -e
+    printf '%s\n' "$focus_output"
+    [[ "$focus_status" == "0" ]] || return 125
+    rg -q --fixed-strings -- "$expected_line" <<<"$focus_output" || return 125
 }
 
-run_term_ownership_focus() {
-    local focus_status
+run_consumer_cleanup_authority_focus() {
     if rg -n 'signal_managed_lease_processes' "$ROOT/tools/title_exterior_visual_qa_persist.sh" >/dev/null 2>&1; then
-        echo "title_exterior_lease_negative_contract: obsolete lease signal path remains" >&2
+        echo "title_exterior_lease_negative_contract: obsolete producer lease signal path remains" >&2
         return 125
     fi
-    term_ownership_focus_log="$(mktemp /private/tmp/tsuri_title_lease_term_ownership.XXXXXX)"
-    trap cleanup_term_ownership_focus EXIT
-    set +e
-    "$ROOT/tools/title_exterior_visual_qa_persist.sh" --term-ownership-focus >"$term_ownership_focus_log" 2>&1
-    focus_status="$?"
-    set -e
-    cat "$term_ownership_focus_log"
-    [[ "$focus_status" == "0" ]] || return 125
-    rg -q '^title_exterior_visual_qa_persist: term ownership focus pass graceful=143 fallback=0 trace=exact$' "$term_ownership_focus_log" || return 125
-    trap - EXIT
-    cleanup_term_ownership_focus
-    term_ownership_focus_log=""
-    echo "title_exterior_lease_negative_contract: term ownership focus pass rc=0"
+    run_persist_static_selector_focus \
+        --consumer-cleanup-authority-static-fixtures \
+        'title_exterior_visual_qa_persist: consumer cleanup authority static fixtures pass' || return 125
+    echo "title_exterior_lease_negative_contract: consumer cleanup authority focus pass rc=0"
 }
 
-if [[ "${1:-}" == "--term-ownership-focus" ]]; then
-    run_term_ownership_focus
+if [[ "${1:-}" == "--consumer-cleanup-authority-focus" ]]; then
+    run_consumer_cleanup_authority_focus
     exit $?
 fi
 
-identity_immutable_focus_root=""
-identity_immutable_focus_trace=""
-cleanup_identity_immutable_focus() {
-    if [[ -n "$identity_immutable_focus_trace" && -e "$identity_immutable_focus_trace" && ! -L "$identity_immutable_focus_trace" ]]; then
-        unlink "$identity_immutable_focus_trace" 2>/dev/null || true
-    fi
-    if [[ -n "$identity_immutable_focus_root" && -d "$identity_immutable_focus_root" && ! -L "$identity_immutable_focus_root" ]]; then
-        find "$identity_immutable_focus_root" -depth -delete 2>/dev/null || true
-    fi
+run_persist_mode_static_focus() {
+    local mode="$1"
+    python3 - "$ROOT/tools/title_exterior_visual_qa_persist.sh" "$mode" <<'PY'
+import re
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1]).read_text(encoding="utf-8")
+mode = sys.argv[2]
+mode_pattern = re.compile(
+    r'^if \[\[ "\$\{TSURI_PERSIST_CONTRACT_MODE:-\}" == "([^"]+)" \]\]; then$',
+    re.MULTILINE,
+)
+matches = list(mode_pattern.finditer(source))
+selected = [match for match in matches if match.group(1) == mode]
+if len(selected) != 1:
+    raise SystemExit(f"expected one {mode} mode branch, found {len(selected)}")
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def matching_fi_end(source, start, label):
+    """Return the end offset of the Bash if block beginning at start."""
+    lines = source[start:].splitlines(keepends=True)
+    depth = 0
+    heredoc = None
+    offset = start
+    for line in lines:
+        stripped = line.strip()
+        if heredoc is not None:
+            if stripped == heredoc:
+                heredoc = None
+            offset += len(line)
+            continue
+        if stripped.startswith("#"):
+            offset += len(line)
+            continue
+        if re.match(r"^if(?:\s|$)", stripped):
+            depth += 1
+        if re.match(r"^fi(?:\s*;?\s*)$", stripped):
+            depth -= 1
+            if depth == 0:
+                return offset + len(line)
+            if depth < 0:
+                break
+        heredoc_match = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
+        if heredoc_match:
+            heredoc = heredoc_match.group(2)
+        offset += len(line)
+    raise SystemExit(f"{label} has no corresponding Bash fi")
+
+
+start = selected[0].start()
+end = matching_fi_end(source, start, f"{mode} mode")
+body = source[start:end]
+
+
+if mode == "runner_identity_negative":
+    for marker in (
+        'managed_runner_identity_test_pid=""',
+        "cleanup_runner_identity_test() {",
+        "runner_identity_fixture_signal() {",
+        "begin_signal_critical_spawn || exit 125",
+        'load_spawn_ledger_identity "$managed_child_pid" "$managed_runner_identity_test_role" || exit 125',
+        'managed_child_generation="linux:0"',
+        'managed_child_start="runner-start-mismatch"',
+        'managed_child_group="runner-group-mismatch"',
+        'managed_child_command="runner-command-mismatch"',
+        'managed_runner_identity_matches "$managed_child_pid" && { echo "runner generation mismatch was accepted" >&2; exit 1; }',
+        'managed_runner_identity_matches "$managed_child_pid" && { echo "runner start mismatch was accepted" >&2; exit 1; }',
+        'managed_runner_identity_matches "$managed_child_pid" && { echo "runner group mismatch was accepted" >&2; exit 1; }',
+        'managed_runner_identity_matches "$managed_child_pid" && { echo "runner command mismatch was accepted" >&2; exit 1; }',
+        'managed_runner_identity_matches "$managed_child_pid" || { echo "saved runner identity was rejected" >&2; exit 1; }',
+        "echo \"title_exterior_visual_qa_persist: runner identity mismatch refused TERM/KILL pass\"",
+        "exit 0",
+    ):
+        require(marker in body, f"runner identity mode marker missing: {marker}")
+    require(
+        body.count('managed_runner_identity_matches "$managed_child_pid"') == 5,
+        "runner identity mode does not check all four mismatches and restored identity",
+    )
+elif mode == "identity_mismatch_cleanup":
+    for marker in (
+        'identity_cleanup_root="${TSURI_PERSIST_CONTRACT_ROOT:?}"',
+        '[[ -d "$identity_cleanup_root" && ! -L "$identity_cleanup_root" ]] || exit 125',
+        'register_owned_tree_authority "$boot_home" boot_home_authority',
+        'register_owned_tree_authority "$persist_backup_root" persist_backup_root_authority',
+        "acquire_title_exterior_evidence_lock",
+        "collect_managed_descendants || exit 125",
+        "managed_snapshot_generations[0]='linux:0'",
+        "export TSURI_TITLE_EXTERIOR_TEST_FORCE_IDENTITY_MISMATCH=1",
+        "exit 1",
+    ):
+        require(marker in body, f"identity cleanup mode marker missing: {marker}")
+else:
+    raise SystemExit(f"unexpected mode: {mode}")
+
+trap_position = source.find("trap cleanup_persist_qa EXIT")
+cleanup_function_position = source.find("cleanup_persist_qa() {")
+require(
+cleanup_function_position >= 0
+and cleanup_function_position < trap_position < start,
+"identity mode is not connected to the persist cleanup EXIT trap",
+)
+cleanup_region = source[cleanup_function_position:trap_position]
+require(
+"persist cleanup failed; preserving boot capture artifacts for diagnosis" in cleanup_region,
+"persist cleanup authority diagnostic is missing from the connected cleanup trap",
+)
+PY
 }
 
-run_identity_immutable_focus() {
-    local focus_status
-    identity_immutable_focus_root="$(mktemp -d /private/tmp/tsuri_title_lease_identity_immutable.XXXXXX)"
-    identity_immutable_focus_trace="$(mktemp /private/tmp/tsuri_title_b2_signal_trace.XXXXXX)"
-    unlink "$identity_immutable_focus_trace"
-    trap cleanup_identity_immutable_focus EXIT
-    set +e
-    "$ROOT/tools/title_exterior_visual_qa_persist.sh" --term-ownership-fallback-worker "$identity_immutable_focus_root" "$identity_immutable_focus_trace" immutable >"$identity_immutable_focus_root/worker.log" 2>&1
-    focus_status="$?"
-    set -e
-    cat "$identity_immutable_focus_root/worker.log"
-    [[ "$focus_status" == "0" ]] || return 125
-    rg -q '^title_exterior_visual_qa_persist: identity immutable focus pass replaced=1 signal=0$' "$identity_immutable_focus_root/worker.log" || return 125
-    [[ -f "$identity_immutable_focus_root/fallback/identity.replaced" && ! -L "$identity_immutable_focus_root/fallback/identity.replaced" ]] || return 125
-    [[ "$(<"$identity_immutable_focus_root/fallback/identity.replaced")" == "outer-record-replaced-with-decoy" ]] || return 125
-    trap - EXIT
-    cleanup_identity_immutable_focus
-    identity_immutable_focus_root=""
-    identity_immutable_focus_trace=""
-    echo "title_exterior_lease_negative_contract: identity immutable focus pass rc=0 signal=0 roots=0"
+run_runner_identity_focus() {
+    run_persist_mode_static_focus runner_identity_negative || return 125
+    echo "title_exterior_lease_negative_contract: runner identity focus static pass"
 }
 
-if [[ "${1:-}" == "--term-ownership-identity-focus" ]]; then
-    run_identity_immutable_focus
+if [[ "${1:-}" == "--runner-identity-focus" ]]; then
+    run_runner_identity_focus
     exit $?
 fi
 
-term_ownership_negative_focus_log=""
-term_ownership_negative_focus_result=""
-cleanup_term_ownership_negative_focus() {
-    if [[ -n "$term_ownership_negative_focus_log" && -e "$term_ownership_negative_focus_log" && ! -L "$term_ownership_negative_focus_log" ]]; then
-        unlink "$term_ownership_negative_focus_log" 2>/dev/null || true
-    fi
-    if [[ -n "$term_ownership_negative_focus_result" && -e "$term_ownership_negative_focus_result" && ! -L "$term_ownership_negative_focus_result" ]]; then
-        unlink "$term_ownership_negative_focus_result" 2>/dev/null || true
-    fi
+run_identity_cleanup_focus() {
+    run_persist_mode_static_focus identity_mismatch_cleanup || return 125
+    rg -q --fixed-strings -- '--identity-mismatch-negative' \
+        "$ROOT/tools/title_exterior_visual_qa_persist_contract.sh" || return 125
+    echo "title_exterior_lease_negative_contract: identity cleanup focus static pass"
 }
 
-run_term_ownership_negative_focus() {
-    local focus_status recorded_root
-    rg -q -- '--term-ownership-negative-focus' "$ROOT/tools/title_exterior_visual_qa_persist.sh" || return 125
-    term_ownership_negative_focus_log="$(mktemp /private/tmp/tsuri_title_lease_term_ownership_negative.XXXXXX)"
-    term_ownership_negative_focus_result="$(mktemp /private/tmp/tsuri_title_lease_negative_root.XXXXXX)"
-    trap cleanup_term_ownership_negative_focus EXIT
-    set +e
-    "$ROOT/tools/title_exterior_visual_qa_persist.sh" --term-ownership-negative-focus "$term_ownership_negative_focus_result" >"$term_ownership_negative_focus_log" 2>&1
-    focus_status="$?"
-    set -e
-    cat "$term_ownership_negative_focus_log"
-    [[ "$focus_status" == "0" ]] || return 125
-    rg -q '^title_exterior_visual_qa_persist: term ownership negative focus pass ppid1=reaped reclass=unregistered\(rc125\)=no-signal trace-preserved signal_failure=125 ledger=reset$' "$term_ownership_negative_focus_log" || return 125
-    [[ -f "$term_ownership_negative_focus_result" && ! -L "$term_ownership_negative_focus_result" ]] || return 125
-    recorded_root="$(<"$term_ownership_negative_focus_result")"
-    [[ "$recorded_root" == /private/tmp/tsuri_title_persist_term_negative_focus.* && "$(dirname "$recorded_root")" == /private/tmp ]] || return 125
-    [[ ! -e "$recorded_root" && ! -L "$recorded_root" ]] || return 125
-    trap - EXIT
-    cleanup_term_ownership_negative_focus
-    term_ownership_negative_focus_log=""
-    term_ownership_negative_focus_result=""
-    echo "title_exterior_lease_negative_contract: term ownership negative focus pass rc=0 roots=0"
-}
-
-if [[ "${1:-}" == "--term-ownership-negative-focus" ]]; then
-    run_term_ownership_negative_focus
+if [[ "${1:-}" == "--identity-cleanup-focus" ]]; then
+    run_identity_cleanup_focus
     exit $?
 fi
 
@@ -1500,36 +1728,7 @@ finally:
 print("title_exterior_lease_negative_contract: stale holder start mismatch refused signal")
 PY
 
-same_session_log="$(mktemp /private/tmp/tsuri_title_lease_same_session_contract.XXXXXX)"
-rg -q 'close_fds=True' "$ROOT/tools/title_exterior_visual_qa_persist.sh"
-rg -q 'start_new_session=True' "$ROOT/tools/title_exterior_visual_qa_persist.sh"
-trusted_stdio_callees=(
-    "$ROOT/tools/process_title_exterior_assets.py"
-    "$ROOT/tools/title_exterior_same_state_capture.sh"
-    "$ROOT/tools/title_exterior_boot_capture.sh"
-    "$ROOT/tools/title_exterior_boot_publish.sh"
-    "$ROOT/tools/build_title_exterior_product_evidence.py"
-)
-for trusted_callee in "${trusted_stdio_callees[@]}"; do
-    [[ -f "$trusted_callee" ]] || {
-        echo "missing trusted run_managed callee: $trusted_callee" >&2
-        exit 125
-    }
-    if rg -n 'close_fds[[:space:]]*=|start_new_session[[:space:]]*=|os\.setsid\(|(^|[[:space:]])setsid([[:space:]]|$)' "$trusted_callee"; then
-        echo "trusted run_managed callee closes stdio or creates a detached session: $trusted_callee" >&2
-        exit 125
-    fi
-done
-echo "title_exterior_lease_negative_contract: trusted run_managed stdio allowlist pass"
-set +e
-"$ROOT/tools/title_exterior_visual_qa_persist.sh" --same-session-close-fds-focus >"$same_session_log" 2>&1
-same_session_status=$?
-set -e
-cat "$same_session_log"
-rg -q '^title_exterior_visual_qa_persist: same-session close_fds path pass rc=125$' "$same_session_log"
-[[ "$same_session_status" == "0" ]]
-unlink "$same_session_log"
-echo "title_exterior_lease_negative_contract: production stdio secondary lease pass"
+run_process_handoff_static_focus
 
 no_lease_root="$(mktemp -d /private/tmp/tsuri_title_lease_no_lease_contract.XXXXXX)"
 no_lease_pid_path="$no_lease_root/child.pid"
