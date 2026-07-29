@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import errno
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -14,11 +16,161 @@ import time
 
 
 RUNNER = Path(__file__).with_name("export_command_runner.py").resolve()
+RUNNER_SPEC = importlib.util.spec_from_file_location("export_command_runner_pure_fixture", RUNNER)
+assert RUNNER_SPEC is not None and RUNNER_SPEC.loader is not None
+sys.modules[RUNNER_SPEC.name] = importlib.util.module_from_spec(RUNNER_SPEC)
+runner = sys.modules[RUNNER_SPEC.name]
+RUNNER_SPEC.loader.exec_module(runner)
 NEGATIVE_LOG_CONTRACT = Path(__file__).with_name("export_negative_log_contract.py").resolve()
 EXPORT_SCRIPT = Path(__file__).with_name("export_launch_verify.sh").resolve()
 GUARD_SCRIPT = Path(__file__).with_name("title_visual_qa_guard_check.sh").resolve()
 PERSIST_CONTRACT_SCRIPT = Path(__file__).with_name("title_exterior_visual_qa_persist_contract.sh").resolve()
 PERSIST_SCRIPT = Path(__file__).with_name("title_exterior_visual_qa_persist.sh").resolve()
+
+
+def assert_precise_generation_boundary_fixtures() -> None:
+    """Exercise Darwin/Linux generation retirement and group-census boundaries."""
+    original_generation = runner._precise_generation_token
+    original_field = runner._process_field
+    original_kill = runner.os.kill
+    original_candidate_churn = runner._candidate_churn
+    original_getpgid = runner.os.getpgid
+    original_check_output = runner.subprocess.check_output
+    original_cdll = runner.ctypes.CDLL
+    original_platform = runner.sys.platform
+    original_verified_members = runner._verified_group_members
+    original_signal_saved_process = runner._signal_saved_process
+    original_killpg = runner.os.killpg
+    try:
+        def failed_generation(_process_id: int) -> str:
+            raise runner.OwnerLeaseError("fixture proc_pidinfo returned an unexpected size")
+
+        def boundary_field(process_id: int, field: str) -> str:
+            if field != "stat":
+                return "fixture"
+            states = {101: "Z", 102: "", 103: "S", 104: "", 105: "", 107: ""}
+            if process_id == 105:
+                raise runner.OwnerLeaseError("fixture state inspection failure")
+            return states[process_id]
+
+        kill_calls: list[tuple[int, int]] = []
+
+        def boundary_kill(process_id: int, signum: int) -> None:
+            kill_calls.append((process_id, signum))
+            if process_id == 101:
+                raise AssertionError("zombie generation failure probed kill(pid, 0)")
+            if process_id == 102:
+                raise ProcessLookupError
+            if process_id == 104:
+                raise PermissionError
+            if process_id == 107:
+                raise OSError("fixture unknown liveness result")
+
+        runner._precise_generation_token = failed_generation
+        runner._process_field = boundary_field
+        runner.os.kill = boundary_kill
+        runner._candidate_churn = lambda _pid: (_ for _ in ()).throw(
+            AssertionError("precise generation snapshot used kill0-only churn")
+        )
+
+        assert runner._precise_generation_snapshot(101) is None
+        assert runner._precise_generation_snapshot(102) is None
+        for process_id in (103, 104, 105, 107):
+            try:
+                runner._precise_generation_snapshot(process_id)
+            except runner.OwnerLeaseError:
+                pass
+            else:
+                raise AssertionError(f"uninspectable live PID was retired: {process_id}")
+        assert kill_calls == [(102, 0), (104, 0), (107, 0)]
+
+        class ProcPidInfoFixture:
+            argtypes = None
+            restype = None
+
+            def __call__(self, *_args):
+                runner.ctypes.set_errno(errno.ESRCH)
+                return 0
+
+        class LibprocFixture:
+            proc_pidinfo = ProcPidInfoFixture()
+
+        runner.ctypes.CDLL = lambda *_args, **_kwargs: LibprocFixture()
+        try:
+            runner._darwin_generation_token(106)
+        except runner.OwnerLeaseError:
+            pass
+        else:
+            raise AssertionError("Darwin returned_size=0/ESRCH was accepted")
+
+        group_fields = {
+            100: {"stat": "Z", "lstart": "leader", "command": "zombie-leader"},
+            101: {"stat": "S", "lstart": "descendant-a", "command": "live-a"},
+            102: {"stat": "S", "lstart": "descendant-b", "command": "live-b"},
+        }
+
+        def group_field(process_id: int, field: str) -> str:
+            return group_fields[process_id][field]
+
+        def group_generation(process_id: int) -> str:
+            if process_id == 100:
+                raise runner.OwnerLeaseError("fixture zombie leader proc_pidinfo failure")
+            return f"linux:{process_id}"
+
+        runner._process_field = group_field
+        runner._precise_generation_token = group_generation
+        runner.os.getpgid = lambda _pid: 700
+        runner.subprocess.check_output = lambda *_args, **_kwargs: "100 700\n101 700\n102 700\n"
+        members = runner._process_group_members(700)
+        assert [identity["pid"] for identity in members] == ["101", "102"]
+        assert [identity["generation"] for identity in members] == ["linux:101", "linux:102"]
+
+        saved_leader = {
+            "pid": "100", "start": "leader", "generation": "linux:100",
+            "command": "zombie-leader", "pgid": "700",
+        }
+        assert runner._leader_boundary_is_reserved(saved_leader) == "zombie"
+
+        runner.sys.platform = "darwin"
+        runner._verified_group_members = lambda *_args: []
+        runner._signal_saved_process = lambda *_args, **_kwargs: None
+        killpg_calls: list[tuple[int, int]] = []
+        runner.os.killpg = lambda process_group_id, signum: killpg_calls.append(
+            (process_group_id, signum)
+        )
+        untrusted_leader = {
+            "pid": "701", "start": "leader", "generation": "darwin:1:1",
+            "command": "leader", "pgid": "700",
+        }
+        try:
+            runner._signal_verified_group_once(
+                700, [], untrusted_leader, runner.signal.SIGTERM
+            )
+        except runner.OwnerLeaseError:
+            pass
+        else:
+            raise AssertionError("Darwin group signal accepted a non-PGID leader")
+        assert not killpg_calls
+    finally:
+        runner._precise_generation_token = original_generation
+        runner._process_field = original_field
+        runner.os.kill = original_kill
+        runner._candidate_churn = original_candidate_churn
+        runner.os.getpgid = original_getpgid
+        runner.subprocess.check_output = original_check_output
+        runner.ctypes.CDLL = original_cdll
+        runner.sys.platform = original_platform
+        runner._verified_group_members = original_verified_members
+        runner._signal_saved_process = original_signal_saved_process
+        runner.os.killpg = original_killpg
+
+
+if len(sys.argv) == 2 and sys.argv[1] == "--pure-generation-focus":
+    assert_precise_generation_boundary_fixtures()
+    print("export command runner pure generation fixtures: ok")
+    raise SystemExit(0)
+
+assert_precise_generation_boundary_fixtures()
 
 
 # 負fixtureのERRORは個別ログで検証し、正式exportの集約stdoutへreplayしない。
