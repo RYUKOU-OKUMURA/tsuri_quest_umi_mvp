@@ -655,6 +655,7 @@ expected_process_contract_diagnostics = (
     b"export_command_runner: handoff record already exists:",
     b"export_command_runner: handoff record parent contains a symlink:",
     b"export_command_runner: handoff record path is not a local regular-file target:",
+    b"export_command_runner: fixture ordinary Popen failure",
 )
 for diagnostic in expected_process_contract_diagnostics:
     assert diagnostic in process_contract.stderr, (diagnostic, process_contract.stderr)
