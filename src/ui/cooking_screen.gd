@@ -410,6 +410,7 @@ enum FlowState { COOK_SELECT, MEAL_RESULT, EXP_GAIN }
 
 const FOCUS_KIND_META := &"cooking_focus_kind"
 const FOCUS_ID_META := &"cooking_focus_id"
+const SEMANTIC_KEYBOARD_OWNER_META := &"semantic_keyboard_owner_path"
 
 var _flow_state := FlowState.COOK_SELECT
 var _selected_fish_id: String = ""
@@ -1147,6 +1148,7 @@ func _make_fish_hit_target(fish_id: String) -> Button:
 	hit_target.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
 	hit_target.focus_mode = Control.FOCUS_NONE
 	hit_target.mouse_filter = Control.MOUSE_FILTER_PASS
+	hit_target.set_meta(SEMANTIC_KEYBOARD_OWNER_META, NodePath(".."))
 	hit_target.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	hit_target.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	hit_target.size_flags_vertical = Control.SIZE_EXPAND_FILL

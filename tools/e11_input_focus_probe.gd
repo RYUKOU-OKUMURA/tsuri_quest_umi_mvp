@@ -27,6 +27,7 @@ const FORBIDDEN_KEY_SIGNATURES := {
 	# FIGHT中のSpace押下/離上はreeling専用。global acceptへ戻すと同時発火する。
 	&"ui_accept": [{"keycode": KEY_SPACE, "any_modifiers": true}],
 }
+const SEMANTIC_KEYBOARD_OWNER_META := &"semantic_keyboard_owner_path"
 const SCREEN_REGISTRY := [
 	{"id": "title", "state": "default", "script": "res://src/ui/title_screen.gd", "payload": {}, "cancel": {"kind": "none"}},
 	{"id": "harbor", "state": "default", "script": "res://src/ui/harbor_screen.gd", "payload": {}, "cancel": {"kind": "none"}},
@@ -320,6 +321,14 @@ func _scan_screen(entry: Dictionary, screen: Control) -> void:
 	var state_id := String(entry["state"])
 	var focusables: Array[Control] = []
 	_collect_focusables(screen, focusables)
+	var click_only_findings: Array[Dictionary] = []
+	var click_only_contract_errors: Array[Dictionary] = []
+	var click_only_elements := _audit_click_only_buttons(
+		screen_id,
+		screen,
+		click_only_findings,
+		click_only_contract_errors
+	)
 	var owner := get_viewport().gui_get_focus_owner()
 	var disabled_count := 0
 	var disabled_reached_count := 0
@@ -408,6 +417,8 @@ func _scan_screen(entry: Dictionary, screen: Control) -> void:
 		"state": state_id,
 		"initial_focus": initial_path,
 		"focusable_count": focusables.size(),
+		"click_only_count": click_only_elements.size(),
+		"click_only_elements": click_only_elements,
 		"reachable_count": reachable.size(),
 		"isolated_paths": isolated,
 		"cycle_count": cycle_count,
@@ -422,6 +433,8 @@ func _scan_screen(entry: Dictionary, screen: Control) -> void:
 		"cancel_contract": cancel_kind,
 		"elements": elements,
 	})
+	_findings.append_array(click_only_findings)
+	_harness_errors.append_array(click_only_contract_errors)
 	_findings.append_array(_classification_findings(screen_id, focusables.size(), initial_path, disabled_reached_count, isolated, missing_style_count, cancel_observed, cancel_observed_count, cancel_kind, accept_unobserved_paths))
 
 
@@ -566,10 +579,113 @@ func _cancel_property_matches(screen: Control, contract: Dictionary) -> bool:
 func _collect_focusables(node: Node, result: Array[Control]) -> void:
 	if node is Control:
 		var control := node as Control
-		if control.focus_mode != Control.FOCUS_NONE and control.is_visible_in_tree():
+		if control.focus_mode == Control.FOCUS_ALL and control.is_visible_in_tree():
 			result.append(control)
 	for child in node.get_children():
 		_collect_focusables(child, result)
+
+
+func _audit_click_only_buttons(
+	screen_id: String,
+	screen: Control,
+	product_findings: Array[Dictionary],
+	contract_errors: Array[Dictionary]
+) -> Array[Dictionary]:
+	var buttons: Array[BaseButton] = []
+	_collect_click_only_buttons(screen, buttons)
+	var elements: Array[Dictionary] = []
+	for button in buttons:
+		var path := str(screen.get_path_to(button))
+		var target := "%s:%s" % [screen_id, path]
+		var element := {
+			"path": path,
+			"class": button.get_class(),
+			"focus_mode": button.focus_mode,
+			"owner_path": "",
+			"owner_resolved_path": "",
+			"owner_focus_mode": Control.FOCUS_NONE,
+			"status": "unowned",
+		}
+		if not button.has_meta(SEMANTIC_KEYBOARD_OWNER_META):
+			product_findings.append(Common.finding(
+				"INPUT_CLICK_ONLY_KEYBOARD_OWNER_MISSING",
+				"P2",
+				target,
+				"mouse操作可能でfocus対象外のButtonにsemantic keyboard ownerがありません"
+			))
+			elements.append(element)
+			continue
+		var owner_value: Variant = button.get_meta(SEMANTIC_KEYBOARD_OWNER_META)
+		if typeof(owner_value) != TYPE_NODE_PATH:
+			element["status"] = "contract_error"
+			contract_errors.append(Common.finding(
+				"HARNESS_CLICK_ONLY_KEYBOARD_OWNER_CONTRACT",
+				"harness_error",
+				target,
+				"semantic keyboard owner metadataが相対NodePathではありません",
+				{"actual_type": type_string(typeof(owner_value))}
+			))
+			elements.append(element)
+			continue
+		var owner_path: NodePath = owner_value
+		element["owner_path"] = str(owner_path)
+		if owner_path.is_empty() or owner_path.is_absolute():
+			element["status"] = "contract_error"
+			contract_errors.append(Common.finding(
+				"HARNESS_CLICK_ONLY_KEYBOARD_OWNER_CONTRACT",
+				"harness_error",
+				target,
+				"semantic keyboard owner metadataは空でない相対NodePathである必要があります",
+				{"owner_path": str(owner_path)}
+			))
+			elements.append(element)
+			continue
+		var owner_node := button.get_node_or_null(owner_path)
+		var invalid_reasons: Array[String] = []
+		if owner_node == null:
+			invalid_reasons.append("unresolved")
+		elif not (owner_node is Control):
+			invalid_reasons.append("not_control")
+		else:
+			var owner_control := owner_node as Control
+			element["owner_focus_mode"] = owner_control.focus_mode
+			if not screen.is_ancestor_of(owner_control):
+				invalid_reasons.append("outside_screen")
+			else:
+				element["owner_resolved_path"] = str(screen.get_path_to(owner_control))
+			if not owner_control.is_visible_in_tree():
+				invalid_reasons.append("not_visible")
+			if owner_control is BaseButton and (owner_control as BaseButton).disabled:
+				invalid_reasons.append("disabled")
+			if owner_control.focus_mode != Control.FOCUS_ALL:
+				invalid_reasons.append("not_keyboard_focusable")
+		if invalid_reasons.is_empty():
+			element["status"] = "pass"
+		else:
+			element["status"] = "invalid_owner"
+			product_findings.append(Common.finding(
+				"INPUT_CLICK_ONLY_KEYBOARD_OWNER_INVALID",
+				"P2",
+				target,
+				"semantic keyboard ownerが同一画面内の可視・有効・FOCUS_ALL controlではありません",
+				{"owner_path": str(owner_path), "reasons": invalid_reasons}
+			))
+		elements.append(element)
+	return elements
+
+
+func _collect_click_only_buttons(node: Node, result: Array[BaseButton]) -> void:
+	if node is BaseButton:
+		var button := node as BaseButton
+		if (
+			button.is_visible_in_tree()
+			and not button.disabled
+			and button.mouse_filter != Control.MOUSE_FILTER_IGNORE
+			and button.focus_mode != Control.FOCUS_ALL
+		):
+			result.append(button)
+	for child in node.get_children():
+		_collect_click_only_buttons(child, result)
 
 
 func _neighbor_map(control: Control) -> Dictionary:
@@ -607,6 +723,145 @@ func _run_self_test() -> void:
 		_harness_errors.append(Common.finding("HARNESS_FIXTURE_GOOD", "harness_error", "fixture", "正常focus styleを異常分類しました"))
 	if not _fixture_is_abnormal(bad):
 		_harness_errors.append(Common.finding("HARNESS_FIXTURE_BAD", "harness_error", "fixture", "異常focus styleを正常分類しました"))
+	var click_fixture := Control.new()
+	click_fixture.name = "ClickOnlyFixture"
+	add_child(click_fixture)
+	var valid_owner := Button.new()
+	valid_owner.name = "ValidOwner"
+	valid_owner.focus_mode = Control.FOCUS_ALL
+	click_fixture.add_child(valid_owner)
+	var nonfocus_owner := Control.new()
+	nonfocus_owner.name = "NonfocusOwner"
+	nonfocus_owner.focus_mode = Control.FOCUS_NONE
+	click_fixture.add_child(nonfocus_owner)
+	var click_owner := Control.new()
+	click_owner.name = "ClickOwner"
+	click_owner.focus_mode = Control.FOCUS_CLICK
+	click_fixture.add_child(click_owner)
+	var unowned_proxy := Button.new()
+	unowned_proxy.name = "UnownedProxy"
+	unowned_proxy.focus_mode = Control.FOCUS_NONE
+	click_fixture.add_child(unowned_proxy)
+	var valid_proxy := Button.new()
+	valid_proxy.name = "ValidProxy"
+	valid_proxy.focus_mode = Control.FOCUS_NONE
+	valid_proxy.set_meta(SEMANTIC_KEYBOARD_OWNER_META, NodePath("../ValidOwner"))
+	click_fixture.add_child(valid_proxy)
+	var missing_owner_proxy := Button.new()
+	missing_owner_proxy.name = "MissingOwnerProxy"
+	missing_owner_proxy.focus_mode = Control.FOCUS_NONE
+	missing_owner_proxy.set_meta(SEMANTIC_KEYBOARD_OWNER_META, NodePath("../MissingOwner"))
+	click_fixture.add_child(missing_owner_proxy)
+	var nonfocus_owner_proxy := Button.new()
+	nonfocus_owner_proxy.name = "NonfocusOwnerProxy"
+	nonfocus_owner_proxy.focus_mode = Control.FOCUS_NONE
+	nonfocus_owner_proxy.set_meta(SEMANTIC_KEYBOARD_OWNER_META, NodePath("../NonfocusOwner"))
+	click_fixture.add_child(nonfocus_owner_proxy)
+	var click_owner_proxy := Button.new()
+	click_owner_proxy.name = "ClickOwnerProxy"
+	click_owner_proxy.focus_mode = Control.FOCUS_NONE
+	click_owner_proxy.set_meta(SEMANTIC_KEYBOARD_OWNER_META, NodePath("../ClickOwner"))
+	click_fixture.add_child(click_owner_proxy)
+	var click_focus_proxy := Button.new()
+	click_focus_proxy.name = "ClickFocusProxy"
+	click_focus_proxy.focus_mode = Control.FOCUS_CLICK
+	click_fixture.add_child(click_focus_proxy)
+	var click_findings: Array[Dictionary] = []
+	var click_contract_errors: Array[Dictionary] = []
+	var click_fixture_focusables: Array[Control] = []
+	_collect_focusables(click_fixture, click_fixture_focusables)
+	var click_elements := _audit_click_only_buttons(
+		"fixture_click",
+		click_fixture,
+		click_findings,
+		click_contract_errors
+	)
+	var click_statuses := {}
+	for element in click_elements:
+		click_statuses[String(element["path"])] = String(element["status"])
+	var click_findings_by_target := {}
+	for finding in click_findings:
+		click_findings_by_target[String(finding["target"])] = finding
+	if click_fixture_focusables.size() != 1 or click_fixture_focusables[0] != valid_owner or click_fixture_focusables.has(click_focus_proxy):
+		_harness_errors.append(Common.finding("HARNESS_FOCUS_CLICK_EXCLUDED", "harness_error", "fixture", "FOCUS_CLICK controlをkeyboard focusable母集合から除外できません", {"actual_count": click_fixture_focusables.size()}))
+	if not click_contract_errors.is_empty():
+		_harness_errors.append(Common.finding("HARNESS_CLICK_ONLY_CONTRACT_FIXTURE", "harness_error", "fixture", "有効なclick-only fixtureでcontract errorが発生しました", {"errors": click_contract_errors}))
+	var unowned_finding := click_findings_by_target.get("fixture_click:UnownedProxy", {}) as Dictionary
+	if String(unowned_finding.get("code", "")) != "INPUT_CLICK_ONLY_KEYBOARD_OWNER_MISSING":
+		_harness_errors.append(Common.finding("HARNESS_CLICK_ONLY_UNOWNED", "harness_error", "fixture", "owner未指定のclick-only Buttonをfindingに分類できません"))
+	if click_statuses.get("ValidProxy", "") != "pass" or click_findings_by_target.has("fixture_click:ValidProxy"):
+		_harness_errors.append(Common.finding("HARNESS_CLICK_ONLY_VALID_OWNER", "harness_error", "fixture", "有効なsemantic keyboard owner proxyをpassに分類できません", {"statuses": click_statuses}))
+	var invalid_owner_expectations := {
+		"fixture_click:MissingOwnerProxy": "unresolved",
+		"fixture_click:NonfocusOwnerProxy": "not_keyboard_focusable",
+		"fixture_click:ClickOwnerProxy": "not_keyboard_focusable",
+	}
+	for invalid_target in invalid_owner_expectations:
+		var invalid_finding := click_findings_by_target.get(invalid_target, {}) as Dictionary
+		var evidence := invalid_finding.get("evidence", {}) as Dictionary
+		var reasons := evidence.get("reasons", []) as Array
+		var expected_reason := String(invalid_owner_expectations[invalid_target])
+		if String(invalid_finding.get("code", "")) != "INPUT_CLICK_ONLY_KEYBOARD_OWNER_INVALID" or not reasons.has(expected_reason):
+			_harness_errors.append(Common.finding("HARNESS_CLICK_ONLY_INVALID_OWNER", "harness_error", "fixture", "無効なsemantic keyboard ownerをfindingに分類できません", {"target": invalid_target, "expected_reason": expected_reason, "findings": click_findings}))
+	var click_focus_finding := click_findings_by_target.get("fixture_click:ClickFocusProxy", {}) as Dictionary
+	if String(click_focus_finding.get("code", "")) != "INPUT_CLICK_ONLY_KEYBOARD_OWNER_MISSING" or click_statuses.get("ClickFocusProxy", "") != "unowned":
+		_harness_errors.append(Common.finding("HARNESS_CLICK_ONLY_FOCUS_CLICK_PROXY", "harness_error", "fixture", "FOCUS_CLICK Buttonをkeyboard owner必須の母集合へ列挙できません", {"statuses": click_statuses, "findings": click_findings}))
+	remove_child(click_fixture)
+	click_fixture.queue_free()
+	var cooking_script := load("res://src/ui/cooking_screen.gd") as Script
+	var cooking_fixture := cooking_script.new() as Control if cooking_script != null else null
+	if cooking_fixture == null or not cooking_fixture.has_method("_make_fish_hit_target"):
+		_harness_errors.append(Common.finding("HARNESS_COOKING_CLICK_FACTORY_LOAD", "harness_error", "fixture", "CookingScreenのfish hit target factoryを生成できません"))
+		if cooking_fixture != null:
+			cooking_fixture.free()
+	else:
+		cooking_fixture.name = "CookingProductionFixture"
+		add_child(cooking_fixture)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var production_owner := Control.new()
+		production_owner.name = "SelfTestFishCard"
+		production_owner.focus_mode = Control.FOCUS_ALL
+		cooking_fixture.add_child(production_owner)
+		var production_hit_target := cooking_fixture.call("_make_fish_hit_target", "aji") as Button
+		if production_hit_target == null:
+			_harness_errors.append(Common.finding("HARNESS_COOKING_CLICK_FACTORY_TARGET", "harness_error", "fixture", "CookingScreen factoryがButtonを返しません"))
+		else:
+			production_owner.add_child(production_hit_target)
+			await get_tree().process_frame
+			var production_findings: Array[Dictionary] = []
+			var production_contract_errors: Array[Dictionary] = []
+			var production_elements := _audit_click_only_buttons(
+				"fixture_production_cooking",
+				cooking_fixture,
+				production_findings,
+				production_contract_errors
+			)
+			var expected_hit_path := str(cooking_fixture.get_path_to(production_hit_target))
+			var expected_owner_path := str(cooking_fixture.get_path_to(production_owner))
+			var production_element := production_elements[0] as Dictionary if production_elements.size() == 1 else {}
+			if (
+				production_elements.size() != 1
+				or String(production_element.get("path", "")) != expected_hit_path
+				or String(production_element.get("status", "")) != "pass"
+				or String(production_element.get("owner_resolved_path", "")) != expected_owner_path
+				or not production_findings.is_empty()
+				or not production_contract_errors.is_empty()
+			):
+				_harness_errors.append(Common.finding(
+					"HARNESS_COOKING_CLICK_FACTORY_CONTRACT",
+					"harness_error",
+					"fixture",
+					"本番CookingScreenのfish hit targetがsemantic keyboard owner契約を満たしません",
+					{
+						"expected_hit_path": expected_hit_path,
+						"expected_owner_path": expected_owner_path,
+						"elements": production_elements,
+						"findings": production_findings,
+						"contract_errors": production_contract_errors,
+					}
+				))
+		await _discard_probe_screen(cooking_fixture)
 	var good_graph := {"a": {"ui_right": "b"}, "b": {"ui_left": "a"}}
 	var good_reachable := _reachable_paths("a", good_graph)
 	if good_reachable.size() != 2 or _cycle_count(good_graph, good_reachable) == 0:
