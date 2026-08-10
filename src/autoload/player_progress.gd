@@ -125,6 +125,9 @@ var difficulty_id: String = GameData.DEFAULT_DIFFICULTY_ID
 # smoke / preview / audit（res://tools/ 配下のシーン起動）から本番セーブを守るフラグ。
 # true の間はディスクへの読み書きを一切行わない。
 var _sandbox_mode := false
+# title_input_smoke 専用。sandbox 中の表示状態だけをメモリ上で再現し、
+# 実セーブartifactは一切読み書きしない。
+var _sandbox_save_slot_fixtures: Dictionary = {}
 var _known_title_ids: Array[String] = []
 # save_system_smoke 専用。通常実行では空文字のままにする。
 var _save_failure_injection_stage := ""
@@ -185,6 +188,34 @@ func is_sandbox_mode() -> bool:
 	return _sandbox_mode
 
 
+func _set_sandbox_save_slot_fixture(slot_id: int, artifacts: Dictionary) -> bool:
+	if not _sandbox_mode or slot_id < 1 or slot_id > SAVE_SLOT_COUNT:
+		return false
+	var fixture: Dictionary = {}
+	for artifact_name in ["main", "backup", "tmp"]:
+		if not artifacts.has(artifact_name):
+			continue
+		var artifact = artifacts[artifact_name]
+		fixture[artifact_name] = (
+			artifact.duplicate(true)
+			if artifact is Dictionary or artifact is Array
+			else artifact
+		)
+	_sandbox_save_slot_fixtures[slot_id] = fixture
+	return true
+
+
+func _clear_sandbox_save_slot_fixtures() -> void:
+	_sandbox_save_slot_fixtures.clear()
+
+
+func _sandbox_save_slot_fixture(slot_id: int) -> Dictionary:
+	if not _sandbox_mode:
+		return {}
+	var fixture = _sandbox_save_slot_fixtures.get(_normalized_slot(slot_id), {})
+	return Dictionary(fixture) if typeof(fixture) == TYPE_DICTIONARY else {}
+
+
 func is_save_storage_blocked() -> bool:
 	return not _save_storage_ready
 
@@ -218,9 +249,12 @@ func current_tmp_path() -> String:
 
 
 func has_save_file(slot_id: int = -1) -> bool:
-	if _sandbox_mode or not _save_storage_ready:
+	if not _save_storage_ready:
 		return false
 	var resolved_slot := active_save_slot if slot_id < 1 else _normalized_slot(slot_id)
+	if _sandbox_mode:
+		var fixture := _sandbox_save_slot_fixture(resolved_slot)
+		return fixture.has("main") or fixture.has("backup")
 	return FileAccess.file_exists(_slot_save_path(resolved_slot)) or FileAccess.file_exists(
 		_slot_backup_path(resolved_slot)
 	)
@@ -237,31 +271,24 @@ func future_save_guard_status(slot_id: int = -1) -> Dictionary:
 			"reason": "storage_blocked",
 			"path": "",
 		}
-	for path in _slot_save_paths(resolved_slot):
-		var data := _read_save_dictionary(path)
-		if not data.has("version"):
-			continue
-		var version_value = data["version"]
-		var version_type := typeof(version_value)
-		if version_type != TYPE_INT and version_type != TYPE_FLOAT:
-			return {
-				"guarded": true,
-				"slot_id": resolved_slot,
-				"version": version_value,
-				"version_type": version_type,
-				"reason": "unknown_version_type",
-				"path": path,
-			}
-		var version := float(version_value)
-		if version > SAVE_VERSION:
-			return {
-				"guarded": true,
-				"slot_id": resolved_slot,
-				"version": version,
-				"version_type": version_type,
-				"reason": "future_version",
-				"path": path,
-			}
+	if _sandbox_mode:
+		var fixture := _sandbox_save_slot_fixture(resolved_slot)
+		for artifact_name in ["main", "backup", "tmp"]:
+			if not fixture.has(artifact_name):
+				continue
+			var fixture_guard := _future_save_guard_for_data(
+				fixture[artifact_name], resolved_slot, ""
+			)
+			if not fixture_guard.is_empty():
+				return fixture_guard
+	else:
+		for path in _slot_save_paths(resolved_slot):
+			# main でguardが確定した場合はbackup/tmpへ触れない遅延I/O契約を維持する。
+			var file_guard := _future_save_guard_for_data(
+				_read_save_dictionary(path), resolved_slot, path
+			)
+			if not file_guard.is_empty():
+				return file_guard
 	return {
 		"guarded": false,
 		"slot_id": resolved_slot,
@@ -270,6 +297,38 @@ func future_save_guard_status(slot_id: int = -1) -> Dictionary:
 		"reason": "",
 		"path": "",
 	}
+
+
+func _future_save_guard_for_data(
+	data_variant: Variant, resolved_slot: int, candidate_path: String
+) -> Dictionary:
+	if typeof(data_variant) != TYPE_DICTIONARY:
+		return {}
+	var data := Dictionary(data_variant)
+	if not data.has("version"):
+		return {}
+	var version_value = data["version"]
+	var version_type := typeof(version_value)
+	if version_type != TYPE_INT and version_type != TYPE_FLOAT:
+		return {
+			"guarded": true,
+			"slot_id": resolved_slot,
+			"version": version_value,
+			"version_type": version_type,
+			"reason": "unknown_version_type",
+			"path": candidate_path,
+		}
+	var version := float(version_value)
+	if version > SAVE_VERSION:
+		return {
+			"guarded": true,
+			"slot_id": resolved_slot,
+			"version": version,
+			"version_type": version_type,
+			"reason": "future_version",
+			"path": candidate_path,
+		}
+	return {}
 
 
 func is_future_save_version_guarded(slot_id: int = -1) -> bool:
@@ -370,13 +429,17 @@ func save_slot_artifact_status(slot_id: int) -> Dictionary:
 			"any_artifact": false,
 		}
 	if _sandbox_mode:
+		var fixture := _sandbox_save_slot_fixture(slot_id)
+		var main_exists := fixture.has("main")
+		var backup_exists := fixture.has("backup")
+		var tmp_exists := fixture.has("tmp")
 		return {
 			"slot_id": slot_id,
 			"valid_slot": true,
-			"main": false,
-			"backup": false,
-			"tmp": false,
-			"any_artifact": false,
+			"main": main_exists,
+			"backup": backup_exists,
+			"tmp": tmp_exists,
+			"any_artifact": main_exists or backup_exists or tmp_exists,
 		}
 	var paths := _slot_save_paths(slot_id)
 	var main_exists := FileAccess.file_exists(paths[0])
@@ -418,7 +481,7 @@ func save_slot_summary(slot_id: int) -> Dictionary:
 	)
 	var updated_unix := 0
 	var selected_path := String(selection.get("path", ""))
-	if not selected_path.is_empty():
+	if not _sandbox_mode and not selected_path.is_empty():
 		updated_unix = int(FileAccess.get_modified_time(selected_path))
 	var summary_level := 1
 	var summary_money := 500
@@ -1400,7 +1463,32 @@ func load_game() -> void:
 
 func _select_save_candidate(slot_id: int) -> Dictionary:
 	if _sandbox_mode:
-		return {"found": false, "has_artifact": false, "source": "", "path": "", "data": {}}
+		var fixture := _sandbox_save_slot_fixture(slot_id)
+		var has_artifact := false
+		for source in ["main", "backup"]:
+			if not fixture.has(source):
+				continue
+			has_artifact = true
+			var data_variant = fixture[source]
+			if typeof(data_variant) != TYPE_DICTIONARY:
+				continue
+			var data := Dictionary(data_variant)
+			if not _is_valid_save_candidate(data):
+				continue
+			return {
+				"found": true,
+				"has_artifact": true,
+				"source": source,
+				"path": "",
+				"data": data,
+			}
+		return {
+			"found": false,
+			"has_artifact": has_artifact,
+			"source": "",
+			"path": "",
+			"data": {},
+		}
 	var has_artifact := false
 	var candidates := [
 		{"source": "main", "path": _slot_save_path(slot_id)},

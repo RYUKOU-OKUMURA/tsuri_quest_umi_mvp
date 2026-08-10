@@ -13,6 +13,7 @@ func _ready() -> void:
 		return
 	PlayerProgress._sandbox_mode = true
 	_reset_fixture()
+	_verify_sandbox_fixture_contract()
 	await _verify_normal_and_modal_input()
 	await _verify_storage_blocked_focus()
 	await _verify_future_guard_focus()
@@ -24,6 +25,131 @@ func _ready() -> void:
 		return
 	print("title_input_smoke: ok")
 	get_tree().quit(0)
+
+
+func _verify_sandbox_fixture_contract() -> void:
+	_reset_fixture()
+	var empty_artifacts := PlayerProgress.save_slot_artifact_status(1)
+	var empty_summary := PlayerProgress.save_slot_summary(1)
+	_expect(not PlayerProgress.has_save_file(1), "empty fixture should not expose a save")
+	_expect(
+		not bool(empty_artifacts.get("main", true))
+		and not bool(empty_artifacts.get("backup", true))
+		and not bool(empty_artifacts.get("tmp", true))
+		and not bool(empty_artifacts.get("any_artifact", true)),
+		"empty fixture should expose no artifact"
+	)
+	_expect(not bool(empty_summary.get("has_save", true)), "empty fixture summary should be empty")
+	_expect(not bool(empty_summary.get("candidate_valid", true)), "empty fixture should have no candidate")
+	_expect(not bool(empty_summary.get("invalid_artifact", true)), "empty fixture should not be invalid")
+	_expect(not PlayerProgress.is_future_save_version_guarded(1), "empty fixture should not be guarded")
+	_expect(int(empty_summary.get("updated_unix", -1)) == 0, "empty fixture should have no disk timestamp")
+
+	_reset_fixture()
+	_set_slot_fixture(1, {
+		"backup": {
+			"version": PlayerProgress.SAVE_VERSION,
+			"level": 9,
+			"money": 9000,
+			"play_seconds": 90.0,
+		},
+	})
+	var backup_artifacts := PlayerProgress.save_slot_artifact_status(1)
+	var backup_summary := PlayerProgress.save_slot_summary(1)
+	_expect(PlayerProgress.has_save_file(1), "backup fixture should expose a save")
+	_expect(
+		not bool(backup_artifacts.get("main", true))
+		and bool(backup_artifacts.get("backup", false))
+		and not bool(backup_artifacts.get("tmp", true))
+		and bool(backup_artifacts.get("any_artifact", false)),
+		"backup fixture artifact flags should stay consistent"
+	)
+	_expect(
+		bool(backup_summary.get("has_save", false))
+		and bool(backup_summary.get("candidate_valid", false))
+		and not bool(backup_summary.get("invalid_artifact", true)),
+		"valid backup should be the summary candidate"
+	)
+	_expect(int(backup_summary.get("level", 0)) == 9, "backup summary should use backup data")
+	_expect(int(backup_summary.get("updated_unix", -1)) == 0, "backup fixture should not read a disk timestamp")
+
+	_reset_fixture()
+	_set_slot_fixture(1, {
+		"tmp": {"version": PlayerProgress.SAVE_VERSION, "level": 7},
+	})
+	var tmp_artifacts := PlayerProgress.save_slot_artifact_status(1)
+	var tmp_summary := PlayerProgress.save_slot_summary(1)
+	_expect(not PlayerProgress.has_save_file(1), "tmp-only fixture should not expose a loadable save")
+	_expect(
+		not bool(tmp_artifacts.get("main", true))
+		and not bool(tmp_artifacts.get("backup", true))
+		and bool(tmp_artifacts.get("tmp", false))
+		and bool(tmp_artifacts.get("any_artifact", false)),
+		"tmp-only fixture should still expose its artifact"
+	)
+	_expect(
+		not bool(tmp_summary.get("has_save", true))
+		and not bool(tmp_summary.get("candidate_valid", true))
+		and not bool(tmp_summary.get("invalid_artifact", true)),
+		"tmp-only fixture should not become a summary candidate"
+	)
+	_expect(int(tmp_summary.get("updated_unix", -1)) == 0, "tmp-only fixture should not read a disk timestamp")
+
+	_reset_fixture()
+	_set_slot_fixture(1, {
+		"main": {"version": "unknown", "level": 11},
+		"backup": {"version": PlayerProgress.SAVE_VERSION, "level": 6},
+	})
+	var unknown_guard := PlayerProgress.future_save_guard_status(1)
+	var unknown_artifacts := PlayerProgress.save_slot_artifact_status(1)
+	var unknown_summary := PlayerProgress.save_slot_summary(1)
+	_expect(PlayerProgress.has_save_file(1), "unknown-version main should still be an artifact")
+	_expect(
+		bool(unknown_artifacts.get("main", false))
+		and bool(unknown_artifacts.get("backup", false))
+		and bool(unknown_artifacts.get("any_artifact", false)),
+		"unknown-version fixture should expose both artifacts"
+	)
+	_expect(bool(unknown_guard.get("guarded", false)), "unknown version type should be guarded")
+	_expect(
+		String(unknown_guard.get("reason", "")) == "unknown_version_type",
+		"unknown version guard should retain its reason"
+	)
+	_expect(String(unknown_guard.get("path", "x")).is_empty(), "fixture guard should have no disk path")
+	_expect(
+		bool(unknown_summary.get("has_save", false))
+		and bool(unknown_summary.get("candidate_valid", false))
+		and not bool(unknown_summary.get("invalid_artifact", true))
+		and bool(unknown_summary.get("future_guarded", false)),
+		"unknown-version summary should match save and guard state"
+	)
+	_expect(int(unknown_summary.get("updated_unix", -1)) == 0, "guarded fixture should not read a disk timestamp")
+
+	_reset_fixture()
+	_set_slot_fixture(1, {
+		"main": {"version": PlayerProgress.SAVE_VERSION, "level": {}},
+		"backup": {
+			"version": PlayerProgress.SAVE_VERSION,
+			"level": 15,
+			"money": 15000,
+		},
+	})
+	var fallback_artifacts := PlayerProgress.save_slot_artifact_status(1)
+	var fallback_summary := PlayerProgress.save_slot_summary(1)
+	_expect(PlayerProgress.has_save_file(1), "main and backup fixtures should expose a save")
+	_expect(
+		bool(fallback_artifacts.get("main", false))
+		and bool(fallback_artifacts.get("backup", false)),
+		"fallback fixture should expose both artifacts"
+	)
+	_expect(
+		bool(fallback_summary.get("candidate_valid", false))
+		and not bool(fallback_summary.get("invalid_artifact", true)),
+		"valid backup should recover an invalid main"
+	)
+	_expect(int(fallback_summary.get("level", 0)) == 15, "fallback summary should use valid backup data")
+	_expect(int(fallback_summary.get("updated_unix", -1)) == 0, "fallback fixture should not read a disk timestamp")
+	_reset_fixture()
 
 
 func _verify_normal_and_modal_input() -> void:
@@ -86,7 +212,7 @@ func _verify_storage_blocked_focus() -> void:
 
 func _verify_future_guard_focus() -> void:
 	_reset_fixture()
-	_write_slot_main(1, {"version": PlayerProgress.SAVE_VERSION + 1, "level": 8})
+	_set_slot_main_fixture(1, {"version": PlayerProgress.SAVE_VERSION + 1, "level": 8})
 	var screen := await _make_screen()
 	_expect(_focus_owner() == screen._slot_buttons[0], "future guard should focus the guarded slot safely")
 	_expect(screen._continue_button.disabled and screen._new_button.disabled, "future guard should disable destructive actions")
@@ -98,7 +224,7 @@ func _verify_future_guard_focus() -> void:
 
 func _verify_invalid_artifact_focus() -> void:
 	_reset_fixture()
-	_write_slot_main(1, {"version": PlayerProgress.SAVE_VERSION, "level": {}})
+	_set_slot_main_fixture(1, {"version": PlayerProgress.SAVE_VERSION, "level": {}})
 	var screen := await _make_screen()
 	_expect(_focus_owner() == screen._slot_buttons[0], "invalid artifact should focus the affected slot safely")
 	_expect(screen._continue_button.disabled and screen._new_button.disabled, "invalid artifact should disable destructive actions")
@@ -110,7 +236,7 @@ func _verify_invalid_artifact_focus() -> void:
 
 func _verify_occupied_overwrite_focus() -> void:
 	_reset_fixture()
-	_write_slot_main(1, {
+	_set_slot_main_fixture(1, {
 		"version": PlayerProgress.SAVE_VERSION,
 		"level": 12,
 		"money": 12450,
@@ -232,24 +358,18 @@ func _reset_fixture() -> void:
 	PlayerProgress._save_storage_ready = true
 	PlayerProgress._save_storage_block_message = ""
 	PlayerProgress.active_save_slot = PlayerProgress.DEFAULT_SAVE_SLOT
-	for slot_id in range(1, PlayerProgress.SAVE_SLOT_COUNT + 1):
-		for path in PlayerProgress._slot_save_paths(slot_id):
-			if FileAccess.file_exists(path):
-				DirAccess.remove_absolute(path)
+	PlayerProgress._clear_sandbox_save_slot_fixtures()
 
 
-func _write_slot_main(slot_id: int, data: Dictionary) -> void:
-	var path := PlayerProgress._slot_save_paths(slot_id)[0]
-	var error := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
-	_expect(error == OK or error == ERR_ALREADY_EXISTS, "fixture directory should be writable")
-	var file := FileAccess.open(path, FileAccess.WRITE)
-	_expect(file != null, "fixture save should open")
-	if file == null:
-		return
-	file.store_string(JSON.stringify(data, "\t"))
-	var write_error := file.get_error()
-	file.close()
-	_expect(write_error == OK, "fixture save should be written")
+func _set_slot_main_fixture(slot_id: int, data: Dictionary) -> void:
+	_set_slot_fixture(slot_id, {"main": data})
+
+
+func _set_slot_fixture(slot_id: int, artifacts: Dictionary) -> void:
+	_expect(
+		PlayerProgress._set_sandbox_save_slot_fixture(slot_id, artifacts),
+		"sandbox fixture should be installed in memory"
+	)
 
 
 func _isolated_home_is_safe() -> bool:
