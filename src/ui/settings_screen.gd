@@ -85,7 +85,7 @@ func _build_screen() -> void:
 	_se_value_label = panel.get_node("SE_Value") as Label
 	_build_delete_block(panel)
 
-	var hint := make_screen_label("↑↓ 項目を選ぶ　←→ 音量を変える　Esc / B 戻る", 16, Palette.TEXT_BONE, false, 2, Palette.TEXT_OUTLINE_DARK)
+	var hint := make_screen_label("↑↓ 項目を選ぶ　←→ 音量を変える　Esc 戻る", 16, Palette.TEXT_BONE, false, 2, Palette.TEXT_OUTLINE_DARK)
 	hint.name = "SettingsInputHint"
 	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	hint.vertical_alignment = VERTICAL_ALIGNMENT_CENTER

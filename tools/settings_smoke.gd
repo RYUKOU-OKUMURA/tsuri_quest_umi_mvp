@@ -154,6 +154,9 @@ func _verify_defaults_and_input_contract() -> void:
 	_expect(screen._bgm_value_label.text == "80%", "default BGM percentage should be visible")
 	_expect(screen._se_value_label.text == "80%", "default SE percentage should be visible")
 	_expect(screen._return_button.text == "タイトルへ戻る", "title entry should restore title return label")
+	var input_hint := screen.find_child("SettingsInputHint", true, false) as Label
+	_expect(input_hint != null and input_hint.text.contains("Esc 戻る"), "input hint should document the Escape return action")
+	_expect(input_hint != null and not input_hint.text.contains("/ B"), "input hint must not advertise unsupported B input")
 	_expect(screen._bgm_slider.focus_neighbor_bottom == screen._bgm_slider.get_path_to(screen._se_slider), "BGM focus should lead to SE")
 	_expect(screen._se_slider.focus_neighbor_bottom == screen._se_slider.get_path_to(screen._fullscreen_button), "SE focus should lead to fullscreen")
 	_expect(screen._fullscreen_button != null, "settings should expose fullscreen toggle")
