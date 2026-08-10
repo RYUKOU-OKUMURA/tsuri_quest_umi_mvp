@@ -34,6 +34,12 @@ for slot in asa_mazume daytime night; do
     "$GODOT" --path "$ROOT" "res://tools/fishing_time_slot_preview.tscn"
 done
 
+python3 "$ROOT/tools/validate_visual_qa_images.py" \
+  --label "fishing time slot states" \
+  /tmp/tsuri_fishing_time_slot_asa_mazume.png \
+  /tmp/tsuri_fishing_time_slot_daytime.png \
+  /tmp/tsuri_fishing_time_slot_night.png
+
 echo "==> Build fishing time slot comparison"
 python3 - <<'PY'
 from pathlib import Path

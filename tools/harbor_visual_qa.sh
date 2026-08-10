@@ -36,6 +36,7 @@ mkdir -p "$GODOT_HOME"
 rm -f /tmp/tsuri_harbor_asa_mazume.png \
   /tmp/tsuri_harbor_daytime.png \
   /tmp/tsuri_harbor_daytime_no_meal.png \
+  /tmp/tsuri_harbor_contract_daytime_no_meal.png \
   /tmp/tsuri_harbor_night.png \
   /tmp/tsuri_harbor_time_slot_compare.png \
   /tmp/tsuri_harbor_daytime_after_mock.png \
@@ -55,6 +56,12 @@ for slot in asa_mazume daytime night; do
     TSURI_HARBOR_OUT="/tmp/tsuri_harbor_${slot}.png" \
     "$GODOT" --path "$ROOT" "res://tools/harbor_preview.tscn"
 done
+
+python3 "$ROOT/tools/validate_visual_qa_images.py" \
+  --label "harbor time slot states" \
+  /tmp/tsuri_harbor_asa_mazume.png \
+  /tmp/tsuri_harbor_daytime.png \
+  /tmp/tsuri_harbor_night.png
 
 echo "==> Capture settings/title header interaction states"
 for state in normal hover pressed focus; do
@@ -78,6 +85,13 @@ for state in normal hover pressed focus; do
   fi
 done
 
+python3 "$ROOT/tools/validate_visual_qa_images.py" \
+  --label "harbor header interaction states" \
+  /tmp/tsuri_harbor_header_normal.png \
+  /tmp/tsuri_harbor_header_hover.png \
+  /tmp/tsuri_harbor_header_pressed.png \
+  /tmp/tsuri_harbor_header_focus.png
+
 echo "==> Capture daytime preview without a meal effect"
 HOME="$GODOT_HOME" \
   TSURI_HARBOR_SEED=departure_spacing_compare \
@@ -86,6 +100,20 @@ HOME="$GODOT_HOME" \
   TSURI_HARBOR_NO_MEAL=1 \
   TSURI_HARBOR_OUT=/tmp/tsuri_harbor_daytime_no_meal.png \
   "$GODOT" --path "$ROOT" "res://tools/harbor_preview.tscn"
+
+echo "==> Capture matched daytime state without a meal effect"
+HOME="$GODOT_HOME" \
+  TSURI_HARBOR_SEED=standard \
+  TSURI_HARBOR_LEVEL=30 \
+  TSURI_HARBOR_TIME_SLOT_ID=daytime \
+  TSURI_HARBOR_NO_MEAL=1 \
+  TSURI_HARBOR_OUT=/tmp/tsuri_harbor_contract_daytime_no_meal.png \
+  "$GODOT" --path "$ROOT" "res://tools/harbor_preview.tscn"
+
+python3 "$ROOT/tools/validate_visual_qa_images.py" \
+  --label "harbor meal effect states" \
+  /tmp/tsuri_harbor_daytime.png \
+  /tmp/tsuri_harbor_contract_daytime_no_meal.png
 
 echo "==> Build harbor time slot comparison"
 python3 - <<'PY'

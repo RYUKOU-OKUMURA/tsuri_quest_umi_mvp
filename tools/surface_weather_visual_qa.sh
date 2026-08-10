@@ -31,6 +31,14 @@ rm -f /tmp/tsuri_surface_weather_sunny.png \
 echo "==> Capture surface weather previews"
 HOME="$GODOT_HOME" "$GODOT" --path "$ROOT" "res://tools/surface_weather_preview.tscn"
 
+python3 "$ROOT/tools/validate_visual_qa_images.py" \
+  --label "surface weather states" \
+  /tmp/tsuri_surface_weather_sunny.png \
+  /tmp/tsuri_surface_weather_partly_cloudy.png \
+  /tmp/tsuri_surface_weather_cloudy.png \
+  /tmp/tsuri_surface_weather_rain.png \
+  /tmp/tsuri_surface_weather_fog.png
+
 echo "==> Build surface weather comparison"
 python3 - <<'PY'
 from pathlib import Path

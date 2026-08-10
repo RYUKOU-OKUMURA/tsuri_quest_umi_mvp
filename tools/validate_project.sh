@@ -21,6 +21,7 @@ python3 "$ROOT/tools/audit_fish_asset_duplicates.py"
 python3 "$ROOT/tools/audit_fish_sheet_contract.py"
 HOME="$GODOT_HOME" "$GODOT" --headless --path "$ROOT" "res://tools/fish_catalog_asset_audit.tscn"
 python3 "$ROOT/tools/audit_product_identifiers.py"
+python3 "$ROOT/tools/validate_visual_qa_images_self_test.py"
 python3 "$ROOT/tools/audit_licensing_docs.py" --self-test
 python3 "$ROOT/tools/audit_licensing_docs.py"
 python3 "$ROOT/tools/build_screen_visual_comparison.py" --self-test
