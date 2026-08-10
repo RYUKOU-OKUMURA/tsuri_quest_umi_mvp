@@ -21,6 +21,7 @@ func _ready() -> void:
 
 	_verify_reveal_only_after_hook(fish, stats)
 	_verify_bite_escape_stays_unknown(fish, stats)
+	_verify_prepare_resets_reused_attempt(fish, stats)
 	_verify_shark_lure_messages_stay_unknown(fish, stats)
 	_verify_shark_lure_hud_text()
 	if _failed:
@@ -56,6 +57,48 @@ func _verify_bite_escape_stays_unknown(fish: Dictionary, stats: Dictionary) -> v
 	simulator.tick(simulator.bite_time_left() + 0.2)
 	_expect(simulator.state == FishingSimulator.State.ESCAPED, "bite timeout should escape")
 	_expect(not simulator.fish_revealed, "BITE escape must not reveal the fish")
+
+
+func _verify_prepare_resets_reused_attempt(fish: Dictionary, stats: Dictionary) -> void:
+	var reused: FishingSimulator = FishingSimulatorScript.new()
+	reused.prepare(fish, stats)
+	reused._set_action("突進", 1.48, 0.85, "前回の突進")
+	reused._phase_timer = 3.0
+	reused._bite_timer = 0.4
+	reused._slack_timer = 0.8
+	reused._visual_time = 137.0
+	reused.set_reeling(true)
+	reused.visual_position = Vector2(0.83, 0.24)
+	reused.visual_direction = -1.0
+
+	var fresh: FishingSimulator = FishingSimulatorScript.new()
+	_start_seeded_hooked_attempt(reused, fish, stats)
+	_start_seeded_hooked_attempt(fresh, fish, stats)
+	if _failed:
+		return
+
+	reused.set_reeling(true)
+	fresh.set_reeling(true)
+	reused.tick(0.10)
+	fresh.tick(0.10)
+
+	_expect(reused.state == fresh.state, "retry and fresh attempts must keep the same state")
+	_expect(is_equal_approx(reused.distance, fresh.distance), "retry first reel distance must match fresh")
+	_expect(is_equal_approx(reused.tension, fresh.tension), "retry first reel tension must match fresh")
+	_expect(is_equal_approx(reused.fish_stamina, fresh.fish_stamina), "retry first reel fish stamina must match fresh")
+	_expect(is_equal_approx(reused.player_energy, fresh.player_energy), "retry first reel energy must match fresh")
+	_expect(is_equal_approx(reused.depth, fresh.depth), "retry first reel depth must match fresh")
+	_expect(reused.visual_position.is_equal_approx(fresh.visual_position), "retry first reel visual position must match fresh")
+	_expect(is_equal_approx(reused.visual_direction, fresh.visual_direction), "retry first reel direction must match fresh")
+	_expect(reused.action_name == fresh.action_name, "retry first reel action must match fresh")
+
+
+func _start_seeded_hooked_attempt(simulator: FishingSimulator, fish: Dictionary, stats: Dictionary) -> void:
+	simulator.prepare(fish, stats)
+	simulator._rng.seed = 424242
+	_expect(simulator.cast(), "seeded attempt should cast")
+	_advance_until_bite(simulator)
+	_expect(simulator.hook(), "seeded attempt should hook")
 
 
 func _verify_shark_lure_messages_stay_unknown(fish: Dictionary, stats: Dictionary) -> void:

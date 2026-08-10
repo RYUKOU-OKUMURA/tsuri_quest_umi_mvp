@@ -21,6 +21,7 @@ const DEPTH_RISE_BASE := 0.55
 const DEPTH_RISE_FATIGUE_GAIN := 1.35
 const DEPTH_DISTANCE_RATIO := 1.15
 const DEPTH_NEAR_OFFSET := 1.0
+const DEFAULT_ACTION_MULTIPLIER := 0.65
 
 var state: int = State.READY
 var fish_data: Dictionary = {}
@@ -51,7 +52,7 @@ var _bite_timer: float = 0.0
 var _action_timer: float = 0.0
 var _slack_timer: float = 0.0
 var _visual_time: float = 0.0
-var _action_multiplier: float = 0.65
+var _action_multiplier: float = DEFAULT_ACTION_MULTIPLIER
 var _rng := RandomNumberGenerator.new()
 
 
@@ -63,6 +64,12 @@ func prepare(target_fish: Dictionary, stats: Dictionary) -> void:
 	fish_data = target_fish.duplicate(true)
 	player_stats = stats.duplicate(true)
 	state = State.READY
+	_phase_timer = 0.0
+	_bite_timer = 0.0
+	_action_timer = 0.0
+	_slack_timer = 0.0
+	_visual_time = 0.0
+	_action_multiplier = DEFAULT_ACTION_MULTIPLIER
 	fish_revealed = false
 	tension = 0.32
 	fish_stamina_max = maxf(1.0, float(fish_data.get("stamina", 40.0)))
