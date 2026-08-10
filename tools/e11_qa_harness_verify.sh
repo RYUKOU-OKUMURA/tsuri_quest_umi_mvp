@@ -30,12 +30,47 @@ run_probe() {
   HOME="$home" "$GODOT" --headless --path "$ROOT" "res://tools/$scene" -- "$@" --output "$output"
 }
 
+require_product_pass() {
+  local report="$1"
+  local probe_rc="$2"
+  local expected_probe="$3"
+  local expected_mode="$4"
+  python3 - "$report" "$probe_rc" "$expected_probe" "$expected_mode" <<'PY'
+import json
+import pathlib
+import sys
+
+report_path = pathlib.Path(sys.argv[1])
+probe_rc = int(sys.argv[2])
+expected_probe = sys.argv[3]
+expected_mode = sys.argv[4]
+data = json.loads(report_path.read_text(encoding="utf-8"))
+
+failures = []
+if probe_rc != 0:
+    failures.append(f"exit_code={probe_rc}")
+if data.get("probe") != expected_probe:
+    failures.append(f"probe={data.get('probe')!r}")
+if data.get("mode") != expected_mode:
+    failures.append(f"mode={data.get('mode')!r}")
+if data.get("harness_status") != "ok":
+    failures.append(f"harness_status={data.get('harness_status')!r}")
+if data.get("product_status") != "pass":
+    failures.append(f"product_status={data.get('product_status')!r}")
+if data.get("findings") != []:
+    failures.append(f"findings={len(data.get('findings', [])) if isinstance(data.get('findings'), list) else 'invalid'}")
+if data.get("harness_errors") != []:
+    failures.append(f"harness_errors={len(data.get('harness_errors', [])) if isinstance(data.get('harness_errors'), list) else 'invalid'}")
+if failures:
+    raise SystemExit(f"E11製品probeが不合格です ({report_path.name}): {', '.join(failures)}")
+PY
+}
+
 run_probe e11_input_focus_probe.tscn "$RUN_DIR/input-self.json" --self-test
 run_probe e11_resolution_probe.tscn "$RUN_DIR/resolution-self.json" --self-test
 run_probe e11_input_focus_probe.tscn "$RUN_DIR/input-baseline.json"
 run_probe e11_input_focus_probe.tscn "$RUN_DIR/input-baseline-2.json"
 run_probe e11_input_focus_probe.tscn "$RUN_DIR/input-baseline-3.json"
-run_probe e11_resolution_probe.tscn "$RUN_DIR/resolution-baseline.json"
 
 set +e
 run_probe e11_input_focus_probe.tscn "$RUN_DIR/strict-pass.json" --self-test --strict
@@ -46,12 +81,25 @@ run_probe e11_input_focus_probe.tscn "$RUN_DIR/harness-error.json" --self-test -
 harness_rc=$?
 run_probe e11_input_focus_probe.tscn "$RUN_DIR/input-strict.json" --strict
 input_strict_rc=$?
+run_probe e11_resolution_probe.tscn "$RUN_DIR/resolution-strict.json" --strict
+resolution_strict_rc=$?
 set -e
 [[ "$pass_rc" -eq 0 ]] || { echo "strict pass fixtureの終了コードが0ではありません: $pass_rc" >&2; exit 1; }
 [[ "$finding_rc" -eq 1 ]] || { echo "strict finding fixtureの終了コードが1ではありません: $finding_rc" >&2; exit 1; }
 [[ "$harness_rc" -eq 2 ]] || { echo "harness errorの終了コードが2ではありません: $harness_rc" >&2; exit 1; }
 
-python3 - "$RUN_DIR" "$ROOT" "$input_strict_rc" <<'PY'
+# finding reportをexit codeだけで許容しないwrapper契約を、製品probeと同じ判定で固定する。
+set +e
+require_product_pass "$RUN_DIR/strict-finding.json" 0 "e11_input_focus" "self_test" >"$RUN_DIR/strict-finding-wrapper.log" 2>&1
+wrapper_finding_rc=$?
+set -e
+[[ "$wrapper_finding_rc" -ne 0 ]] || { echo "strict finding reportがwrapper判定を通過しました" >&2; exit 1; }
+
+# live製品probeは終了コード・harness・product status・findingをすべてfail-closeで判定する。
+require_product_pass "$RUN_DIR/input-strict.json" "$input_strict_rc" "e11_input_focus" "strict"
+require_product_pass "$RUN_DIR/resolution-strict.json" "$resolution_strict_rc" "e11_resolution" "strict"
+
+python3 - "$RUN_DIR" "$ROOT" "$input_strict_rc" "$resolution_strict_rc" <<'PY'
 import importlib.util
 import json
 import os
@@ -61,6 +109,7 @@ import sys
 run_dir = pathlib.Path(sys.argv[1])
 root = pathlib.Path(sys.argv[2])
 input_strict_rc = int(sys.argv[3])
+resolution_strict_rc = int(sys.argv[4])
 required = {
     "schema_version": int,
     "probe": str,
@@ -91,7 +140,7 @@ input_baseline = load("input-baseline.json")
 input_baseline_2 = load("input-baseline-2.json")
 input_baseline_3 = load("input-baseline-3.json")
 input_strict = load("input-strict.json")
-resolution_baseline = load("resolution-baseline.json")
+resolution_strict = load("resolution-strict.json")
 strict_pass = load("strict-pass.json")
 strict_finding = load("strict-finding.json")
 harness_error = load("harness-error.json")
@@ -152,9 +201,13 @@ assert status["reachable_count"] == 4
 assert status["accept_observed_count"] == status["reachable_count"]
 assert not status["accept_unobserved_paths"]
 assert input_baseline["product_status"] in {"pass", "findings"}
-assert resolution_baseline["product_status"] in {"pass", "findings"}
-assert len(resolution_baseline["measurements"]) == 3
-assert all("observed" in item and "matches_expected_keep" in item for item in resolution_baseline["measurements"])
+assert resolution_strict["mode"] == "strict"
+assert resolution_strict["harness_status"] == "ok"
+assert resolution_strict["product_status"] == "pass"
+assert not resolution_strict["findings"] and not resolution_strict["harness_errors"]
+assert resolution_strict_rc == 0
+assert len(resolution_strict["measurements"]) == 3
+assert all("observed" in item and "matches_expected_keep" in item for item in resolution_strict["measurements"])
 assert strict_pass["mode"] == "self_test" and strict_pass["strict_requested"] is True and not strict_pass["findings"]
 assert strict_finding["mode"] == "self_test" and strict_finding["strict_requested"] is True and strict_finding["findings"]
 assert harness_error["mode"] == "self_test" and harness_error["harness_status"] == "error" and harness_error["harness_errors"]

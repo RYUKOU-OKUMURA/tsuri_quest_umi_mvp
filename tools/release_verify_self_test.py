@@ -864,6 +864,67 @@ with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() a
     assert preflight_marker.read_text(encoding="utf-8") == "release_verify_self_test\n"
     assert not body_marker.exists()
 
+# E11 wrapperが製品findingを非0にした場合、その失敗をrelease preflightから
+# 本体へ通さない。genericな先頭meta-test失敗とは別にE11境界を固定する。
+with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as output_temporary:
+    fixture = Path(temporary)
+    tools = fixture / "tools"
+    tools.mkdir()
+    preflight_marker = Path(output_temporary) / "e11_preflight.marker"
+    body_marker = Path(output_temporary) / "e11_body.marker"
+    (tools / "release_verify_self_test.py").write_text(
+        "from pathlib import Path\n"
+        f"with Path({str(preflight_marker)!r}).open('a', encoding='utf-8') as stream:\n"
+        "    stream.write('release_verify_self_test\\n')\n",
+        encoding="utf-8",
+    )
+    e11 = tools / "e11_qa_harness_verify.sh"
+    e11.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' e11_qa_harness >> '{preflight_marker}'\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    e11.chmod(0o755)
+    settings = tools / "settings_isolation_self_test.sh"
+    settings.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' settings_isolation >> '{preflight_marker}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    settings.chmod(0o755)
+    (tools / "validate_project.sh").write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' body >> '{body_marker}'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (tools / "validate_project.sh").chmod(0o755)
+    (tools / "release_test_manifest.txt").write_text("", encoding="utf-8")
+    fake_godot = fixture / "fake_godot"
+    fake_godot.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_godot.chmod(0o755)
+    subprocess.run(["git", "init", "-q"], cwd=fixture, check=True)
+    subprocess.run(["git", "add", "."], cwd=fixture, check=True)
+    subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], cwd=fixture, check=True)
+    old_env = os.environ.copy()
+    os.environ.update(GODOT_BIN=str(fake_godot), TSURI_RELEASE_HOME_PARENT=output_temporary)
+    try:
+        output = Path(output_temporary) / "out"
+        rc = main(["--root", str(fixture), "--output-dir", str(output), "--rc"])
+    finally:
+        os.environ.clear()
+        os.environ.update(old_env)
+    report = json.loads((output / "release_verify_report.json").read_text(encoding="utf-8"))
+    assert rc == 1 and report["status"] == "failed" and report["mode"] == "rc", repr(report)
+    assert report["error"] == "ValueError: release preflightが失敗したため本体を開始しません"
+    assert [item["name"] for item in report["preflight"]] == ["release_verify_self_test", "e11_qa_harness"]
+    assert report["preflight"][0]["status"] == "passed"
+    assert report["preflight"][1]["status"] == "failed" and report["preflight"][1]["exit_code"] == 1
+    assert preflight_marker.read_text(encoding="utf-8") == "release_verify_self_test\ne11_qa_harness\n"
+    assert not body_marker.exists()
+
 
 def assert_preflight_output_fails(line: str, field: str) -> None:
     with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as output_temporary:
