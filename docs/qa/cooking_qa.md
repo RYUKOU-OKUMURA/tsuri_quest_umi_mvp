@@ -73,7 +73,7 @@ QA更新コマンド: ./tools/cooking_visual_qa.sh
 
 ## 6. フェーズスコープ宣言（作業中のみ）
 
-2026-07-19: `小型サメ料理・Lv.38育成導線` を、`docs/58_shark_cooking_progression_plan.md` の承認済み実装スライスとして開始。
+2026-07-19: `小型サメ料理・Lv.38育成導線` を、`docs/59_shark_cooking_progression_plan.md` の承認済み実装スライスとして開始。
 
 - 着手前baseline: `.gd` のUI変更前に `./tools/cooking_visual_qa.sh` を実行し、決定的5状態を `docs/qa/evidence/cooking/2026-07-19_shark_cooking_before_{select,result,exp,levelup,status}.png` へ保存した。5枚とも1280x720で、既存formal evidenceとのvisual QAはgreen。
 - 今回動かすもの: 調理対象となる小型サメ7種、専用レシピ `shark_tatsuta`、サメ選択時の3x2レシピ状態、大皿 `dish_feature_shark_tatsuta.png`、食経験値/次回釣行効果の可変表示、Lv.38到達時の大型サメ挑戦callout、容量を実装していないクーラー表示の分母削除。

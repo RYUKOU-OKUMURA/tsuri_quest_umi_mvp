@@ -111,14 +111,14 @@ docs/archive/27_retention_expansion_plan.md §7 の決定 #1〜#9（時間帯=�
 | 18 | ローンチスコープ | **E0〜E7 + E10 + E11 でローンチを1回切る**（＋品質トラック docs/33 P1掃除・docs/35・docs/36）。E8・E9 はローンチ後アップデート。ローンチ前必須の根拠: E7「難易度=新規セーブ時のみ」（決定#3）はローンチ後追加だと初期セーブに難易度が無く体験が割れる、E5 もセーブスキーマ・港UIに触るため先に枯らす、E11 は「ゲーム内容が固まってから蓋を閉める」フェーズ。docs/33 の重い素材工事（M1〜C5）はローンチブロッカーでないためローンチ後（2026-07-07確定） |
 | 19 | 基盤レイアウト原則（ゲームプレイ画面） | **釣行画面ファミリーは「シーン優先・下段スリムバー・主操作1つを大きく・フローティングカード」を基盤UIとする**。正本は `docs/19` §4.6、参照は `reference/13`（READY）/ `reference/14`（FIGHT）。実装は docs/38（READY）→ docs/39（水中ファイト）。既存freeze値の上書きはQAドキュメントの判断ログ必須。メニュー系・一覧系画面は対象外（2026-07-07確定） |
 | 20 | Release Gate 0 | **初回販売チャネルはitch.io、対象OS / 配布形式はmacOS Universal（Apple Silicon＋Intel）、対応入力はマウス＋キーボード専用（ゲームパッド非対応）、非16:9は`keep`＋黒帯、正式製品名は「釣りクエスト ～海釣り編～」・製品バージョンはv1.0.0**とする（2026-07-11確定）。将来の他チャネル・他OS対応は本決定に含めない |
-| 21 | 小型サメ料理 | **実装完了**。小型7種の最初の1匹は生簀へ保護し、同種2匹目以降だけを専用料理「サメの竜田揚げ」の在庫へ送る。normalの固定100seed監査でLv30→38中央値を33→23セッション（30.3%）へ短縮し、Lv30→50は70セッション。大型2種・白帝・メガロドンは料理不可、売却/餌/餌魚除外と既存解放条件を維持した。実装契約・数値・QA結果は `docs/58_shark_cooking_progression_plan.md` が正本（2026-07-19方針確定・実装完了） |
+| 21 | 小型サメ料理 | **実装完了**。小型7種の最初の1匹は生簀へ保護し、同種2匹目以降だけを専用料理「サメの竜田揚げ」の在庫へ送る。normalの固定100seed監査でLv30→38中央値を33→23セッション（30.3%）へ短縮し、Lv30→50は70セッション。大型2種・白帝・メガロドンは料理不可、売却/餌/餌魚除外と既存解放条件を維持した。実装契約・数値・QA結果は `docs/59_shark_cooking_progression_plan.md` が正本（2026-07-19方針確定・実装完了） |
 
 ### 3-2. Fable 設計判断（2026-07-06。詳細は E4 / E10 doc）
 
 | 項目 | 決定 | 理由 |
 |---|---|---|
 | サメのロスター | 10種確定: ネコザメ / イヌザメ / ドチザメ / ホシザメ（通常）、エポレットシャーク / ダルマザメ / フジクジラ（レア）、シュモクザメ / ホオジロザメ（大型・強敵）、メガロドン（特別）。旧E4案の**アオザメは廃止**し、ヌシ「白帝」の基準魚は hohojirozame へ変更 | ユーザー選定10種（2026-07-06）を正とする。子供が名前と姿で覚えやすい枠を優先 |
-| サメの入手後の扱い | 小型7種は**初回を生簀、同種2匹目以降を調理在庫**へ送る。大型2種・白帝・メガロドンは従来どおり生簀・記録側で扱い、売却/料理在庫へ入れない | 初回個体を自動保護して飼育との板挟みを避けつつ、重複捕獲をLv30〜38の育成報酬へ変える。詳細はdocs/58 |
+| サメの入手後の扱い | 小型7種は**初回を生簀、同種2匹目以降を調理在庫**へ送る。大型2種・白帝・メガロドンは従来どおり生簀・記録側で扱い、売却/料理在庫へ入れない | 初回個体を自動保護して飼育との板挟みを避けつつ、重複捕獲をLv30〜38の育成報酬へ変える。詳細はdocs/59 |
 | 好物の判定 | 魚カタログの `style` × `rarity` で引くカタログ駆動の pure 関数 | 魚IDのハードコード列挙を避け、E9川魚追加時も自動で好物判定が働く |
 | 大型サメ2種の出現 | **好物の餌魚をセットした釣行でのみ**抽選テーブルに乗る（E10の餌システム導入と同時に解禁。E4時点では出現しない） | 「レアな魚を釣る→餌にして大物サメを狙う」の環を作る |
 
@@ -371,8 +371,8 @@ E11は共有ハブを持つため、全体を複数workerへ同時に渡さな�
 | TARGET-01 | ユーザー判断待ち | 最低macOS、最低対象Mac、Intel確認方法を確定 |
 | SIGN-01 | **方針確定・外部実行待ち** | 初回itch.io版RCは`Developer ID Application`署名＋Hardened Runtime＋`notarytool`公証＋署名済み`.app`へのstapleを必須とする。Apple Developer Program未加入、証明書未発行、署名・公証・staple実行証拠は外部pending |
 | E11実装 | **実装側完了（Pre-RC待ち）** | `474b0f3e` までにSETTINGS-AUDIO、セーブ枠削除backend/UI、DISPLAY、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04を統合し、`38d02325`で旧icon配布除外・version/ICNS・8状態同一条件証拠をremediation。13画面finding 0、外装検査、settings isolation、export回帰を実測済み。Pre-RC/RC受入は未完 |
-| LR-05 | **実装・self-test完了（固定RC前）** | `c6eb9130` で `release_verify` 本体のpreflightを `release_verify_self_test.py → e11_qa_harness_verify.sh → settings_isolation_self_test.sh` の固定順に接続し、process-groupのTERM→KILL回収を実装。`ec1157b6`で未説明ERROR/WARNING拒否、runner自身SIGTERM時の子process group回収、初回TERM送信のBaseException保護を追加し、`ba6050b9`で成果物envをpreflight子processとself-test内部fixtureから隔離した。通常／bogus／既存形式poisoned env self-test、E11 harness 47、settings isolationをgreen。固定RCの全runner実行は未完 |
-| QA-RELEASE | **骨格・preflight完了（固定RC待ち）** | 画面別input smoke 13本を含む47対象をmanifest完全一致で列挙。run固有HOME / logs、source・manifest開始終了hash、未知ERROR / WARNING拒否、fixture単位の既知警告scope、RC成果物再hash、preflightを実装し、`ec1157b6`の判定強化と`ba6050b9`の成果物env隔離を含むskeleton verifierは`skeleton_passed`、discovery 47、passed 45／save verify対象 1／pending_rc_evidence 1、source/manifest stable、未説明ERROR/WARNING 0、残留process 0。固定RCの`--rc`実行は未完 |
+| LR-05 | **実装・self-test完了（固定RC前）** | `c6eb9130` で `release_verify` 本体のpreflightを `release_verify_self_test.py → e11_qa_harness_verify.sh → settings_isolation_self_test.sh` の固定順に接続し、process-groupのTERM→KILL回収を実装。`ec1157b6`で未説明ERROR/WARNING拒否、`ba6050b9`で成果物envを隔離し、`ef89a435`で入力・解像度のlive製品probeをstrict判定へ昇格した。exit codeだけでなくmode、harness/product status、findings、harness errorsをfail-closeに判定し、E11 finding時に後続preflight／本体へ進まないself-testをgreen。固定RCの全runner実行は未完 |
+| QA-RELEASE | **骨格・preflight完了（固定RC待ち）** | 画面別input smoke 13本を含む48対象をmanifest完全一致で列挙。run固有HOME / logs、source・manifest開始終了hash、未知ERROR / WARNING拒否、fixture単位の既知警告scope、RC成果物再hash、preflightを実装。2026-08-10の正式skeleton baselineは`skeleton_passed`、discovery 48、passed 46／save verify被覆 1／pending_rc_evidence 1、preflight 3本・validation pass、source/manifest stable、未説明ERROR/WARNING 0。固定RCの`--rc`実行は未完 |
 | PERF-RELEASE | TARGET-01とRC待ち | 基準機・計測法の固定後、重い代表状態と30分soak |
 | DOCS-RELEASE | **草案完了（最終close待ち）** | README / VALIDATION / CHANGELOG / MANIFESTは草案として現行Pre-RCとQA-RELEASE APIへ同期済み。E11 / RIGHTS / TARGET / SIGNの確定後に最終同期し、RC固定後は内容を変えない |
 | ACCEPT-9CELL | RC機械Gate待ち | easy / normal / hard × 序盤 / 中盤 / 終盤を同一RCで受入 |
@@ -405,6 +405,12 @@ E11は共有ハブを持つため、全体を複数workerへ同時に渡さな�
 - **fresh export**: `/private/tmp/tsuri_quest_umi_export_envfix_ba6050b9_20260728_0130` がPASS。source tree=`c6581fcaca9a1017a4f4bf3a30f94e34aaeef0ef`、release pack 1003、debug/release PCK hash一致=`777a4b8f0c3084dd265c7041dddb140ce75798675435186952445ee283b7b15f`、artifact contract pass
 - **成果物env付きskeleton verifier**: `/private/tmp/tsuri_release_verify_envfix_ba6050b9_20260728_0130/release_verify_report.json` は`skeleton_passed`。preflight 3本全pass、validation pass、discovery 47、passed 45／covered_by_save_system_verify 1／pending_rc_evidence 1、export_evidence=consumed、source/manifest stable、未説明ERROR/WARNING 0、残留process 0。`--rc`ではないため、固定RC full verify、同一RCの署名／公証／最終hash、RIGHTS-01B、性能/soak、9セル、最終ZIP等は未完
 
+### 6-5-4. 2026-08-10 48対象baselineと発売前hardening
+
+- **正式baseline**: clean `2e524369627f154d4a8dad40e77db51f7034b48f` に対して制限外のmacOS実行環境でskeleton verifierを実行し、`skeleton_passed`、discovery 48、passed 46／covered_by_save_system_verify 1／pending_rc_evidence 1、preflight 3本・validation pass、source/manifest stable、未説明ERROR/WARNING 0を確認した。再現情報と不採用attemptは `docs/qa/evidence/release/release_skeleton_baseline_2026-08-10.md` を正とする
+- **不採用attempt**: managed sandbox内の先行attemptはE11 preflightのGodot起動時にmacOS system CA取得を拒否され、`Condition "ret != noErr"` 10件を未説明ERRORとして正しくfail-closeした。preflight停止により不採用reportのsource commit / treeは未記録で、manifest SHA-256一致だけを確認できるため、製品不具合やsource同一性の根拠には採用しない。clean commit / treeを記録して制限外で完走した上記baselineだけをPASS証拠に採用した
+- **hardening実装**: `624c5807`でセーブQAサンドボックスからの実ディスク観測・slot directory作成を遮断し、`ebe42929`で設定画面から未実装B入力表記を除去、`e69e3548`で釣り再挑戦時のtimer／行動倍率／visual stateを初期化、`f6d6bfa2`で生簀のLv37→38餌やりにも大型サメ解放導線を接続、`ef89a435`でE11 live probeをrelease strict gateへ昇格、`cf1e5340`で天候・時間帯・港のVisual QA画像契約をfail-close、`3b55ca4f`でclick-only Buttonと本番CookingScreen factoryを入力監査母集合へ追加した。各targeted検証はgreenで、全変更後のclean skeleton再実行は最終統合Gateで行う
+
 ### 6-6. フェーズ進捗
 
 | フェーズ | 状態 | 完了日 | 備考 |
@@ -423,7 +429,7 @@ E11は共有ハブを持つため、全体を複数workerへ同時に渡さな�
 | SAVE-04（Release Gate 1） | 完了 | 2026-07-11 | load時に未知魚・サメ・ヌシ・boss依頼を除去。正常依頼の順序・条件・報酬・未知fieldを維持し、load済みのlevel / boat / 海図状態を使う現行生成規則で3件へ補充。main / backup / 3slotを回帰確認 |
 | ID-01（製品識別子） | 完了 | 2026-07-11 | user data namespace=`tsuri_quest_umi`、macOS bundle ID、itch.io slug / store App IDを分離。旧MVP namespaceは新側saveが空の初回だけ非破壊コピーし、marker・tmp・hashで再開 / no-overwriteを保証。REL-01でexport成果物の回帰も完了 |
 | REL-01（最小export spike） | 完了 | 2026-07-11 | `export_presets.cfg`へmacOS Universal / bundle IDを配線。Godot 4.7 stableのdebug/release成果物でclean save→再起動読込、旧MVP namespace移行、原本hash不変、不要開発素材の除外を確認。証拠は`docs/qa/evidence/release/rel_01_export_spike_2026-07-11.md` |
-| QA-RELEASE（release verifier骨格／preflight） | 骨格・preflight完了 | 2026-07-28 | 画面別input smoke 13本を含む47対象を自動列挙＋manifest完全一致で管理。セーブ2件・settings smoke 1件・export 1件の特殊runner 4件presence、process-group timeout、run固有HOME / logs、source・manifest安定性、未説明ERROR/WARNING拒否、fixture単位の既知警告scope、preflight、RC証跡開始終了再hashを実装。`ec1157b6`の判定強化と`ba6050b9`の成果物env隔離を含むskeleton verifierは`skeleton_passed`、discovery 47、passed 45／save verify対象 1／`pending_rc_evidence` 1、固定RC evidenceは未入力 |
+| QA-RELEASE（release verifier骨格／preflight） | 骨格・preflight完了 | 2026-08-10 | 画面別input smoke 13本を含む48対象を自動列挙＋manifest完全一致で管理。セーブ2件・settings smoke 1件・export 1件の特殊runner 4件presence、process-group timeout、run固有HOME / logs、source・manifest安定性、未説明ERROR/WARNING拒否、fixture単位の既知警告scope、preflight、RC証跡開始終了再hashを実装。正式baselineは`skeleton_passed`、discovery 48、passed 46／save verify被覆 1／`pending_rc_evidence` 1、固定RC evidenceは未入力 |
 | DOCS-RELEASE（製品文書草案） | 草案完了 | 2026-07-11 | README / VALIDATION / CHANGELOG / MANIFESTを現行機能・Pre-RC境界・QA-RELEASE APIへ同期。E11 / 外部判断を反映する固定RC前の最終再同期（close）は継続 |
 | E7 | 完了 | 2026-07-12 | coreを先行し、fight / UIを同commitから並列実装。core→fight→UIで統合し、difficulty audit、save回帰、title/status runtime visual QA、release verify、validateを通過 |
 | E11 | 実装側完了（Pre-RC待ち） | 2026-07-27 | `474b0f3e` でSETTINGS-AUDIO、セーブ枠削除backend/UI、DISPLAY（fullscreen保存・起動時適用・keep＋黒帯の実runtime matrix QA）、INPUT-COMMON、画面別INPUT全round、正式title exterior/U-04を統合。最小export回帰も同HEADで再確認。Pre-RC/RC/Launch Gateは未完 |
@@ -440,7 +446,7 @@ V2フェーズ外。ローンチ品質のための欠陥修正・素材工事。
 | docs/38 餌魚READYセレクタ＋耐久チャージ | 完了 | docs/36の消費タイミング不変前提を上書き | READYで餌魚選択・キャスト時消費・レア度チャージ・危険海域のみ抽選遅延・READY専用下段バーを実装。QA証拠は `docs/qa/fishing_surface_qa.md` |
 | docs/39 水中ファイト基盤UI刷新 | 完了 | docs/38 の直後（決定#19の適用） | FIGHT/中間状態の下段スリムバー、右サイドバー廃止、フローティングカード、reference/14 QA証拠を追加 |
 | docs/40 READY下段バー品質改善 | 完了 | docs/38の品質フォロー | 共通キット配線・専用バー化を採用。最長餌魚名P1の局所再オープン（UI-READY-01）も完了し、名前2行＋個数固定スロットをfreeze |
-| docs/58 小型サメ料理 | **完了** | 子供プレイテスト由来のLv30〜38ペーシング改善 | 初回個体を生簀へ保護し、小型7種の重複だけを「サメの竜田揚げ」に使用。100seedで33→23セッション、save/UI/境界/5状態QA・独立レビュー完了 |
+| docs/59 小型サメ料理 | **完了** | 子供プレイテスト由来のLv30〜38ペーシング改善 | 初回個体を生簀へ保護し、小型7種の重複だけを「サメの竜田揚げ」に使用。100seedで33→23セッション、save/UI/境界/5状態QA・独立レビュー完了 |
 | docs/41〜42 E5時間帯ビジュアル仕上げ | 完了 | E5の品質フォロー | 時間帯READY/釣果素材4点、港/釣行QAまで完了 |
 | docs/44 港の司令盤 | 完了 | 港UXフォロー | 採用モックv1.2を実装・freeze。docs/43の本物の天候先読みだけローンチ必須外backlog |
 | docs/35 魚素材重複 P1（A群15種） | 完了 | E5/E7 と並走可（`tools/`・`fish/` のみ） | 再発防止監査は validate 組み込み済み。P1バッチ1+2で15種差し替え済み |
@@ -460,13 +466,14 @@ V2フェーズ外。ローンチ品質のための欠陥修正・素材工事。
 
 ## 7. 更新履歴
 
+- 2026-08-10: clean `2e524369`で48対象skeleton baselineを再固定。passed 46／save verify被覆 1／pending RC evidence 1、preflight 3本・validation・source/manifest安定性・未説明ERROR/WARNING 0を確認した。managed sandboxのsystem CA取得失敗は不採用attemptとして分離。セーブQA sandbox I/O、釣りretry初動、Lv38餌やり通知、設定B表記、E11 live strict gate／click-only母集合、Visual QA画像契約のhardeningを統合し、docs番号重複を解消するため小型サメ料理計画をdocs/59へ移した。固定RC、RIGHTS/TARGET/SIGN、性能/soak、9セル、最終配布は未完を維持
 - 2026-07-27: 統合後E11／Pre-RC台帳を同期。`474b0f3e`（E11外装・U-04）までに設定・セーブ・表示・入力・正式外装・最小export回帰を実装側完了として記録し、外装check/self-test/title check、`e11_qa_harness_verify.sh`（13画面finding 0・47対象）、`settings_isolation_self_test.sh`、export launch回帰を実測した。`0fcba1d5`のLR-01 v1.0保存結果契約と`c6eb9130`のLR-05 preflight／process-group回収を記録。Pre-RC、RIGHTS-01A/Bの未完項目、TARGET-01、Apple加入・証明書・署名・公証・staple、固定RC full verify、性能/soak、9セル、DOCS-RELEASE最終close、DIST-ITCHは未完を維持
 - 2026-07-28: E11外装／LR-05初回remediationを同期。`ec1157b6`（`c6eb9130`のLR-05に未説明ERROR/WARNING拒否、runner自身SIGTERMの子process group回収、初回TERM送信のBaseException保護、negative/interrupt fixture green）と、`38d02325`（worker source=`a740a25b`。`474b0f3e`のE11外装/U-04に旧icon配布除外、fresh manifest/PCK、version/ICNS、8状態同一条件証拠、save persist並列fixture green）を元統合と併記。独立review P0〜P3 0、targeted QA/validate/save/title input/main navigation/export greenを記録。Pre-RC、RC、Launch Gate、v1.0 release、RIGHTS/TARGET/SIGN、性能/soak、9セル、DOCS-RELEASE最終close、DIST-ITCHは未完を維持
 - 2026-07-28: LR-05成果物env remediationを追補。初回attempt `a078bb14`の失敗証拠と不採用理由、worker source=`d6d2b771`／main=`ba6050b9`のenv隔離、fresh export、成果物env付き`skeleton_passed`（discovery 47、pending_rc_evidence 1、未説明ERROR/WARNING 0、残留process 0）を記録。`--rc`ではなく、固定RC full verify、署名／公証／最終hash、RIGHTS-01B、性能/soak、9セル、最終ZIP、Pre-RC／RC／Launch Gate／releaseは未完を維持
 - 2026-07-27: 独立staged diffレビュー（P0/P1/P3なし）で指摘された正式外装・bundle presetの旧未来形記述とdocs/47の旧33件baseline表現を、統合済み／歴史的baselineとして修正。レビューのP2所見と修正内容を記録
 - 2026-07-27: LR-01のv1.0仕様判断を完了。現行の共通`save_failed`通知、操作成功と保存失敗の別経路、終了時再試行、港の保存失敗時遷移抑止でcloseし、`dirty` / `persisted`契約は実装せずローンチ後のLR-02前後の独立sliceへ送った。`docs/47` §4・§5と実施順を同期
 - 2026-07-19: 決定#21を実装完了。小型7種の初回生簀保護／重複料理在庫、`shark_tatsuta`、港・市場・ステータス導線、Lv38大型サメcallout、保存互換、専用料理素材を統合。固定100seedでLv30→38中央値33→23（30.3%短縮）、Lv30→50は70。調理10状態visual manifestと全focused監査をgreen、独立再レビューP0/P1/P2=0で完了
-- 2026-07-19: 子供プレイテストの「低レベルのサメを食べて大型サメへ早く進みたい」を決定#21として採用し、`docs/58_shark_cooking_progression_plan.md` を追加。初回個体は生簀へ自動保護、小型7種の2匹目以降だけを専用料理へ回し、Lv30〜38を20〜35%短縮する計画を確定。大型2種・白帝・メガロドンの料理不可、売却/餌/餌魚除外、既存解放条件は維持。実装DoD達成までは現行runtimeを変更しない
+- 2026-07-19: 子供プレイテストの「低レベルのサメを食べて大型サメへ早く進みたい」を決定#21として採用し、現 `docs/59_shark_cooking_progression_plan.md` を追加。初回個体は生簀へ自動保護、小型7種の2匹目以降だけを専用料理へ回し、Lv30〜38を20〜35%短縮する計画を確定。大型2種・白帝・メガロドンの料理不可、売却/餌/餌魚除外、既存解放条件は維持。実装DoD達成までは現行runtimeを変更しない
 - 2026-07-18: `docs/57_mobile_display_and_input_adaptation_plan.md` を追加。iPad実測の`keep`黒帯を基に、中央1280×720 safe canvasを維持した背景拡張、共通adaptive frame、touch action契約、iPad全画面QA、iPhone landscape pilot、Android判断の段階計画を草案化。着手ゲートはユーザー未承認で、モバイル対応は初回macOSローンチの非ブロッカーを維持
 - 2026-07-18: `docs/55_ipad_test_deployment_and_save_management.md` を追加。現行version 1セーブ全項目、iPad上のデータ寿命、Xcode実機導入・無線更新・TestFlight移行、A→B更新回帰、local-firstからplatform cloud / 横断backendへ進む境界を固定。iPad正式対応は決定せず、初回itch.io macOSローンチの非ブロッカーとして管理
 - 2026-07-18: TARGET-01とSIGN-01を進捗正本で分離。TARGET-01は最低macOS・最低対象Mac・Intel確認のユーザー判断待ちを維持し、SIGN-01はDeveloper ID Application署名＋Hardened Runtime＋`notarytool`公証＋署名済み`.app`へのstapleをRC必須方針として確定。Apple Developer Program加入、証明書発行、署名・公証・staple実行証拠は外部pendingとして継続

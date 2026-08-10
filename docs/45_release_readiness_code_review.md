@@ -25,6 +25,11 @@ Godot: 4.7.stable.official.5b4e0cb0f
 - 現行 `assets/icon.svg` は製品不採用と確定した。新規製品iconを制作中であり、差し替え製品と権利証拠が台帳化されるまでU-04およびREL-03を完了扱いにしない
 - 初回itch.io macOS Universal版は、`Developer ID Application`署名、Hardened Runtime、`notarytool`公証、stapleをRC必須ゲートとする。2026-07-18時点でApple Developer Program未加入、証明書未発行のため外部pendingであり、未署名・未公証exportは最小spike / QAに限って使用する
 
+### 0.3 2026-08-10 現行hardening追補
+
+- 本文の発見事項とbriefは2026-07-10基準の監査スナップショットとして保持する。現行ではE11実装側（正式外装を含む）と48対象release verifier骨格まで完了しており、2026-08-10のclean skeleton baselineは`discovery 48 / passed 46 / save verify被覆 1 / pending_rc_evidence 1`、preflight 3本・validation pass、未説明ERROR/WARNING 0である。詳細は `docs/30_v2_expansion_overview.md` §6-5-4と `docs/qa/evidence/release/release_skeleton_baseline_2026-08-10.md` を参照する
+- repo内hardeningとして、セーブQA sandbox I/O境界、釣り再挑戦の初動状態、Lv38餌やり解放通知、設定入力表記、E11 live strict gate／click-only入力母集合、Visual QA画像契約を是正した。RIGHTS-01A/B、TARGET-01、SIGN-01外部実行、固定RC、性能/soak、3難易度9セル、最終配布は未完のまま維持する
+
 本書が扱うもの:
 
 - コア進行、セーブ、依頼、釣行、サメ飼育のコード監査

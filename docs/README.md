@@ -1,6 +1,6 @@
 # docs 索引
 
-最終更新: 2026-07-19
+最終更新: 2026-08-10
 
 ## 1. 分類の定義
 
@@ -14,7 +14,7 @@
 - 各フェーズ・トラックの進行状況の正本は **`docs/30_v2_expansion_overview.md` §6**。個別docのヘッダに進行状態を書き続けない（書く場合は「進行状況は docs/30 参照」とする）
 - 新規docを作ったら**同じコミットで**本索引に1行追加する
 - 役目を終えたdocは `docs/archive/` へ移動し、参照元のパスを修正する
-- 番号は既存最大+1を使う。17 / 24 / 25 / 28 の番号重複は歴史的経緯であり、**リネームはしない**（リンク切れ防止）
+- 番号は既存最大+1を使う。17 / 24 / 25 / 28 / 46 の番号重複は歴史的経緯であり、**リネームはしない**（リンク切れ防止）
 
 ## 3. 読み順の推奨
 
@@ -91,7 +91,8 @@
 | `55_ipad_test_deployment_and_save_management.md` | iPad実機テスト導入、現行3slotセーブ、更新・端末データ寿命、将来cloud方針の運用仕様 | 現行 |
 | `56_ipad_deployment_execution_report.md` | iPad実機配備の実行結果・再実行runbook・残課題 | 現行 |
 | `57_mobile_display_and_input_adaptation_plan.md` | モバイル表示・入力適応の実装計画 | 現行 |
-| `58_shark_cooking_progression_plan.md` | 小型サメの重複捕獲を専用料理とLv30〜38育成短縮へつなぐ実装計画 | 現行 |
+| `58_title_exterior_asset_brief.md` | E11正式製品icon・boot splashの発注仕様と採用条件 | 現行 |
+| `59_shark_cooking_progression_plan.md` | 小型サメの重複捕獲を専用料理とLv30〜38育成短縮へつなぐ実装計画 | 現行 |
 
 **番号体系外の正本**
 

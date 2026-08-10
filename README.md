@@ -2,7 +2,7 @@
 
 Godot 4.7で制作している、1280×720固定の海釣りRPGです。港を拠点に釣り場へ出て、魚を釣り、売却・料理・装備更新を重ねながら沖と危険海域を目指します。
 
-> 現在は **Pre-RC開発中** です。難易度（E7）とE11の設定・セーブ枠削除・表示・共通入力・13画面の画面別入力（finding 0）は実装済みですが、製品外装（EXTERIOR）と最終受入は未完です。権利close、最低対象Mac・Intel確認、Apple Developer Program加入・証明書発行・署名・公証・stapleの実行証拠、固定RC検証、性能・soak、3難易度9セル受入も未完です。このリポジトリの内容を、そのまま署名・公証済み製品版とみなすことはできません。
+> 現在は **Pre-RC開発中** です。難易度（E7）とE11実装側（設定・セーブ枠削除・表示・共通入力・13画面の画面別入力・製品外装）は完了していますが、最終受入は未完です。権利close、最低対象Mac・Intel確認、Apple Developer Program加入・証明書発行・署名・公証・stapleの実行証拠、固定RC検証、性能・soak、3難易度9セル受入も未完です。このリポジトリの内容を、そのまま署名・公証済み製品版とみなすことはできません。
 
 ## プレイヤー向け
 
@@ -79,9 +79,9 @@ reference/               企画・比較用参照画像（配布物には含め�
 
 ## Pre-RCで確定・再更新する項目
 
-- E11の製品外装（EXTERIOR）と最終受入の結果（設定・セーブ枠削除・表示・入力は実装済み）
+- E11実装側（製品外装を含む）に対する最終受入の結果
 - 最低macOS、最低対象Mac、Intel確認方法
 - Apple Developer Program加入、証明書発行、Developer ID署名・公証・stapleの外部実行証拠
 - RIGHTS-01A（素材の出所・入力権利、アイコン、商標、権利者名）
-- 47対象（46 tscn + script-only audit 1、direct_scene 42 / save_system 2 / direct_script 1 / export_evidence 1 / settings_smoke 1）へ更新済みのrelease verifier骨格を固定RCで実行し、最終的な配布物構成と同梱ライセンスを確認
+- 48対象（47 tscn + script-only audit 1、direct_scene 43 / save_system 2 / direct_script 1 / export_evidence 1 / settings_smoke 1）へ更新済みのrelease verifier骨格を固定RCで実行し、最終的な配布物構成と同梱ライセンスを確認
 - RC固定後のsource commit、Godot/export template版、unsigned/final artifact/ZIP hash、最終配布物での検証結果

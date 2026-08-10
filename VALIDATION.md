@@ -64,7 +64,7 @@ python3 tools/release_verify_self_test.py
 ./tools/settings_isolation_self_test.sh
 ```
 
-上記の各入口は単体実行用にも維持します。次にskeleton modeで、46件の `*_smoke.tscn` / `*_audit.tscn`（direct_scene 42 / save_system 2 / export_evidence 1 / settings_smoke 1）と、同stemのsceneを持たないscript-only audit 1件（direct_script）を自動列挙し、合計47対象を実行・委譲します。発見集合と `tools/release_test_manifest.txt` は完全一致が必須で、セーブ2件、settings smoke 1件、export 1件の特殊runner 4件は存在・分類とも必須です。settings専用runnerは`tools/settings_smoke.tscn`以外へ割当不可で、run固有の物理HOME・guard sentinel・tokenを付与して実削除UI統合を検証します。manifestはsymlinkでないregular fileを単一readしてparse/hashし、source外manifestを指定した場合も含め、開始・終了hashが一致しなければ失敗します。全体validate、scene/script audit、セーブ検証委譲を実行し、機械可読レポートを生成します。
+上記の各入口は単体実行用にも維持します。次にskeleton modeで、47件の `*_smoke.tscn` / `*_audit.tscn`（direct_scene 43 / save_system 2 / export_evidence 1 / settings_smoke 1）と、同stemのsceneを持たないscript-only audit 1件（direct_script）を自動列挙し、合計48対象を実行・委譲します。発見集合と `tools/release_test_manifest.txt` は完全一致が必須で、セーブ2件、settings smoke 1件、export 1件の特殊runner 4件は存在・分類とも必須です。settings専用runnerは`tools/settings_smoke.tscn`以外へ割当不可で、run固有の物理HOME・guard sentinel・tokenを付与して実削除UI統合を検証します。manifestはsymlinkでないregular fileを単一readしてparse/hashし、source外manifestを指定した場合も含め、開始・終了hashが一致しなければ失敗します。全体validate、scene/script audit、セーブ検証委譲を実行し、機械可読レポートを生成します。
 
 ```zsh
 ./tools/release_verify.sh
@@ -76,7 +76,7 @@ Godot解決などsetupのtimeoutは `TSURI_RELEASE_SETUP_TIMEOUT_SECONDS`（既�
 
 各実行は出力先の `logs/run_*` に固有ログを作り、過去runのログを今回の証跡として再利用しません。ERRORだけでなく、明示allowlist外の未知WARNINGも失敗にします。開始時と終了時にcommit/tree、porcelain、staged/unstaged差分とuntracked内容を含むsource content digestを取得し、run中にsourceが変化した場合も失敗します。
 
-skeleton modeの `skeleton_passed` は、export証跡を指定しなくても47対象の骨格・source検証が成功したことを示します。このとき `export_launch_smoke.tscn` のstatusは `pending_rc_evidence` で、RC証跡による被覆済みを意味しません。RC modeで証跡を消費した場合だけ `delegated_evidence` になります。固定RC検証や最終配布証跡の完了も意味しません。
+skeleton modeの `skeleton_passed` は、export証跡を指定しなくても48対象の骨格・source検証が成功したことを示します。このとき `export_launch_smoke.tscn` のstatusは `pending_rc_evidence` で、RC証跡による被覆済みを意味しません。RC modeで証跡を消費した場合だけ `delegated_evidence` になります。固定RC検証や最終配布証跡の完了も意味しません。
 
 固定RCではclean worktreeと、同じsource commit/treeから `tools/export_launch_verify.sh` が生成したexport証跡・全stdoutログを指定してRC modeを実行します。
 

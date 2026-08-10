@@ -22,7 +22,7 @@
 - JSONロード時、`shark_bonds` の値は float で返るため読み出し側で必ず `int(...)` を噛ませる（docs/30 §4-1 の型補正の流儀）
 - **生簀保護と料理在庫**: `record_catch()` は小型7種の初回を生簀へ保護し、`caught_counts` / `best_sizes` と `shark_bonds=0` を記録する。同種2匹目以降だけを既存inventoryへ加算し、専用料理「サメの竜田揚げ」に使える。CatchFanfareは行き先を常時最終行へ表示する
 - 大型2種・白帝・メガロドンは従来どおりインベントリへ入れず、全サメは市場・飼育餌・釣行餌魚・依頼から除外する。料理を許すのは `shark_cookable: true` の7種と `shark_tatsuta` の組み合わせだけ
-- **決定#21実装済み（2026-07-19）**。保存・UI・ペーシング・境界の詳細とDoDは `docs/58_shark_cooking_progression_plan.md` を正とする
+- **決定#21実装済み（2026-07-19）**。保存・UI・ペーシング・境界の詳細とDoDは `docs/59_shark_cooking_progression_plan.md` を正とする
 
 ## E10-2. 好物（カタログ駆動。魚IDのハードコード列挙をしない）
 
@@ -99,7 +99,7 @@
 
 ## E10-8. 触ってよいファイル / DoD
 
-以下は2026-07-07にE10を完了した時点の履歴契約である。決定#21の小型サメ料理を実装する際は、このうち「全サメをinventory/料理から除外」の部分だけを `docs/58_shark_cooking_progression_plan.md` の例外契約で上書きする。生簀、売却、飼育餌、釣行餌魚、大型サメ、メガロドンの契約は引き続き有効。
+以下は2026-07-07にE10を完了した時点の履歴契約である。決定#21の小型サメ料理を実装する際は、このうち「全サメをinventory/料理から除外」の部分だけを `docs/59_shark_cooking_progression_plan.md` の例外契約で上書きする。生簀、売却、飼育餌、釣行餌魚、大型サメ、メガロドンの契約は引き続き有効。
 
 - 触る: `shark_pen_screen.gd`（新設）, `harbor_screen.gd`（導線・餌魚セットUI）, `player_progress.gd`（`shark_bonds`/`feed_shark`/生簀直行）, `game_data.gd` + `game_catalog_data.gd`（SHARK_DIETS・lure/unlock pure関数・メガロドン）, `fish_expansion_data.gd`（megalodon行）, `market_screen.gd`・調理系（`shark: true` 除外の1行フィルタ）, `tools/shark_pen_smoke.tscn` + `tools/shark_lure_audit.tscn`（新設）
 - 触らない: `fishing_simulator.gd`（メガロドンも既存パラメータ範囲で表現する）、E4のfreeze済み要素
@@ -109,7 +109,7 @@
   3. `save_system_verify.sh`（`shark_bonds` の補完）
   4. 生簀画面の visual QA（`docs/qa/shark_pen_qa.md` 新設）+ validate green
 
-決定#21実装後は、上記DoDだけでは完了扱いにしない。小型7種の初回生簀保護／重複inventory、専用recipe以外の拒否、市場・餌・餌魚・依頼除外、Lv30〜38/50ペーシング、save互換、調理5状態とLv38 calloutをdocs/58 §8の追加Gateで確認する。
+決定#21実装後は、上記DoDだけでは完了扱いにしない。小型7種の初回生簀保護／重複inventory、専用recipe以外の拒否、市場・餌・餌魚・依頼除外、Lv30〜38/50ペーシング、save互換、調理5状態とLv38 calloutをdocs/59 §8の追加Gateで確認する。
 
 ## E10-9. brief分割案
 
