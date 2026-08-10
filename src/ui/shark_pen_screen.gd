@@ -559,8 +559,10 @@ func _select_food(fish_id: String) -> void:
 
 
 func _feed_selected() -> void:
+	var level_before := PlayerProgress.level
 	var result := PlayerProgress.feed_shark(_selected_shark_id, _selected_food_id)
-	if bool(result.get("ok", false)):
+	var succeeded := bool(result.get("ok", false))
+	if succeeded:
 		var food := GameData.get_fish(_selected_food_id)
 		var shark := GameData.get_fish(_selected_shark_id)
 		var favorite_text := "好物！ " if bool(result.get("favorite", false)) else ""
@@ -576,6 +578,25 @@ func _feed_selected() -> void:
 	else:
 		_message_label.text = String(result.get("message", "餌やりできません。"))
 	_refresh_all()
+	if succeeded:
+		_append_feed_level_unlock_callouts(level_before, result)
+
+
+func _append_feed_level_unlock_callouts(level_before: int, result: Dictionary) -> void:
+	var leveled_to: Array = result.get("leveled_to", [])
+	if leveled_to.is_empty():
+		return
+	var level_after := maxi(PlayerProgress.level, int(leveled_to.back()))
+	for callout in GameData.level_unlock_callouts(level_before, level_after):
+		if String(callout.get("id", "")) != "large_sharks":
+			continue
+		var title := String(callout.get("title", "大型サメに挑戦可能！"))
+		var body := String(callout.get("body", "危険海域で好物の餌魚を使おう。"))
+		_message_label.text += "\n%s %s" % [
+			title,
+			body,
+		]
+		_feed_preview_label.text = "%s　危険海域 × 好物の餌魚" % title
 
 
 func _initial_shark_id() -> String:

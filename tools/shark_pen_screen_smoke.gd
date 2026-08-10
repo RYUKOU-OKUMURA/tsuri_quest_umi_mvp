@@ -53,6 +53,49 @@ func _ready() -> void:
 	_expect(String(_screen._message_label.text).contains("EXP +45"), "hard feed result should match preview")
 	PlayerProgress.difficulty_id = GameData.DEFAULT_DIFFICULTY_ID
 
+	PlayerProgress.level = 37
+	PlayerProgress.exp = 0
+	_screen._select_shark("nekozame")
+	_screen._select_food("mahaze")
+	_screen._feed_selected()
+	await get_tree().process_frame
+	_expect(PlayerProgress.level == 37, "non-crossing feed should stay at level 37")
+	_expect(
+		not String(_screen._message_label.text).contains("大型サメに挑戦可能"),
+		"non-crossing feed should not show the large-shark unlock callout"
+	)
+
+	var crossing_gain := int(round(
+		float(GameData.get_fish("mahaze").get("food_exp", 0))
+		* GameData.SHARK_FAVORITE_EXP_MULTIPLIER
+	))
+	PlayerProgress.exp = PlayerProgress.exp_to_next_level() - crossing_gain
+	_screen._feed_selected()
+	await get_tree().process_frame
+	var crossing_message := String(_screen._message_label.text)
+	_expect(PlayerProgress.level == 38, "favorite feed should cross from level 37 to level 38")
+	_expect(crossing_message.contains("大型サメに挑戦可能"), "level 38 crossing should announce large sharks")
+	_expect(crossing_message.contains("危険海域"), "level 38 callout should name the dangerous waters")
+	_expect(crossing_message.contains("好物の餌魚"), "level 38 callout should explain favorite bait fish")
+	_expect(crossing_message.count("大型サメに挑戦可能") == 1, "level 38 callout should appear once")
+	var crossing_banner := String(_screen._feed_preview_label.text)
+	_expect(crossing_banner.contains("大型サメに挑戦可能"), "level 38 callout should be visible in the wide result banner")
+	_expect(crossing_banner.contains("危険海域"), "level 38 result banner should name the dangerous waters")
+	_expect(crossing_banner.contains("好物の餌魚"), "level 38 result banner should explain favorite bait fish")
+
+	PlayerProgress.level = 38
+	PlayerProgress.exp = 0
+	_screen._feed_selected()
+	await get_tree().process_frame
+	_expect(
+		not String(_screen._message_label.text).contains("大型サメに挑戦可能"),
+		"feeding from level 38 should not repeat the unlock callout"
+	)
+	_expect(
+		not String(_screen._feed_preview_label.text).contains("大型サメに挑戦可能"),
+		"feeding from level 38 should restore the regular feed preview"
+	)
+
 	_screen._select_food("buri")
 	await get_tree().process_frame
 	var depleted_stock := PlayerProgress.fish_count("buri")
@@ -92,7 +135,7 @@ func _seed_progress() -> void:
 	PlayerProgress.owned_rods = ["starter", "iso", "offshore", "big_game"]
 	PlayerProgress.equipped_rod_id = "big_game"
 	PlayerProgress.inventory = {
-		"mahaze": 3,
+		"mahaze": 6,
 		"aji": 2,
 		"buri": 1,
 		"nekozame": 1,
@@ -100,7 +143,7 @@ func _seed_progress() -> void:
 	PlayerProgress.caught_counts = {
 		"nekozame": 1,
 		"inuzame": 1,
-		"mahaze": 3,
+		"mahaze": 6,
 		"aji": 2,
 		"buri": 1,
 	}
