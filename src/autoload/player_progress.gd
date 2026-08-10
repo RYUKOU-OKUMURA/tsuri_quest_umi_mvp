@@ -218,7 +218,7 @@ func current_tmp_path() -> String:
 
 
 func has_save_file(slot_id: int = -1) -> bool:
-	if not _save_storage_ready:
+	if _sandbox_mode or not _save_storage_ready:
 		return false
 	var resolved_slot := active_save_slot if slot_id < 1 else _normalized_slot(slot_id)
 	return FileAccess.file_exists(_slot_save_path(resolved_slot)) or FileAccess.file_exists(
@@ -364,6 +364,15 @@ func save_slot_artifact_status(slot_id: int) -> Dictionary:
 		return {
 			"slot_id": slot_id,
 			"valid_slot": false,
+			"main": false,
+			"backup": false,
+			"tmp": false,
+			"any_artifact": false,
+		}
+	if _sandbox_mode:
+		return {
+			"slot_id": slot_id,
+			"valid_slot": true,
 			"main": false,
 			"backup": false,
 			"tmp": false,
@@ -1390,6 +1399,8 @@ func load_game() -> void:
 
 
 func _select_save_candidate(slot_id: int) -> Dictionary:
+	if _sandbox_mode:
+		return {"found": false, "has_artifact": false, "source": "", "path": "", "data": {}}
 	var has_artifact := false
 	var candidates := [
 		{"source": "main", "path": _slot_save_path(slot_id)},
@@ -1603,6 +1614,8 @@ func _is_structurally_valid_quest_board(value: Variant) -> bool:
 
 
 func _read_save_dictionary(path: String) -> Dictionary:
+	if _sandbox_mode:
+		return {}
 	if not FileAccess.file_exists(path):
 		return {}
 	var file := FileAccess.open(path, FileAccess.READ)
@@ -1643,6 +1656,8 @@ func _slot_save_paths(slot_id: int) -> Array[String]:
 
 
 func _ensure_slot_dir(slot_id: int) -> void:
+	if _sandbox_mode:
+		return
 	var err := DirAccess.make_dir_recursive_absolute(_slot_dir(slot_id))
 	if err != OK and err != ERR_ALREADY_EXISTS:
 		push_warning("セーブスロットディレクトリを作成できませんでした（code %d）" % err)

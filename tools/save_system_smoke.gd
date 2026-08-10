@@ -490,21 +490,42 @@ func _verify_save_slot_deletion_failure_contracts() -> void:
 		_expect(not FileAccess.file_exists(_slot_backup_path(1)), "%s retry should remove backup" % failure_stage)
 		_expect(not FileAccess.file_exists(_slot_tmp_path(1)), "%s retry should remove tmp" % failure_stage)
 
-	# sandboxはartifact・runtime・settingsを一切変更しない。
+	# sandboxはartifactを読み取らず、runtime・settings・directoryを一切変更しない。
 	_remove_all_save_files()
 	_expect(PlayerProgress.set_active_save_slot(1, false), "sandbox fixture should select slot 1")
 	PlayerProgress.money = 5432
 	_write_text(settings_path, "sandbox-settings\n")
-	for slot_id in range(1, PlayerProgress.SAVE_SLOT_COUNT + 1):
-		_write_text(_slot_save_path(slot_id), "sandbox-main-%d" % slot_id)
+	for slot_id in range(1, PlayerProgress.SAVE_SLOT_COUNT):
+		var main_text := (
+			JSON.stringify({"version": PlayerProgress.SAVE_VERSION + 1, "level": 50})
+			if slot_id == 1
+			else "sandbox-main-%d" % slot_id
+		)
+		_write_text(_slot_save_path(slot_id), main_text)
 		_write_text(_slot_backup_path(slot_id), "sandbox-backup-%d" % slot_id)
 		_write_text(_slot_tmp_path(slot_id), "sandbox-tmp-%d" % slot_id)
-	var sandbox_hashes := {1: _slot_artifact_hashes(1), 2: _slot_artifact_hashes(2), 3: _slot_artifact_hashes(3)}
+	var sandbox_hashes := {1: _slot_artifact_hashes(1), 2: _slot_artifact_hashes(2)}
+	var missing_slot_dir := "%s/%d" % [PlayerProgress.SAVE_SLOT_ROOT, PlayerProgress.SAVE_SLOT_COUNT]
+	DirAccess.remove_absolute(missing_slot_dir)
+	_expect(not DirAccess.dir_exists_absolute(missing_slot_dir), "sandbox directory fixture should start absent")
 	var sandbox_settings_hash := _file_hash(settings_path)
 	var sandbox_active_slot := PlayerProgress.active_save_slot
 	var sandbox_suppression := PlayerProgress.is_active_slot_save_suppressed()
 	var sandbox_message_count := failure_messages.size()
 	PlayerProgress._sandbox_mode = true
+	_expect(not PlayerProgress.has_save_file(1), "sandbox has_save_file must not observe the real main artifact")
+	_expect(not PlayerProgress.is_future_save_version_guarded(1), "sandbox future guard must not read the real future save")
+	var sandbox_artifacts := PlayerProgress.save_slot_artifact_status(1)
+	_expect(not bool(sandbox_artifacts.get("any_artifact", true)), "sandbox artifact status must hide real artifacts")
+	var sandbox_summary := PlayerProgress.save_slot_summary(1)
+	_expect(not bool(sandbox_summary.get("has_save", true)), "sandbox summary must not read real artifacts")
+	_expect_eq(int(sandbox_summary.get("level", -1)), 1, "sandbox summary should use the empty-slot level")
+	_expect(
+		PlayerProgress.set_active_save_slot(PlayerProgress.SAVE_SLOT_COUNT, false),
+		"sandbox slot switch should stay available without disk I/O"
+	)
+	_expect(not DirAccess.dir_exists_absolute(missing_slot_dir), "sandbox slot switch must not create a directory")
+	_expect(PlayerProgress.set_active_save_slot(1, false), "sandbox fixture should restore active slot 1")
 	var sandbox_result := PlayerProgress.delete_save_slot(1)
 	PlayerProgress._sandbox_mode = false
 	_expect(not bool(sandbox_result.get("ok", true)), "sandbox deletion should return false")
@@ -517,6 +538,11 @@ func _verify_save_slot_deletion_failure_contracts() -> void:
 	for slot_id in sandbox_hashes:
 		_expect_slot_artifact_hashes(slot_id, sandbox_hashes[slot_id], "sandbox deletion must preserve artifacts")
 	_expect_eq(_file_hash(settings_path), sandbox_settings_hash, "sandbox deletion must preserve settings")
+	_expect_eq(
+		DirAccess.make_dir_recursive_absolute(missing_slot_dir),
+		OK,
+		"sandbox fixture cleanup should restore the empty slot directory"
+	)
 
 	# storage blockedも既存save_failed通知を行い、状態を一切変更しない。
 	var blocked_message_count := failure_messages.size()
